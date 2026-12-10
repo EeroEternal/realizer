@@ -189,12 +189,14 @@ function renderShots(shots) {
   if (!shots.length) { $('shots').innerHTML = '<span class="muted">暂无镜头</span>'; return; }
   $('shots').innerHTML = shots.slice().reverse().map((s) => {
     const latency = s.finished_at ? `${(s.finished_at - s.created_at).toFixed(1)}s` : '…';
+    const seam = s.seam_psnr != null ? ` · 接缝 ${s.seam_psnr.toFixed(1)}dB` : '';
     return `<div class="shot">
       <div class="head">
-        <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s</span>
+        <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s${seam}</span>
         <span class="badge ${s.status}">${s.status} · ${latency}</span>
       </div>
       <div class="prompt">${escapeHtml(s.plan.prompt)}</div>
+      ${s.continuity_warning ? `<div class="prompt" style="color:#e3c36a">⚠ ${escapeHtml(s.continuity_warning)}</div>` : ''}
       ${s.error ? `<div class="prompt" style="color:#f2777a">${escapeHtml(s.error)}</div>` : ''}
     </div>`;
   }).join('');

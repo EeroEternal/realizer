@@ -114,6 +114,9 @@ class Shot(BaseModel):
     task_id: str | None = None
     clip_path: str | None = None
     last_frame_path: str | None = None
+    first_frame_path: str | None = None
+    seam_psnr: float | None = None
+    continuity_warning: str | None = None
     error: str | None = None
     created_at: float = Field(default_factory=time.time)
     finished_at: float | None = None

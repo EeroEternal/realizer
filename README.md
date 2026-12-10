@@ -6,30 +6,32 @@
 H3 把这个镜头渲染成 4–15 秒的片段，片段末帧回写进世界状态，成为下一段的起点。
 
 > 定位说明：这是**准实时 / 交互式短片段循环**，不是连续实时世界模拟。
-> 实测每段端到端 31–38 秒（Highspeed 768P，含轮询与下载），因此交互是“回合制”的；
-> 长距离探索仍可能出现漂移。
+> 实测每段端到端 37–57 秒（Highspeed 768P，含导演、轮询与下载），交互是“回合制”的。
 
 ## 架构
 
 ```
 用户意图（文字 / 快捷方向）
         ↓
-[Agent Director]  维护 World State，输出 state patch + ShotPlan
+[Agent Director]  维护 World State（能看见上一段末帧），输出 state patch + ShotPlan
         ↓
 [H3 Realizer]     POST /video_generation → 轮询 → 下载片段
         ↓
-[Continuity]      ffmpeg 抽末帧 → 写回 World State
+[Continuity]      ffmpeg 抽末帧 → 接缝 PSNR 探针 → 写回 World State
         ↓
 前端按序播放片段队列
 ```
 
-两个由代码强制的设计：
+由代码强制的设计：
 
 - **连续性不靠模型自觉**：只要上一段末帧存在且导演没有显式声明 `hard_cut`，
   计划会被强制成 `i2v`（末帧作为 `first_frame`）。导演每回合都会改写 `location`，
   所以“地点变了”不能当作切场景的信号 —— 走进便利店不是切镜头。
 - **每会话同时只允许 1 个在途生成**：下一段必须基于**已完成**片段的末帧来规划，
   并行生成会各自从同一帧出发而漂移。
+- **导演有眼睛**：每回合把上一段末帧作为图像喂给导演 LLM，让它以画面为准修正文字状态
+  （物体、地点、天气），避免文字世界和画面慢慢脱节。
+- **付费任务不重发**：只有查询与下载会重试；提交结果不确定时绝不自动重发。
 
 ## 快速开始
 
@@ -59,15 +61,19 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_H3_BASE_URL` | `https://api.minimax.cn/v2` | 国际站用 `https://api.minimax.io/v2` |
 | `REALIZER_H3_MODEL` | `MiniMax-H3` | 见下方变体表 |
 | `REALIZER_H3_RESOLUTION` / `RATIO` / `DURATION` | `768P` / `16:9` / `6` | 超出模型范围时会被钳制到合法值 |
+| `REALIZER_H3_MAX_DURATION` | `15` | 单段时长上限，防止长会话被几段 15 秒吃掉预算 |
 | `REALIZER_H3_AUDIO` | `true` | `false` 输出无声片段 |
 | `REALIZER_H3_PROMPT_EXPANSION` | 空 | 仅 Max / Max-Turbo：`disabled` / `balanced` / `quality` |
 | `REALIZER_H3_POLL_INTERVAL` / `POLL_TIMEOUT` | `3` / `900` | 轮询间隔与超时（秒） |
+| `REALIZER_H3_RETRY_DELAY` | `2` | 查询 / 下载重试的退避基数（秒） |
 | `REALIZER_DIRECTOR` | `auto` | `auto`（有 LLM key 用 LLM，否则规则）/ `llm` / `rule` |
 | `REALIZER_LLM_BASE_URL` / `API_KEY` / `MODEL` | OpenAI 兼容 | 例：`https://api.minimax.io/v1` + `MiniMax-M4` |
 | `REALIZER_LLM_REASONING_EFFORT` | 空 | M 系列思考深度 `low`–`max`；导演建议 `low`（实测 6–9 秒/次） |
+| `REALIZER_LLM_VISION` | `true` | 把上一段末帧作为图像喂给导演；接口不支持图像时自动退回纯文本 |
 | `REALIZER_DATA_DIR` | `data` | 片段、末帧、SQLite 会话库 |
 | `REALIZER_MAX_PENDING_SHOTS` | `1` | 每会话在途生成上限 |
 | `REALIZER_BUDGET_USD` | `0` | 每会话预估花费硬上限（按目录价估算），`0` 关闭 |
+| `REALIZER_SEAM_PSNR_WARN` | `20` | 接缝 PSNR 低于该值时在镜头上打连续性告警 |
 
 ### H3 变体与目录价（国际站，美元 / 输出秒）
 
@@ -88,15 +94,15 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 realizer/
   config.py     环境变量配置（自动读取 .env）
   world.py      WorldState / ShotPlan / Shot / Session 模型
-  director.py   RuleDirector（关键词）+ LLMDirector（OpenAI 兼容，带兜底与连续性强制）
-  h3.py         H3 V2 客户端、请求体校验与钳制、MockH3
-  media.py      ffmpeg 抽末帧、占位片段渲染、本地文件 → data URI
+  director.py   RuleDirector（关键词）+ LLMDirector（看图、兜底、连续性强制）
+  h3.py         H3 V2 客户端、请求体校验与钳制、免费调用重试、MockH3
+  media.py      ffmpeg 抽首/末帧、接缝 PSNR、占位片段、本地文件 → data URI
   pricing.py    目录价估算（预算护栏用）
-  session.py    SQLite 存储 + 回合循环（act / run_shot / advance）
-  server.py     FastAPI：会话、意图、片段与末帧流、预估花费
+  session.py    SQLite 存储 + 回合循环（act / run_shot / retry_shot / resume_pending / advance）
+  server.py     FastAPI：会话、意图、重试、片段与末帧流、预估花费
   cli.py        终端循环
-web/index.html  前端：播放队列、意图输入、自动续拍开关、花费显示
-tests/          31 项测试
+web/index.html  前端：播放队列、意图输入、自动续拍开关、花费与接缝显示
+tests/          43 项测试
 ```
 
 ## API
@@ -107,15 +113,24 @@ tests/          31 项测试
 | `POST` | `/api/sessions` | 新建会话（`location`、`style`、`time_of_day`、`weather`、`max_shots`） |
 | `GET` | `/api/sessions/{id}` | 世界状态 + 镜头列表 + `estimated_cost_usd` |
 | `POST` | `/api/sessions/{id}/act` | 提交一个意图，返回镜头（后台生成） |
+| `POST` | `/api/shots/{id}/retry` | 重新接管一个已提交但没拿到片段的镜头（不产生新任务） |
 | `POST` | `/api/sessions/{id}/auto` | 开关自动续拍 |
 | `GET` | `/api/shots/{id}/clip` · `/frame` | 片段 / 末帧 |
+
+## 可靠性
+
+- **查询与下载自动重试**（免费且幂等）；**提交永不重发**（可能已计费）。
+- **`run_shot` 兜底**：任何异常都记录在镜头上而不是打断会话。
+- **`retry_shot`**：对已提交的任务重新轮询 / 下载 —— 下载阶段挂掉不会烧掉第二次生成。
+- **`resume_pending`**：服务重启时自动接管在途镜头；`act` 遇到无人轮询的在途镜头会重新接管，
+  避免一次崩溃把会话永久锁死（每会话只允许 1 个在途任务）。
+- **接缝探针**：每段续拍自动比较“上一段末帧 vs 本段首帧”的 PSNR，低于阈值就打告警。
 
 ## 成本与安全
 
 - 每个会话有 `max_shots` 上限（默认 12）；`REALIZER_BUDGET_USD` 会在**提交前**按目录价拦截超支回合，
   被拦截的回合不产生任何任务，也不改动世界状态。
 - 预估值仅供参考，以控制台实际计费为准。
-- 每次生成都是一次付费任务：提交结果不确定时（网络超时）**不会自动重发**，以免重复扣费。
 - 本地抽出的末帧以 data URI 内联发送（几十 KB 的 JPEG），因此不需要对外暴露文件服务；
   但请求体上限 64 MB，大文件请改用公开 URL。
 - 密钥只放 `.env`（已 gitignore），不要提交进仓库。
@@ -124,18 +139,26 @@ tests/          31 项测试
 
 已验证（真实 API，2026-12-11，Highspeed 768P + MiniMax M4 导演）：
 
-- 三回合连续行走（往前走 → 左转进便利店 → 突然下起大雨）全部成功：
-  t2v 37.5s、i2v 34.1s（8s 片段）、i2v 35.9s，端到端含轮询与下载。
-- 连续性肉眼核对：每段首帧与上一段末帧一致；第 1 回合结束时镜头已在店内，
-  第 2 回合从店门口回望街道且雨势明显变大，世界状态与画面一致。
-- 导演 LLM：M4 `effort=low` 单次 6–9 秒，返回 JSON 合法；连续性强制规则生效（`hard_cut=false`）。
-- 预算护栏、请求体约束、mock 全链路：31 项测试通过。
+- **12 回合连续漫游**（街道 → 左转 → 小巷 → 观察 → 抬头看招牌 → 大雨 → 屋檐躲雨 → 雨停 → 书店 → 书架）：
+  全部成功，第 0 段 t2v 之后 11 段全部 i2v 且无硬切。
+- **接缝 PSNR 稳定在 31.2–37.1 dB（均值 34.1）**，12 回合没有下降趋势；未触发任何连续性告警。
+- **镜头运动 PSNR 10.2–16.5 dB**：每一段都真的动了，没有“原地冻结”的回合。
+- **无风格崩塌**：联系表上 12 帧始终是雨夜、霓虹、湿地面；书店内部的光照变化由意图本身解释。
+- **导演视觉**：回放同一批末帧时，导演能逐回合读出画面里的具体物体并修正状态。
+- 预算护栏、请求体约束、重试 / 恢复路径、mock 全链路：43 项测试通过。
+
+实测中修掉的两个真实故障：
+
+1. 片段已提交（已计费）但下载时 TLS 断连，异常直接冒泡终止会话 → 现在下载重试 + 异常收敛到镜头。
+2. 崩溃让镜头永久停在 `running`，而每会话只允许 1 个在途任务，会话被锁死 →
+   现在 `retry_shot` / `resume_pending` / `act` 重新接管；那次被锁住的镜头已成功找回（未重复计费）。
 
 未验证：
 
-- 长会话（>10 段）的漂移程度；2K 输出；`Lite` / `Max` / `NC` 等其他变体的实际表现。
+- 超过 12 回合的漂移；2K 输出；`Lite` / `Max` / `NC` 等其他变体的实际表现。
 - `last_frame` 单独使用、reference-to-video、callback 回调。
 - 预生成缓冲（当前是严格顺序生成，下一段必须等上一段完成）。
+- 几何持久性：画面风格与语义连贯，但并没有真正的 3D 地图，街景细节每段会重新“合理化”。
 
 ## 参考
 

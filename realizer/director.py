@@ -18,6 +18,7 @@ import httpx
 
 from .config import Settings
 from .h3 import clamp_plan
+from .media import MediaError, to_media_url
 from .world import DirectorDecision, ShotPlan, StatePatch, WorldState
 
 SYSTEM_PROMPT = """\
@@ -47,6 +48,10 @@ Return ONLY a JSON object, no prose, with this shape:
 }
 
 Rules:
+- You can see the last frame of the previous clip. Treat the picture as
+  ground truth: if the text state disagrees with what is visible, correct the
+  state (especially `objects`, `location` and `weather`) instead of trusting
+  the text. Describe only what is actually in frame plus what the intent adds.
 - Default to mode "i2v": the previous clip's last frame becomes the first
   frame, which is what keeps the world continuous. Use "t2v" only together
   with "hard_cut": true, and only when the user asks for a completely
@@ -191,29 +196,40 @@ class LLMDirector:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ]
+
+        # Give the director eyes: the text state drifts from the picture over a
+        # long session, and the model can only correct what it can see.
+        frame = state.continuity.last_frame
+        vision_messages = None
+        if frame and self.settings.llm_vision:
+            try:
+                image = {
+                    "type": "image_url",
+                    "image_url": {"url": to_media_url(frame), "detail": "low"},
+                }
+                vision_messages = [
+                    messages[0],
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": messages[1]["content"]},
+                            image,
+                        ],
+                    },
+                ]
+            except MediaError:
+                vision_messages = None
+
         try:
-            async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:
-                response = await client.post(
-                    self.settings.llm_base_url.rstrip("/") + "/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.settings.llm_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": self.settings.llm_model,
-                        "messages": messages,
-                        "temperature": 0.4,
-                        **(
-                            {"reasoning_effort": self.settings.llm_reasoning_effort}
-                            if self.settings.llm_reasoning_effort
-                            else {}
-                        ),
-                    },
-                )
-            if response.status_code >= 400:
-                raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
+            if vision_messages is not None:
+                try:
+                    content = await self._complete(vision_messages)
+                except Exception:
+                    # A provider without image support must not cost us the
+                    # whole LLM director: retry once as plain text.
+                    content = await self._complete(messages)
+            else:
+                content = await self._complete(messages)
             decision = self._parse(content, state)
         except Exception as exc:  # network, quota, malformed JSON, schema
             decision = await self.fallback.decide(state, intent)
@@ -222,6 +238,29 @@ class LLMDirector:
 
         decision.source = self.name
         return decision
+
+    async def _complete(self, messages: list[dict]) -> str:
+        async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:
+            response = await client.post(
+                self.settings.llm_base_url.rstrip("/") + "/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.settings.llm_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.settings.llm_model,
+                    "messages": messages,
+                    "temperature": 0.4,
+                    **(
+                        {"reasoning_effort": self.settings.llm_reasoning_effort}
+                        if self.settings.llm_reasoning_effort
+                        else {}
+                    ),
+                },
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
+        return response.json()["choices"][0]["message"]["content"]
 
     def _parse(self, content: str, state: WorldState) -> DirectorDecision:
         text = content.strip()

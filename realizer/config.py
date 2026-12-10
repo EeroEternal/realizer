@@ -58,8 +58,13 @@ class Settings(BaseModel):
     h3_resolution: str = "768P"
     h3_ratio: str = "16:9"
     h3_duration: int = 6
+    # Upper bound for a single shot, applied after the model's own limit.
+    # Keeps a long session from being eaten by a few 15-second clips.
+    h3_max_duration: int = 15
     h3_poll_interval: float = 3.0
     h3_poll_timeout: float = 900.0
+    # Backoff base for retrying free calls (query / download).
+    h3_retry_delay: float = 2.0
     h3_aigc_watermark: bool = False
     h3_audio: bool = True
     h3_prompt_expansion: str = ""
@@ -73,6 +78,9 @@ class Settings(BaseModel):
     # MiniMax M-series thinking depth (low/medium/high/xhigh/max). Empty means
     # do not send the field.
     llm_reasoning_effort: str = ""
+    # Send the previous clip's last frame to the director so it can correct a
+    # text state that has drifted away from the picture.
+    llm_vision: bool = True
 
     # --- Storage / loop ----------------------------------------------------
     data_dir: str = "data"
@@ -82,6 +90,9 @@ class Settings(BaseModel):
     # Optional hard cap on estimated list-price spend per session, in USD.
     # 0 disables the guard.
     budget_usd: float = 0.0
+    # Continuity probe: warn when a clip's first frame scores below this PSNR
+    # against the frame it was supposed to continue from.
+    seam_psnr_warn: float = 20.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -101,8 +112,10 @@ class Settings(BaseModel):
             h3_resolution=_env("REALIZER_H3_RESOLUTION", default="768P"),
             h3_ratio=_env("REALIZER_H3_RATIO", default="16:9"),
             h3_duration=_env_int("REALIZER_H3_DURATION", 6),
+            h3_max_duration=_env_int("REALIZER_H3_MAX_DURATION", 15),
             h3_poll_interval=_env_float("REALIZER_H3_POLL_INTERVAL", 3.0),
             h3_poll_timeout=_env_float("REALIZER_H3_POLL_TIMEOUT", 900.0),
+            h3_retry_delay=_env_float("REALIZER_H3_RETRY_DELAY", 2.0),
             h3_aigc_watermark=_env_bool("REALIZER_H3_AIGC_WATERMARK", False),
             h3_audio=_env_bool("REALIZER_H3_AUDIO", True),
             h3_prompt_expansion=_env("REALIZER_H3_PROMPT_EXPANSION"),
@@ -112,9 +125,11 @@ class Settings(BaseModel):
             llm_model=_env("REALIZER_LLM_MODEL", default="gpt-4o-mini"),
             llm_timeout=_env_float("REALIZER_LLM_TIMEOUT", 60.0),
             llm_reasoning_effort=_env("REALIZER_LLM_REASONING_EFFORT"),
+            llm_vision=_env_bool("REALIZER_LLM_VISION", True),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),
             max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
             budget_usd=_env_float("REALIZER_BUDGET_USD", 0.0),
+            seam_psnr_warn=_env_float("REALIZER_SEAM_PSNR_WARN", 20.0),
         )
 
     @property

@@ -104,6 +104,15 @@ def test_highspeed_rejects_2k_and_max_starts_at_five_seconds():
     assert clamped.duration == 5
 
 
+def test_session_duration_cap_is_applied():
+    capped = Settings(h3_model="MiniMax-H3-Highspeed", h3_max_duration=6)
+    clamped = clamp_plan(ShotPlan(prompt="x", mode="t2v", duration=15), capped)
+    assert clamped.duration == 6
+    # A cap below the model minimum must not produce an illegal duration.
+    too_low = Settings(h3_model="MiniMax-H3-Max", h3_max_duration=2)
+    assert clamp_plan(ShotPlan(prompt="x", mode="t2v", duration=5), too_low).duration == 5
+
+
 def test_lite_uses_a_concrete_ratio_for_i2v():
     lite = Settings(h3_model="MiniMax-H3-Lite", h3_resolution="768P", h3_ratio="16:9")
     clamped = clamp_plan(ShotPlan(prompt="x", mode="i2v", first_frame=FRAME), lite)
@@ -151,6 +160,56 @@ def test_query_accepts_task_and_flat_shapes():
         assert (nested.status, nested.url) == ("running", None)
         flat = await h3.query("flat")
         assert (flat.status, flat.url) == ("succeeded", "https://x/y.mp4")
+
+    asyncio.run(scenario())
+
+
+def test_query_and_download_retry_transport_errors(tmp_path):
+    import httpx
+
+    from realizer.h3 import H3Client
+
+    state = {"query": 0, "download": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".mp4"):
+            state["download"] += 1
+            if state["download"] == 1:
+                raise httpx.ConnectError("connection reset", request=request)
+            return httpx.Response(200, content=b"video-bytes")
+        state["query"] += 1
+        if state["query"] == 1:
+            raise httpx.ConnectError("connection reset", request=request)
+        return httpx.Response(
+            200,
+            json={"task": {"id": "t-1", "status": "succeeded", "content": {"url": "https://x/y.mp4"}}},
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        h3 = H3Client(Settings(h3_api_key="k", h3_retry_delay=0.0), client=client)
+        info = await h3.query("t-1")
+        assert info.status == "succeeded"
+        dest = await h3.download(info.url, tmp_path / "clip.mp4")
+        assert dest.read_bytes() == b"video-bytes"
+        assert state == {"query": 2, "download": 2}
+
+    asyncio.run(scenario())
+
+
+def test_query_gives_up_after_the_last_attempt():
+    import httpx
+
+    from realizer.h3 import H3Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("still down", request=request)
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        h3 = H3Client(Settings(h3_api_key="k", h3_retry_delay=0.0), client=client)
+        with pytest.raises(H3Error, match="after 3 attempts"):
+            await h3.query("t-1")
 
     asyncio.run(scenario())
 
@@ -289,6 +348,68 @@ def test_llm_director_rejects_empty_prompt():
     director = LLMDirector(settings())
     with pytest.raises(ValueError):
         director._parse(json.dumps({"plan": {"prompt": "  "}}), WorldState(location="x"))
+
+
+def test_director_sends_the_last_frame_as_an_image(tmp_path):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    state = WorldState(location="a market")
+    state.continuity.last_frame = str(frame)
+    director = LLMDirector(Settings(llm_api_key="k"))
+    captured = {}
+
+    async def fake_complete(messages):
+        captured["messages"] = messages
+        return json.dumps({"plan": {"prompt": "The camera moves on.", "mode": "i2v"}})
+
+    director._complete = fake_complete
+    decision = asyncio.run(director.decide(state, "往前走"))
+
+    parts = captured["messages"][1]["content"]
+    assert isinstance(parts, list)
+    assert parts[0]["type"] == "text"
+    assert parts[1]["type"] == "image_url"
+    assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert decision.plan.first_frame == str(frame)
+
+
+def test_director_retries_as_text_when_vision_fails(tmp_path):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    state = WorldState(location="a market")
+    state.continuity.last_frame = str(frame)
+    director = LLMDirector(Settings(llm_api_key="k"))
+    seen = []
+
+    async def fake_complete(messages):
+        seen.append(messages[1]["content"])
+        if isinstance(messages[1]["content"], list):
+            raise RuntimeError("image input not supported")
+        return json.dumps({"plan": {"prompt": "The camera moves on.", "mode": "i2v"}})
+
+    director._complete = fake_complete
+    decision = asyncio.run(director.decide(state, "往前走"))
+
+    assert len(seen) == 2 and isinstance(seen[1], str)
+    assert decision.source == "llm"
+    assert decision.warning is None
+
+
+def test_vision_can_be_disabled(tmp_path):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    state = WorldState(location="a market")
+    state.continuity.last_frame = str(frame)
+    director = LLMDirector(Settings(llm_api_key="k", llm_vision=False))
+    captured = {}
+
+    async def fake_complete(messages):
+        captured["content"] = messages[1]["content"]
+        return json.dumps({"plan": {"prompt": "The camera moves on.", "mode": "i2v"}})
+
+    director._complete = fake_complete
+    asyncio.run(director.decide(state, "往前走"))
+    assert isinstance(captured["content"], str)
 
 
 def test_llm_director_falls_back_without_key():

@@ -46,6 +46,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.engine = engine
+        # Pick up anything a previous process left in flight before accepting
+        # new turns, otherwise a stale shot keeps the session locked.
+        await engine.resume_pending()
         loop = engine.spawn(engine.auto_advance_loop())
         try:
             yield
@@ -116,7 +119,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status = 404 if "unknown session" in str(exc) else 409
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         if shot.status in {"planned", "submitted", "running"}:
-            engine.spawn(engine.run_shot(shot.id))
+            engine.spawn(engine.run_shot(shot.id), shot.id)
         return {"shot": shot.model_dump(mode="json")}
 
     @app.post("/api/sessions/{session_id}/auto")
@@ -126,6 +129,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except EngineError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"session": session.model_dump(mode="json")}
+
+    @app.post("/api/shots/{shot_id}/retry")
+    async def retry(shot_id: str) -> dict:
+        engine = _engine()
+        shot = engine.store.get_shot(shot_id)
+        if shot is None:
+            raise HTTPException(status_code=404, detail="unknown shot")
+        if not shot.task_id:
+            raise HTTPException(
+                status_code=409, detail="this shot was never submitted; send a new intent"
+            )
+        engine.spawn(engine.retry_shot(shot_id), shot_id)
+        return {"ok": True, "shot_id": shot_id}
 
     @app.get("/api/shots/{shot_id}/clip")
     async def clip(shot_id: str) -> FileResponse:

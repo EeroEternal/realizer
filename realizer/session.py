@@ -17,7 +17,7 @@ from pathlib import Path
 from .config import Settings
 from .director import Director, build_director
 from .h3 import H3Error, build_h3, clamp_plan
-from .media import MediaError, extract_last_frame
+from .media import MediaError, extract_first_frame, extract_last_frame, frame_similarity
 from .pricing import estimate_session_cost, estimate_shot_cost
 from .world import Session, Shot, WorldState
 
@@ -60,6 +60,9 @@ class Store:
                     task_id TEXT,
                     clip_path TEXT,
                     last_frame_path TEXT,
+                    first_frame_path TEXT,
+                    seam_psnr REAL,
+                    continuity_warning TEXT,
                     error TEXT,
                     created_at REAL NOT NULL,
                     finished_at REAL
@@ -67,6 +70,15 @@ class Store:
                 CREATE INDEX IF NOT EXISTS shots_session ON shots(session_id, idx);
                 """
             )
+            # Migrate databases created before the continuity columns existed.
+            existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(shots)")}
+            for column, decl in (
+                ("first_frame_path", "TEXT"),
+                ("seam_psnr", "REAL"),
+                ("continuity_warning", "TEXT"),
+            ):
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE shots ADD COLUMN {column} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -123,8 +135,9 @@ class Store:
         with self._conn:
             self._conn.execute(
                 "INSERT INTO shots (id, session_id, idx, intent, plan, status, task_id,"
-                " clip_path, last_frame_path, error, created_at, finished_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " clip_path, last_frame_path, first_frame_path, seam_psnr,"
+                " continuity_warning, error, created_at, finished_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shot.id,
                     shot.session_id,
@@ -135,6 +148,9 @@ class Store:
                     shot.task_id,
                     shot.clip_path,
                     shot.last_frame_path,
+                    shot.first_frame_path,
+                    shot.seam_psnr,
+                    shot.continuity_warning,
                     shot.error,
                     shot.created_at,
                     shot.finished_at,
@@ -145,12 +161,16 @@ class Store:
         with self._conn:
             self._conn.execute(
                 "UPDATE shots SET status = ?, task_id = ?, clip_path = ?, last_frame_path = ?,"
+                " first_frame_path = ?, seam_psnr = ?, continuity_warning = ?,"
                 " error = ?, finished_at = ? WHERE id = ?",
                 (
                     shot.status,
                     shot.task_id,
                     shot.clip_path,
                     shot.last_frame_path,
+                    shot.first_frame_path,
+                    shot.seam_psnr,
+                    shot.continuity_warning,
                     shot.error,
                     shot.finished_at,
                     shot.id,
@@ -179,6 +199,9 @@ class Store:
             task_id=row["task_id"],
             clip_path=row["clip_path"],
             last_frame_path=row["last_frame_path"],
+            first_frame_path=row["first_frame_path"],
+            seam_psnr=row["seam_psnr"],
+            continuity_warning=row["continuity_warning"],
             error=row["error"],
             created_at=row["created_at"],
             finished_at=row["finished_at"],
@@ -198,12 +221,24 @@ class Engine:
         self.director = director or build_director(settings)
         self.h3 = h3 or build_h3(settings)
         self._tasks: set[asyncio.Task] = set()
+        self._tracked: set[str] = set()
 
-    def spawn(self, coro) -> asyncio.Task:
+    def _track(self, shot_id: str) -> None:
+        self._tracked.add(shot_id)
+
+    def spawn(self, coro, shot_id: str | None = None) -> asyncio.Task:
         """Run a coroutine in the background without losing its reference."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        if shot_id:
+            self._tracked.add(shot_id)
+
+        def _done(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            if shot_id:
+                self._tracked.discard(shot_id)
+
+        task.add_done_callback(_done)
         return task
 
     async def aclose(self) -> None:
@@ -257,8 +292,18 @@ class Engine:
         session, shots = self.get(session_id)
         pending = [s for s in shots if s.status in PENDING]
         if len(pending) >= self.settings.max_pending_shots:
+            # A pending shot nobody is polling means an earlier process died
+            # mid-generation. Re-attach instead of locking the session forever.
+            untracked = [s for s in pending if s.id not in self._tracked]
+            for shot in untracked:
+                self.spawn(self.run_shot(shot.id), shot.id)
+            detail = (
+                " re-attached to it; try again in a moment"
+                if untracked
+                else ""
+            )
             raise EngineError(
-                f"{len(pending)} generation(s) already in flight; wait for them to finish"
+                f"{len(pending)} generation(s) already in flight; wait for them to finish{detail}"
             )
         if len(shots) >= session.max_shots:
             raise EngineError(f"session reached its cap of {session.max_shots} shots")
@@ -321,7 +366,8 @@ class Engine:
                 info.url, self.settings.clips_dir / f"{shot.id}.mp4"
             )
             frame = extract_last_frame(clip, self.settings.frames_dir / f"{shot.id}.jpg")
-        except (H3Error, MediaError) as exc:
+            first = extract_first_frame(clip, self.settings.frames_dir / f"{shot.id}_first.jpg")
+        except Exception as exc:  # a network blip must not kill the session
             shot.status = "failed"
             shot.error = str(exc)
             shot.finished_at = time.time()
@@ -330,6 +376,19 @@ class Engine:
 
         shot.clip_path = str(clip)
         shot.last_frame_path = str(frame)
+        shot.first_frame_path = str(first)
+
+        # Continuity probe: an i2v clip must open on the frame it was given.
+        source = shot.plan.first_frame
+        if source and Path(source).exists():
+            seam = frame_similarity(source, first)
+            shot.seam_psnr = seam
+            if seam is not None and seam < self.settings.seam_psnr_warn:
+                shot.continuity_warning = (
+                    f"this clip does not open on the previous clip's last frame "
+                    f"(PSNR {seam:.1f} dB < {self.settings.seam_psnr_warn:.0f} dB)"
+                )
+
         shot.status = "ready"
         shot.finished_at = time.time()
         self.store.update_shot(shot)
@@ -346,6 +405,40 @@ class Engine:
         if shot.status in PENDING:
             shot = await self.run_shot(shot.id)
         return shot
+
+    async def retry_shot(self, shot_id: str) -> Shot:
+        """Re-poll an already submitted task.
+
+        Never creates a new task, so a download that died after a successful
+        generation does not cost a second generation.
+        """
+        shot = self.store.get_shot(shot_id)
+        if shot is None:
+            raise EngineError(f"unknown shot {shot_id}")
+        if not shot.task_id:
+            raise EngineError("this shot was never submitted; send a new intent instead")
+        if shot.status == "ready":
+            return shot
+        shot.status = "running"
+        shot.error = None
+        shot.finished_at = None
+        self.store.update_shot(shot)
+        return await self.run_shot(shot_id)
+
+    async def resume_pending(self) -> list[str]:
+        """Re-attach to shots left in flight by a previous process.
+
+        Without this a crashed run leaves a shot in `running` forever, and with
+        one in-flight generation allowed per session the whole session stays
+        locked.
+        """
+        resumed: list[str] = []
+        for session in self.store.list_sessions():
+            for shot in self.store.list_shots(session.id):
+                if shot.status in PENDING and shot.task_id:
+                    self.spawn(self.run_shot(shot.id), shot.id)
+                    resumed.append(shot.id)
+        return resumed
 
     async def advance(self, session_id: str, intent: str = "继续前进") -> Shot | None:
         """Prefetch the next shot when a session is set to auto-advance."""
@@ -369,7 +462,7 @@ class Engine:
                 for session in self.store.list_sessions():
                     shot = await self.advance(session.id)
                     if shot is not None and shot.status in PENDING:
-                        self.spawn(self.run_shot(shot.id))
+                        self.spawn(self.run_shot(shot.id), shot.id)
             except asyncio.CancelledError:
                 raise
             except Exception:  # a bad session must not kill the loop

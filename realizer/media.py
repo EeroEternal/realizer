@@ -83,6 +83,53 @@ def extract_last_frame(video: str | Path, out: str | Path) -> Path:
     return out
 
 
+def extract_first_frame(video: str | Path, out: str | Path) -> Path:
+    """Write the first frame of `video` to `out` as JPEG."""
+    video = Path(video)
+    out = Path(out)
+    if not video.exists():
+        raise MediaError(f"video not found: {video}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _run(["-i", str(video), "-frames:v", "1", "-q:v", "2", str(out)])
+    if not out.exists() or out.stat().st_size == 0:
+        raise MediaError(f"no frame extracted from {video}")
+    return out
+
+
+def frame_similarity(a: str | Path, b: str | Path) -> float | None:
+    """PSNR in dB between two images, or None if it cannot be computed.
+
+    Used as a continuity probe: an i2v clip should start almost exactly on the
+    frame it was given, while a hard cut or a drifting model shows up as a
+    much lower score.
+    """
+    import re
+    import subprocess
+
+    proc = subprocess.run(
+        [
+            ffmpeg_path(),
+            "-hide_banner",
+            "-i",
+            str(a),
+            "-i",
+            str(b),
+            "-lavfi",
+            "psnr",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    match = re.search(r"average:([0-9.]+|inf)", proc.stderr)
+    if not match:
+        return None
+    value = match.group(1)
+    return 99.0 if value == "inf" else round(float(value), 2)
+
+
 def render_placeholder(out: str | Path, duration: int = 6, size: str = "1280x720") -> Path:
     """Render a synthetic clip with a burned-in clock (mock provider only).
 

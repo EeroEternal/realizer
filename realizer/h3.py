@@ -96,7 +96,9 @@ def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     limits = MODEL_LIMITS.get(settings.h3_model, MODEL_LIMITS["MiniMax-H3"])
     resolutions = limits["resolutions"]
     duration = plan.duration or settings.h3_duration
-    duration = max(int(limits["min"]), min(int(limits["max"]), int(duration)))
+    lowest = int(limits["min"])
+    highest = min(int(limits["max"]), max(lowest, int(settings.h3_max_duration or limits["max"])))
+    duration = max(lowest, min(highest, int(duration)))
     resolution = plan.resolution or settings.h3_resolution
     if resolution not in resolutions:
         # Fall back to the cheapest documented output rather than the largest.
@@ -239,6 +241,23 @@ class H3Client:
     def _url(self, path: str) -> str:
         return self.settings.h3_base_url.rstrip("/") + path
 
+    async def _with_retry(self, call, *, attempts: int = 3, delay: float | None = None):
+        """Retry transport failures on free, idempotent calls.
+
+        Only used for query and download. A create request is never retried:
+        the task may already have been accepted and billed.
+        """
+        pause = self.settings.h3_retry_delay if delay is None else delay
+        last: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                return await call()
+            except httpx.HTTPError as exc:
+                last = exc
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(pause * (attempt + 1))
+        raise H3Error(f"request failed after {attempts} attempts: {last}") from last
+
     async def create(self, plan: ShotPlan) -> str:
         payload = build_payload(plan, self.settings)
         try:
@@ -256,13 +275,14 @@ class H3Client:
         return str(task_id)
 
     async def query(self, task_id: str) -> TaskInfo:
-        try:
+        async def call() -> httpx.Response:
             response = await self._client.get(
                 self._url(f"/query/video_generation/{task_id}"), headers=self._headers()
             )
-        except httpx.HTTPError as exc:
-            raise H3Error(f"query request failed: {exc}") from exc
-        _raise_for_error(response)
+            _raise_for_error(response)
+            return response
+
+        response = await self._with_retry(call)
         body = _safe_json(response)
         # `response_format=task` nests the task; `flat` returns it at top level.
         task = body.get("task") if isinstance(body.get("task"), dict) else body
@@ -306,13 +326,17 @@ class H3Client:
         if not url.startswith(("http://", "https://")):
             shutil.copyfile(url, dest)
             return dest
-        async with self._client.stream("GET", url) as response:
-            if response.status_code >= 400:
-                raise H3Error(f"download failed with HTTP {response.status_code}")
-            with dest.open("wb") as handle:
-                async for chunk in response.aiter_bytes():
-                    handle.write(chunk)
-        return dest
+
+        async def call() -> Path:
+            async with self._client.stream("GET", url) as response:
+                if response.status_code >= 400:
+                    raise H3Error(f"download failed with HTTP {response.status_code}")
+                with dest.open("wb") as handle:
+                    async for chunk in response.aiter_bytes():
+                        handle.write(chunk)
+            return dest
+
+        return await self._with_retry(call)
 
 
 class MockH3:

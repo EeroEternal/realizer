@@ -3,8 +3,15 @@ import asyncio
 import pytest
 
 from realizer.config import Settings
-from realizer.h3 import MockH3
-from realizer.media import MediaError, extract_last_frame, to_media_url
+from realizer.h3 import H3Error, MockH3
+from realizer.media import (
+    MediaError,
+    extract_first_frame,
+    extract_last_frame,
+    frame_similarity,
+    render_placeholder,
+    to_media_url,
+)
 from realizer.pricing import estimate_session_cost, estimate_shot_cost
 from realizer.session import Engine, EngineError
 from realizer.world import ShotPlan
@@ -156,6 +163,174 @@ def test_shot_cap_and_auto_advance(tmp_path):
             capped = engine.new_session("a harbour", auto_advance=True, max_shots=1)
             await engine.act_and_run(capped.id, "往前走")
             assert await engine.advance(capped.id) is None
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_frame_similarity_of_identical_frames(tmp_path):
+    clip = render_placeholder(tmp_path / "clip.mp4", duration=1)
+    a = extract_first_frame(clip, tmp_path / "a.jpg")
+    b = extract_first_frame(clip, tmp_path / "b.jpg")
+    assert frame_similarity(a, b) == 99.0
+
+
+def test_continuity_probe_flags_a_bad_seam(tmp_path):
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+            seam_psnr_warn=99.0,
+        )
+        engine = Engine(settings, h3=MockH3(settings, delay=0.0))
+        try:
+            session = engine.new_session("a market")
+            first = await engine.act_and_run(session.id, "往前走")
+            second = await engine.act_and_run(session.id, "左转")
+            # t2v has no previous frame to compare against.
+            assert first.seam_psnr is None
+            assert first.continuity_warning is None
+            assert second.seam_psnr is not None
+            assert second.continuity_warning and "PSNR" in second.continuity_warning
+            assert second.first_frame_path
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_retry_recovers_a_failed_download_without_a_new_task(tmp_path):
+    class FlakyH3(MockH3):
+        def __init__(self, settings):
+            super().__init__(settings, delay=0.0)
+            self.creates = 0
+            self.fail_next_download = True
+
+        async def create(self, plan):
+            self.creates += 1
+            return await super().create(plan)
+
+        async def download(self, url, dest):
+            if self.fail_next_download:
+                self.fail_next_download = False
+                raise RuntimeError("TLS/SSL connection has been closed (EOF)")
+            return await super().download(url, dest)
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        h3 = FlakyH3(settings)
+        engine = Engine(settings, h3=h3)
+        try:
+            session = engine.new_session("a market")
+            shot = await engine.act_and_run(session.id, "往前走")
+            # The exception is recorded on the shot, not raised into the caller.
+            assert shot.status == "failed"
+            assert "TLS" in shot.error
+
+            recovered = await engine.retry_shot(shot.id)
+            assert recovered.status == "ready", recovered.error
+            assert h3.creates == 1  # no second paid generation
+            assert engine.estimated_cost(session.id) == 0.0  # mock provider
+
+            with pytest.raises(EngineError, match="unknown shot"):
+                await engine.retry_shot("nope")
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_resume_pending_picks_up_a_stuck_shot(tmp_path):
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        h3 = MockH3(settings, delay=0.0)
+        engine = Engine(settings, h3=h3)
+        session = engine.new_session("a market")
+        shot = await engine.act(session.id, "往前走")
+        assert shot.status == "submitted"
+        await engine.aclose()
+
+        # A fresh engine, as after a restart: the shot is still in flight.
+        restarted = Engine(settings, h3=h3)
+        try:
+            resumed = await restarted.resume_pending()
+            assert shot.id in resumed
+            for _ in range(100):
+                if restarted.store.get_shot(shot.id).status == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert restarted.store.get_shot(shot.id).status == "ready"
+            # The session is usable again.
+            follow_up = await restarted.act_and_run(session.id, "左转")
+            assert follow_up.status == "ready", follow_up.error
+        finally:
+            await restarted.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_act_reattaches_to_an_untracked_pending_shot(tmp_path):
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        h3 = MockH3(settings, delay=0.0)
+        engine = Engine(settings, h3=h3)
+        session = engine.new_session("a market")
+        shot = await engine.act(session.id, "往前走")
+        assert shot.status == "submitted"
+        await engine.aclose()
+
+        restarted = Engine(settings, h3=h3)
+        try:
+            with pytest.raises(EngineError, match="re-attached"):
+                await restarted.act(session.id, "左转")
+            for _ in range(100):
+                if restarted.store.get_shot(shot.id).status == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert restarted.store.get_shot(shot.id).status == "ready"
+        finally:
+            await restarted.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_retry_refuses_a_shot_that_was_never_submitted(tmp_path):
+    class RejectingH3(MockH3):
+        async def create(self, plan):
+            raise H3Error("rejected by the API")
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        engine = Engine(settings, h3=RejectingH3(settings))
+        try:
+            session = engine.new_session("a market")
+            shot = await engine.act(session.id, "往前走")
+            assert shot.status == "failed" and shot.task_id is None
+            with pytest.raises(EngineError, match="never submitted"):
+                await engine.retry_shot(shot.id)
         finally:
             await engine.aclose()
 
