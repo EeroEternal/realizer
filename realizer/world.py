@@ -63,6 +63,9 @@ class ShotPlan(BaseModel):
     duration: int | None = None
     resolution: str | None = None
     ratio: str | None = None
+    # Explicit opt-out of continuity: cut to a brand new scene instead of
+    # continuing from the previous clip's last frame.
+    hard_cut: bool = False
     rationale: str = ""
 
 

@@ -40,6 +40,7 @@ Return ONLY a JSON object, no prose, with this shape:
   "plan": {
     "prompt": "the H3 prompt, English, describes MOTION and what changes",
     "mode": "i2v" | "t2v" | "r2v",
+    "hard_cut": false,
     "duration": 4-15,
     "rationale": "why this shot"
   }
@@ -47,8 +48,10 @@ Return ONLY a JSON object, no prose, with this shape:
 
 Rules:
 - Default to mode "i2v": the previous clip's last frame becomes the first
-  frame, which is what keeps the world continuous. Use "t2v" only when the
-  location changes completely. Use "r2v" only when a reference asset exists.
+  frame, which is what keeps the world continuous. Use "t2v" only together
+  with "hard_cut": true, and only when the user asks for a completely
+  different place or time. Walking into a shop, turning a corner or a change
+  of weather is NOT a hard cut. Use "r2v" only when a reference asset exists.
 - The prompt describes motion and change, not a still image: camera path,
   what enters or leaves the frame, lighting or weather change, sound.
 - One clip, one job. No cuts, no text overlay, no scene change inside a clip.
@@ -200,6 +203,11 @@ class LLMDirector:
                         "model": self.settings.llm_model,
                         "messages": messages,
                         "temperature": 0.4,
+                        **(
+                            {"reasoning_effort": self.settings.llm_reasoning_effort}
+                            if self.settings.llm_reasoning_effort
+                            else {}
+                        ),
                     },
                 )
             if response.status_code >= 400:
@@ -228,34 +236,59 @@ class LLMDirector:
 
         patch = StatePatch.model_validate(data.get("patch") or {})
         plan_data = data.get("plan") or {}
+
+        # Only accept references that are real addresses or assets the world
+        # state already knows about; a hallucinated path would fail at the API.
+        known = {c.appearance_ref for c in state.characters if c.appearance_ref}
+
+        def _usable(value) -> bool:
+            return isinstance(value, str) and (
+                value.startswith(("http://", "https://", "data:", "mm_file://"))
+                or value in known
+            )
+
+        references = {
+            key: [v for v in (plan_data.get(key) or []) if _usable(v)]
+            for key in ("reference_images", "reference_videos", "reference_audios")
+        }
+
         plan = ShotPlan.model_validate(
             {
                 "prompt": plan_data.get("prompt", ""),
                 "mode": plan_data.get("mode", "i2v"),
+                "hard_cut": bool(plan_data.get("hard_cut", False)),
                 "duration": plan_data.get("duration"),
                 "ratio": plan_data.get("ratio"),
                 "rationale": plan_data.get("rationale", ""),
+                **references,
             }
         )
         if not plan.prompt.strip():
             raise ValueError("LLM returned an empty prompt")
 
         # Continuity is enforced here, not trusted to the model: a frame we
-        # already have must be reused unless the location actually changed.
+        # already have must be reused unless the director explicitly asks for
+        # a hard cut. Rewriting `location` is not a cut - the model does that
+        # on almost every turn.
         frame = state.continuity.last_frame
-        if plan.mode == "i2v" and not plan.first_frame:
-            if not frame:
-                plan.mode = "t2v"
+        if plan.hard_cut:
+            plan.mode = "t2v"
+            plan.first_frame = None
+        elif frame:
+            if plan.mode == "r2v" and (
+                plan.reference_images or plan.reference_videos or plan.reference_audios
+            ):
+                pass  # a real reference request wins over frame continuity
             else:
+                plan.mode = "i2v"
                 plan.first_frame = frame
-        elif plan.mode == "t2v" and frame and not patch.location:
-            plan.mode = "i2v"
-            plan.first_frame = frame
-        elif plan.mode == "r2v" and not (
-            plan.reference_images or plan.reference_videos or plan.reference_audios
-        ):
-            plan.mode = "i2v" if frame else "t2v"
-            plan.first_frame = frame
+        else:
+            if plan.mode == "i2v":
+                plan.mode = "t2v"
+            elif plan.mode == "r2v" and not (
+                plan.reference_images or plan.reference_videos or plan.reference_audios
+            ):
+                plan.mode = "t2v"
 
         return DirectorDecision(patch=patch, plan=plan, source=self.name)
 

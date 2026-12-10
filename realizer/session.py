@@ -18,6 +18,7 @@ from .config import Settings
 from .director import Director, build_director
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import MediaError, extract_last_frame
+from .pricing import estimate_session_cost, estimate_shot_cost
 from .world import Session, Shot, WorldState
 
 PENDING = {"planned", "submitted", "running"}
@@ -247,6 +248,10 @@ class Engine:
         self.store.update_session(session)
         return session
 
+    def estimated_cost(self, session_id: str) -> float:
+        _, shots = self.get(session_id)
+        return estimate_session_cost(shots, self.settings)
+
     # --- turns ------------------------------------------------------------
     async def act(self, session_id: str, intent: str) -> Shot:
         session, shots = self.get(session_id)
@@ -259,11 +264,23 @@ class Engine:
             raise EngineError(f"session reached its cap of {session.max_shots} shots")
 
         decision = await self.director.decide(session.state, intent)
-        decision.patch.apply(session.state)
-        session.state.touch()
         plan = clamp_plan(decision.plan, self.settings)
         if decision.warning:
             plan.rationale = f"{plan.rationale} [{decision.warning}]".strip()
+
+        # Budget guard runs before anything is submitted, so a refused turn
+        # costs nothing and leaves the world state untouched.
+        cost = estimate_shot_cost(plan, self.settings)
+        if self.settings.budget_usd > 0:
+            spent = estimate_session_cost(shots, self.settings)
+            if spent + cost > self.settings.budget_usd + 1e-9:
+                raise EngineError(
+                    f"budget guard: about ${spent:.2f} spent + ${cost:.2f} for this shot "
+                    f"exceeds REALIZER_BUDGET_USD=${self.settings.budget_usd:.2f}"
+                )
+
+        decision.patch.apply(session.state)
+        session.state.touch()
 
         shot = Shot(
             session_id=session_id,

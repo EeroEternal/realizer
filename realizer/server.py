@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .pricing import USD_PER_SECOND, estimate_session_cost
 from .session import Engine, EngineError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -72,6 +73,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "director": getattr(_engine().director, "name", "unknown"),
             "h3_key_configured": bool(settings.h3_api_key),
             "llm_key_configured": bool(settings.llm_api_key),
+            "budget_usd": settings.budget_usd,
+            "usd_per_second": USD_PER_SECOND.get(settings.h3_model, {}).get(
+                settings.h3_resolution
+            ),
         }
 
     @app.post("/api/sessions")
@@ -98,6 +103,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "session": session.model_dump(mode="json"),
             "shots": [s.model_dump(mode="json") for s in shots],
+            "estimated_cost_usd": estimate_session_cost(shots, settings),
+            "budget_usd": settings.budget_usd,
         }
 
     @app.post("/api/sessions/{session_id}/act")

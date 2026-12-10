@@ -75,6 +75,7 @@
     <div class="panel">
       <h2>世界</h2>
       <div id="world" class="muted">尚未创建会话</div>
+      <div id="cost" class="muted" style="margin-top:8px"></div>
       <img id="frame" class="frame" alt="上一段末帧" hidden />
     </div>
 
@@ -221,6 +222,8 @@ async function refresh() {
     const body = await api(`/api/sessions/${sessionId}`);
     renderWorld(body.session.state);
     renderShots(body.shots);
+    const budget = body.budget_usd > 0 ? ` / 上限 $${body.budget_usd.toFixed(2)}` : '';
+    $('cost').textContent = `预估花费 $${(body.estimated_cost_usd || 0).toFixed(2)}${budget}（按官方目录价估算，以控制台为准）`;
     $('auto').checked = !!body.session.auto_advance;
     const ready = body.shots.filter((s) => s.status === 'ready');
     const last = ready[ready.length - 1];

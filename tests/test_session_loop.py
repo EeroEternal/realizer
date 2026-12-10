@@ -5,18 +5,86 @@ import pytest
 from realizer.config import Settings
 from realizer.h3 import MockH3
 from realizer.media import MediaError, extract_last_frame, to_media_url
+from realizer.pricing import estimate_session_cost, estimate_shot_cost
 from realizer.session import Engine, EngineError
+from realizer.world import ShotPlan
 
 
-def make_engine(tmp_path) -> Engine:
+def make_engine(tmp_path, **overrides) -> Engine:
     settings = Settings(
         h3_provider="mock",
         h3_poll_interval=0.05,
         h3_poll_timeout=30,
         data_dir=str(tmp_path / "data"),
         director="rule",
+        **overrides,
     )
     return Engine(settings, h3=MockH3(settings, delay=0.0))
+
+
+def test_cost_estimates_use_list_prices():
+    settings = Settings(
+        h3_provider="minimax",
+        h3_model="MiniMax-H3-Highspeed",
+        h3_resolution="768P",
+        h3_duration=5,
+    )
+    plan = ShotPlan(prompt="x", mode="t2v", duration=5, resolution="768P")
+    assert estimate_shot_cost(plan, settings) == 0.30
+    assert estimate_shot_cost(plan, Settings(h3_provider="mock")) == 0.0
+
+
+def test_budget_guard_blocks_before_submitting(tmp_path):
+    async def scenario():
+        settings = Settings(
+            h3_provider="minimax",
+            h3_model="MiniMax-H3-Highspeed",
+            h3_resolution="768P",
+            h3_duration=5,
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+            budget_usd=0.25,
+        )
+        engine = Engine(settings, h3=MockH3(settings, delay=0.0))
+        try:
+            session = engine.new_session("a market")
+            with pytest.raises(EngineError, match="budget guard"):
+                await engine.act(session.id, "往前走")
+            # Nothing was submitted, so nothing can have been billed.
+            _, shots = engine.get(session.id)
+            assert shots == []
+            assert engine.estimated_cost(session.id) == 0.0
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_budget_guard_allows_what_fits(tmp_path):
+    async def scenario():
+        settings = Settings(
+            h3_provider="minimax",
+            h3_model="MiniMax-H3-Highspeed",
+            h3_resolution="768P",
+            h3_duration=5,
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+            budget_usd=0.5,
+        )
+        engine = Engine(settings, h3=MockH3(settings, delay=0.0))
+        try:
+            session = engine.new_session("a market")
+            first = await engine.act_and_run(session.id, "往前走")
+            assert first.status == "ready", first.error
+            assert engine.estimated_cost(session.id) == 0.30
+            with pytest.raises(EngineError, match="budget guard"):
+                await engine.act(session.id, "左转")
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_to_media_url_passthrough_and_inlining(tmp_path):

@@ -71,10 +71,12 @@ def test_reference_roles_and_limits():
     assert payload["content"][1]["role"] == "reference_image"
 
 
-def test_t2v_rejects_adaptive_ratio():
+def test_t2v_never_sends_adaptive_ratio():
     plan = ShotPlan(prompt="x", mode="t2v", ratio="adaptive")
-    with pytest.raises(H3Error, match="explicit ratio"):
-        build_payload(plan, settings())
+    # t2v requires a concrete ratio, so an adaptive request falls back to the
+    # configured one instead of failing at the API.
+    payload = build_payload(plan, settings())
+    assert payload["ratio"] == "16:9"
 
 
 def test_empty_and_overlong_prompts_are_rejected():
@@ -90,6 +92,94 @@ def test_clamp_plan_respects_model_limits():
     assert clamped.duration == 15
     assert clamped.resolution == "768P"
     assert clamped.ratio == "16:9"
+
+
+def test_highspeed_rejects_2k_and_max_starts_at_five_seconds():
+    highspeed = Settings(h3_model="MiniMax-H3-Highspeed", h3_resolution="2K")
+    clamped = clamp_plan(ShotPlan(prompt="x", mode="t2v", duration=4), highspeed)
+    assert clamped.resolution == "768P"
+
+    max_settings = Settings(h3_model="MiniMax-H3-Max", h3_resolution="768P")
+    clamped = clamp_plan(ShotPlan(prompt="x", mode="t2v", duration=4), max_settings)
+    assert clamped.duration == 5
+
+
+def test_lite_uses_a_concrete_ratio_for_i2v():
+    lite = Settings(h3_model="MiniMax-H3-Lite", h3_resolution="768P", h3_ratio="16:9")
+    clamped = clamp_plan(ShotPlan(prompt="x", mode="i2v", first_frame=FRAME), lite)
+    assert clamped.ratio == "16:9"
+
+
+def test_optional_fields_are_only_sent_when_used():
+    plan = ShotPlan(prompt="x", mode="t2v")
+    assert "audio" not in build_payload(plan, settings())
+    assert "extra" not in build_payload(plan, settings())
+
+    quiet = Settings(h3_model="MiniMax-H3", h3_audio=False, h3_prompt_expansion="balanced")
+    payload = build_payload(plan, quiet)
+    assert payload["audio"] is False
+    # prompt_expansion_mode is Max-only, so it must not leak onto MiniMax-H3.
+    assert "extra" not in payload
+
+    max_settings = Settings(h3_model="MiniMax-H3-Max", h3_prompt_expansion="quality")
+    assert build_payload(plan, max_settings)["extra"] == {"prompt_expansion_mode": "quality"}
+
+
+def test_query_accepts_task_and_flat_shapes():
+    import httpx
+
+    from realizer.h3 import H3Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/video_generation"):
+            return httpx.Response(200, json={"task_id": "t-1"})
+        if "flat" in request.url.path:
+            return httpx.Response(
+                200,
+                json={"id": "t-2", "status": "succeeded", "content": {"url": "https://x/y.mp4"}},
+            )
+        return httpx.Response(
+            200,
+            json={"task": {"id": "t-1", "status": "running", "content": {}}},
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        h3 = H3Client(Settings(h3_api_key="k"), client=client)
+        assert await h3.create(ShotPlan(prompt="x", mode="t2v")) == "t-1"
+        nested = await h3.query("t-1")
+        assert (nested.status, nested.url) == ("running", None)
+        flat = await h3.query("flat")
+        assert (flat.status, flat.url) == ("succeeded", "https://x/y.mp4")
+
+    asyncio.run(scenario())
+
+
+def test_http_errors_surface_code_and_request_id():
+    import httpx
+
+    from realizer.h3 import H3Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            402,
+            json={
+                "type": "error",
+                "error": {"type": "insufficient_credits", "message": "no credits"},
+                "request_id": "req-9",
+            },
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        h3 = H3Client(Settings(h3_api_key="k"), client=client)
+        with pytest.raises(H3Error) as excinfo:
+            await h3.create(ShotPlan(prompt="x", mode="t2v"))
+        assert excinfo.value.http_status == 402
+        assert excinfo.value.request_id == "req-9"
+        assert "req-9" in str(excinfo.value)
+
+    asyncio.run(scenario())
 
 
 def test_rule_director_starts_t2v_then_continues_from_last_frame():
@@ -138,10 +228,61 @@ def test_llm_director_parses_json_and_enforces_continuity():
         }
     )
     decision = director._parse(content, state)
-    # t2v without a location change would break continuity, so it is upgraded.
+    # t2v without an explicit hard cut would break continuity, so it is upgraded.
     assert decision.plan.mode == "i2v"
     assert decision.plan.first_frame == "/tmp/frame.jpg"
     assert decision.plan.duration == 8
+
+
+def test_location_rewrite_is_not_a_hard_cut():
+    state = WorldState(location="a market")
+    state.continuity.last_frame = "/tmp/frame.jpg"
+    content = json.dumps(
+        {
+            "patch": {"location": "inside the convenience store"},
+            "plan": {"prompt": "The camera walks through the door.", "mode": "t2v"},
+        }
+    )
+    decision = LLMDirector(settings())._parse(content, state)
+    assert decision.plan.mode == "i2v"
+    assert decision.plan.first_frame == "/tmp/frame.jpg"
+
+
+def test_explicit_hard_cut_drops_the_frame():
+    state = WorldState(location="a market")
+    state.continuity.last_frame = "/tmp/frame.jpg"
+    content = json.dumps(
+        {
+            "patch": {"location": "a sunny beach at noon"},
+            "plan": {"prompt": "Waves roll in.", "mode": "i2v", "hard_cut": True},
+        }
+    )
+    decision = LLMDirector(settings())._parse(content, state)
+    assert decision.plan.mode == "t2v"
+    assert decision.plan.first_frame is None
+
+
+def test_reference_request_survives_continuity():
+    state = WorldState(location="a market")
+    state.continuity.last_frame = "/tmp/frame.jpg"
+    content = json.dumps(
+        {
+            "plan": {
+                "prompt": "Keep the character from image 1.",
+                "mode": "r2v",
+                "reference_images": [FRAME],
+            }
+        }
+    )
+    decision = LLMDirector(settings())._parse(content, state)
+    assert decision.plan.mode == "r2v"
+    assert decision.plan.first_frame is None
+
+
+def test_without_a_frame_i2v_becomes_t2v():
+    content = json.dumps({"plan": {"prompt": "A street.", "mode": "i2v"}})
+    decision = LLMDirector(settings())._parse(content, WorldState(location="a market"))
+    assert decision.plan.mode == "t2v"
 
 
 def test_llm_director_rejects_empty_prompt():

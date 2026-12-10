@@ -61,6 +61,8 @@ class Settings(BaseModel):
     h3_poll_interval: float = 3.0
     h3_poll_timeout: float = 900.0
     h3_aigc_watermark: bool = False
+    h3_audio: bool = True
+    h3_prompt_expansion: str = ""
 
     # --- Director LLM (OpenAI-compatible chat completions) -----------------
     director: str = Field(default="auto", description="auto | llm | rule")
@@ -68,15 +70,27 @@ class Settings(BaseModel):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
     llm_timeout: float = 60.0
+    # MiniMax M-series thinking depth (low/medium/high/xhigh/max). Empty means
+    # do not send the field.
+    llm_reasoning_effort: str = ""
 
     # --- Storage / loop ----------------------------------------------------
     data_dir: str = "data"
     # One in-flight generation per session: the next shot must be planned from
     # the finished clip's last frame, so parallel shots would break continuity.
     max_pending_shots: int = 1
+    # Optional hard cap on estimated list-price spend per session, in USD.
+    # 0 disables the guard.
+    budget_usd: float = 0.0
 
     @classmethod
     def from_env(cls) -> "Settings":
+        try:  # optional: lets a local .env work without exporting anything
+            from dotenv import load_dotenv
+
+            load_dotenv()
+        except ImportError:
+            pass
         return cls(
             h3_provider=_env("REALIZER_H3_PROVIDER", default="minimax"),
             h3_api_key=_env("REALIZER_H3_API_KEY", "MINIMAX_API_KEY"),
@@ -90,13 +104,17 @@ class Settings(BaseModel):
             h3_poll_interval=_env_float("REALIZER_H3_POLL_INTERVAL", 3.0),
             h3_poll_timeout=_env_float("REALIZER_H3_POLL_TIMEOUT", 900.0),
             h3_aigc_watermark=_env_bool("REALIZER_H3_AIGC_WATERMARK", False),
+            h3_audio=_env_bool("REALIZER_H3_AUDIO", True),
+            h3_prompt_expansion=_env("REALIZER_H3_PROMPT_EXPANSION"),
             director=_env("REALIZER_DIRECTOR", default="auto"),
             llm_base_url=_env("REALIZER_LLM_BASE_URL", default="https://api.openai.com/v1"),
             llm_api_key=_env("REALIZER_LLM_API_KEY", "OPENAI_API_KEY"),
             llm_model=_env("REALIZER_LLM_MODEL", default="gpt-4o-mini"),
             llm_timeout=_env_float("REALIZER_LLM_TIMEOUT", 60.0),
+            llm_reasoning_effort=_env("REALIZER_LLM_REASONING_EFFORT"),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),
             max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
+            budget_usd=_env_float("REALIZER_BUDGET_USD", 0.0),
         )
 
     @property

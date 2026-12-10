@@ -1,17 +1,23 @@
 """MiniMax H3 V2 client.
 
-Contract (verified against the official V2 docs, 2026-10):
+Contract, read from the official international docs on 2026-12-11
+(https://platform.minimax.io/docs/api-reference/video-generation-v2-create and
+.../video-generation-v2-query):
 
 * create:  ``POST {base}/video_generation``      -> ``{"task_id": "..."}``
 * query:   ``GET  {base}/query/video_generation/{task_id}``
            -> ``{"task": {"id", "status", "content": {"url"}, "error": {...}}}``
+           (``response_format=flat`` returns the task at the top level)
 * status:  ``queued`` / ``running`` / ``succeeded`` / ``failed`` / ``cancelled``
 * ``first_frame`` / ``last_frame`` roles are mutually exclusive with
   ``reference_*`` roles.
+* t2v requires a concrete ratio; i2v is always ``adaptive``; r2v defaults to
+  ``adaptive`` except on Lite / NC, which do not support it yet.
 * a create request whose outcome is uncertain must not be blindly resent.
 
-Only the request shapes are verified here; latency, cost and quality of a
-real generation are not, and depend on the account and model variant.
+Request shapes are verified against the docs and one live generation; latency,
+cost and continuity quality are measured, not guaranteed, and depend on the
+account, model variant and resolution.
 """
 
 from __future__ import annotations
@@ -30,9 +36,18 @@ from .media import MediaError, render_placeholder, to_media_url
 from .world import ShotPlan
 
 MODEL_LIMITS: dict[str, dict[str, object]] = {
-    "MiniMax-H3": {"resolutions": {"768P", "2K"}, "min": 4, "max": 15},
+    "MiniMax-H3": {"resolutions": {"480P", "768P", "2K"}, "min": 4, "max": 15},
+    "MiniMax-H3-Highspeed": {"resolutions": {"480P", "768P"}, "min": 4, "max": 15},
+    "MiniMax-H3-Lite": {"resolutions": {"480P", "768P"}, "min": 4, "max": 15},
     "MiniMax-H3-Max": {"resolutions": {"480P", "768P"}, "min": 5, "max": 15},
+    "MiniMax-H3-Max-Turbo": {"resolutions": {"480P", "768P"}, "min": 5, "max": 15},
+    "MiniMax-H3-MG": {"resolutions": {"768P", "2K"}, "min": 4, "max": 15},
+    "MiniMax-H3-NC": {"resolutions": {"480P", "768P"}, "min": 4, "max": 15},
 }
+# Lite and NC do not support `adaptive` yet; they need a concrete ratio.
+NO_ADAPTIVE_RATIO = {"MiniMax-H3-Lite", "MiniMax-H3-NC"}
+# Only these accept `extra.prompt_expansion_mode`.
+SUPPORTS_EXTRA = {"MiniMax-H3-Max", "MiniMax-H3-Max-Turbo"}
 RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive"}
 MAX_TEXT_CHARS = 7000
 MAX_REFERENCE_IMAGES = 9
@@ -86,9 +101,19 @@ def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     if resolution not in resolutions:
         # Fall back to the cheapest documented output rather than the largest.
         resolution = "768P" if "768P" in resolutions else sorted(resolutions)[0]
-    ratio = plan.ratio or (settings.h3_ratio if plan.mode == "t2v" else "adaptive")
-    if ratio not in RATIOS:
-        ratio = "16:9"
+
+    explicit = plan.ratio if plan.ratio in RATIOS and plan.ratio != "adaptive" else None
+    if explicit is None:
+        explicit = settings.h3_ratio if settings.h3_ratio in RATIOS else "16:9"
+    if explicit == "adaptive":
+        explicit = "16:9"
+    if plan.mode == "t2v":
+        ratio = explicit  # t2v requires a concrete ratio
+    elif settings.h3_model in NO_ADAPTIVE_RATIO:
+        ratio = explicit
+    else:
+        # i2v is always adaptive (driven by the input frame); r2v defaults to it.
+        ratio = "adaptive"
     return plan.model_copy(
         update={"duration": duration, "resolution": resolution, "ratio": ratio}
     )
@@ -151,6 +176,10 @@ def build_payload(plan: ShotPlan, settings: Settings) -> dict:
         "duration": plan.duration,
         "ratio": plan.ratio,
     }
+    if not settings.h3_audio:
+        payload["audio"] = False
+    if settings.h3_prompt_expansion and settings.h3_model in SUPPORTS_EXTRA:
+        payload["extra"] = {"prompt_expansion_mode": settings.h3_prompt_expansion}
     if settings.h3_aigc_watermark:
         payload["aigc_watermark"] = True
     return payload
@@ -234,7 +263,9 @@ class H3Client:
         except httpx.HTTPError as exc:
             raise H3Error(f"query request failed: {exc}") from exc
         _raise_for_error(response)
-        task = _safe_json(response).get("task") or {}
+        body = _safe_json(response)
+        # `response_format=task` nests the task; `flat` returns it at top level.
+        task = body.get("task") if isinstance(body.get("task"), dict) else body
         status = str(task.get("status", "running"))
         content = task.get("content") or {}
         error = task.get("error") or {}
