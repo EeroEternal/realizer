@@ -1,0 +1,136 @@
+"""ffmpeg helpers and media URL resolution.
+
+H3 accepts public URLs, `mm_file://{id}` or data URIs. Locally extracted
+frames are small JPEGs, so they are inlined as data URIs instead of forcing
+the project to run a public file server.
+"""
+
+from __future__ import annotations
+
+import base64
+import mimetypes
+import shutil
+import subprocess
+from pathlib import Path
+
+_MIME_OVERRIDES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+}
+
+
+class MediaError(RuntimeError):
+    pass
+
+
+def ffmpeg_path() -> str:
+    """System ffmpeg, else the binary bundled with imageio-ffmpeg."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:  # optional dependency, only used as a fallback
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:  # pragma: no cover - depends on environment
+        raise MediaError(
+            "ffmpeg not found. Install it (brew install ffmpeg) or "
+            "`pip install imageio-ffmpeg`."
+        ) from exc
+
+
+def _run(args: list[str]) -> None:
+    cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise MediaError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
+
+
+def extract_last_frame(video: str | Path, out: str | Path) -> Path:
+    """Write the final frame of `video` to `out` as JPEG."""
+    video = Path(video)
+    out = Path(out)
+    if not video.exists():
+        raise MediaError(f"video not found: {video}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # -sseof seeks near the end; -update 1 keeps overwriting so the last
+    # decoded frame is the one left on disk.
+    _run(
+        [
+            "-sseof",
+            "-1",
+            "-i",
+            str(video),
+            "-update",
+            "1",
+            "-q:v",
+            "2",
+            "-frames:v",
+            "1",
+            str(out),
+        ]
+    )
+    if not out.exists() or out.stat().st_size == 0:
+        raise MediaError(f"no frame extracted from {video}")
+    return out
+
+
+def render_placeholder(out: str | Path, duration: int = 6, size: str = "1280x720") -> Path:
+    """Render a synthetic clip with a burned-in clock (mock provider only).
+
+    testsrc2 draws a running frame counter, which makes continuity and
+    frame-extraction bugs visible without spending H3 credits.
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _run(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={size}:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            str(duration),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(out),
+        ]
+    )
+    return out
+
+
+def guess_mime(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix in _MIME_OVERRIDES:
+        return _MIME_OVERRIDES[suffix]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def to_media_url(value: str) -> str:
+    """Normalise a media reference into something the H3 API accepts."""
+    if value.startswith(("http://", "https://", "data:", "mm_file://")):
+        return value
+    path = Path(value)
+    if not path.exists():
+        raise MediaError(f"media reference not found: {value}")
+    mime = guess_mime(path)
+    payload = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{payload}"

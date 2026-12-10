@@ -1,0 +1,122 @@
+"""Environment-driven settings for Realizer.
+
+Every knob is read from the environment so the same code runs against the
+official MiniMax H3 API, a self-hosted H3 gateway, or the offline mock.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+
+def _env(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+class Settings(BaseModel):
+    """Runtime configuration. See `.env.example` for the variable names."""
+
+    # --- H3 realizer -------------------------------------------------------
+    h3_provider: str = Field(default="minimax", description="minimax | mock")
+    h3_api_key: str = ""
+    h3_base_url: str = "https://api.minimax.cn/v2"
+    h3_model: str = "MiniMax-H3"
+    h3_resolution: str = "768P"
+    h3_ratio: str = "16:9"
+    h3_duration: int = 6
+    h3_poll_interval: float = 3.0
+    h3_poll_timeout: float = 900.0
+    h3_aigc_watermark: bool = False
+
+    # --- Director LLM (OpenAI-compatible chat completions) -----------------
+    director: str = Field(default="auto", description="auto | llm | rule")
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout: float = 60.0
+
+    # --- Storage / loop ----------------------------------------------------
+    data_dir: str = "data"
+    # One in-flight generation per session: the next shot must be planned from
+    # the finished clip's last frame, so parallel shots would break continuity.
+    max_pending_shots: int = 1
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            h3_provider=_env("REALIZER_H3_PROVIDER", default="minimax"),
+            h3_api_key=_env("REALIZER_H3_API_KEY", "MINIMAX_API_KEY"),
+            h3_base_url=_env(
+                "REALIZER_H3_BASE_URL", default="https://api.minimax.cn/v2"
+            ),
+            h3_model=_env("REALIZER_H3_MODEL", default="MiniMax-H3"),
+            h3_resolution=_env("REALIZER_H3_RESOLUTION", default="768P"),
+            h3_ratio=_env("REALIZER_H3_RATIO", default="16:9"),
+            h3_duration=_env_int("REALIZER_H3_DURATION", 6),
+            h3_poll_interval=_env_float("REALIZER_H3_POLL_INTERVAL", 3.0),
+            h3_poll_timeout=_env_float("REALIZER_H3_POLL_TIMEOUT", 900.0),
+            h3_aigc_watermark=_env_bool("REALIZER_H3_AIGC_WATERMARK", False),
+            director=_env("REALIZER_DIRECTOR", default="auto"),
+            llm_base_url=_env("REALIZER_LLM_BASE_URL", default="https://api.openai.com/v1"),
+            llm_api_key=_env("REALIZER_LLM_API_KEY", "OPENAI_API_KEY"),
+            llm_model=_env("REALIZER_LLM_MODEL", default="gpt-4o-mini"),
+            llm_timeout=_env_float("REALIZER_LLM_TIMEOUT", 60.0),
+            data_dir=_env("REALIZER_DATA_DIR", default="data"),
+            max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
+        )
+
+    @property
+    def data_path(self) -> Path:
+        path = Path(self.data_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def clips_dir(self) -> Path:
+        path = self.data_path / "clips"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def frames_dir(self) -> Path:
+        path = self.data_path / "frames"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_path / "realizer.db"

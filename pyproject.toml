@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "realizer"
+version = "0.1.0"
+description = "LLM universe + agent director + MiniMax H3 realizer: an interactive generated world loop"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "fastapi>=0.111",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+# Fallback ffmpeg binary when the system has none.
+media = ["imageio-ffmpeg>=0.5"]
+
+[project.scripts]
+realizer = "realizer.cli:main"
+
+[tool.setuptools]
+packages = ["realizer"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

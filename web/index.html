@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Realizer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; background: #0d0f12; color: #e6e8eb; }
+  header { padding: 14px 20px; border-bottom: 1px solid #1e232a; display: flex; gap: 12px; align-items: baseline; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .04em; }
+  header span { color: #7d8794; font-size: 12px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  video { width: 100%; background: #000; border-radius: 8px; aspect-ratio: 16 / 9; }
+  .panel { background: #14171c; border: 1px solid #1e232a; border-radius: 8px; padding: 14px; }
+  .panel + .panel { margin-top: 16px; }
+  h2 { font-size: 13px; margin: 0 0 10px; color: #9aa4b1; font-weight: 600; letter-spacing: .04em; }
+  label { display: block; font-size: 12px; color: #7d8794; margin: 8px 0 4px; }
+  input, button { font: inherit; }
+  input[type=text], input[type=number] { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #262c35; background: #0d0f12; color: inherit; }
+  button { padding: 8px 12px; border-radius: 6px; border: 1px solid #2c343f; background: #1b2027; color: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: #232a33; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: #2f6fde; border-color: #2f6fde; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 auto; }
+  .quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+  .shot { border-top: 1px solid #1e232a; padding: 10px 0; }
+  .shot:first-child { border-top: 0; }
+  .shot .head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: #9aa4b1; }
+  .shot .prompt { font-size: 12px; color: #c5cad1; margin-top: 4px; word-break: break-word; }
+  .badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid #2c343f; }
+  .ready { color: #6fd08c; border-color: #245c39; }
+  .failed { color: #f2777a; border-color: #6b2b2d; }
+  .running, .submitted, .planned { color: #e3c36a; border-color: #5d4d22; }
+  .muted { color: #7d8794; font-size: 12px; }
+  .frame { width: 100%; border-radius: 6px; margin-top: 8px; border: 1px solid #1e232a; }
+  #error { color: #f2777a; font-size: 12px; min-height: 18px; margin-top: 8px; }
+  .toggle { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #9aa4b1; }
+  .toggle input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Realizer</h1>
+  <span id="health">连接中…</span>
+</header>
+
+<main>
+  <section>
+    <video id="player" controls playsinline></video>
+    <div class="panel" style="margin-top:16px">
+      <h2>意图</h2>
+      <div class="quick">
+        <button data-intent="往前走">前进</button>
+        <button data-intent="左转">左转</button>
+        <button data-intent="右转">右转</button>
+        <button data-intent="停下观察">停下观察</button>
+      </div>
+      <div class="row">
+        <input id="intent" type="text" placeholder="例如：往前走，左转进那个便利店" />
+        <button class="primary" id="send" style="flex:0 0 auto">生成下一段</button>
+      </div>
+      <div class="toggle">
+        <input type="checkbox" id="auto" />
+        <label for="auto" style="margin:0">自动续拍（当前片段播完后自动生成下一段，会持续消耗额度）</label>
+      </div>
+      <div id="error"></div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="panel">
+      <h2>世界</h2>
+      <div id="world" class="muted">尚未创建会话</div>
+      <img id="frame" class="frame" alt="上一段末帧" hidden />
+    </div>
+
+    <div class="panel">
+      <h2>新会话</h2>
+      <label for="location">初始场景</label>
+      <input id="location" type="text" value="Tokyo night street, neon signs, light rain" />
+      <div class="row">
+        <div>
+          <label for="tod">时间</label>
+          <input id="tod" type="text" value="night" />
+        </div>
+        <div>
+          <label for="weather">天气</label>
+          <input id="weather" type="text" value="light rain" />
+        </div>
+      </div>
+      <label for="style">风格</label>
+      <input id="style" type="text" value="cinematic, 35mm film grain, natural light" />
+      <label for="maxShots">本会话最多片段数</label>
+      <input id="maxShots" type="number" min="1" max="200" value="12" />
+      <button id="create" style="margin-top:12px; width:100%">创建会话</button>
+    </div>
+
+    <div class="panel">
+      <h2>镜头队列</h2>
+      <div id="shots" class="muted">暂无镜头</div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const player = $('player');
+let sessionId = localStorage.getItem('realizer.session') || null;
+let nextIndex = 0;
+let playing = false;
+let busy = false;
+
+function showError(msg) { $('error').textContent = msg || ''; }
+
+async function api(path, options) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+  return body;
+}
+
+async function loadHealth() {
+  try {
+    const h = await api('/api/health');
+    $('health').textContent =
+      `${h.h3_provider} · ${h.h3_model} · ${h.h3_resolution} · ${h.h3_duration}s · director=${h.director}` +
+      (h.h3_provider === 'minimax' && !h.h3_key_configured ? ' · 未配置 H3 key' : '');
+  } catch (err) { $('health').textContent = '后端不可用'; }
+}
+
+async function createSession() {
+  showError('');
+  try {
+    const body = await api('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        location: $('location').value,
+        time_of_day: $('tod').value,
+        weather: $('weather').value,
+        style: $('style').value,
+        max_shots: Number($('maxShots').value) || 12,
+      }),
+    });
+    sessionId = body.session.id;
+    localStorage.setItem('realizer.session', sessionId);
+    nextIndex = 0; playing = false; player.removeAttribute('src');
+    await refresh();
+  } catch (err) { showError(err.message); }
+}
+
+async function sendIntent(intent) {
+  if (!sessionId) { showError('先创建一个会话'); return; }
+  if (busy) return;
+  busy = true; showError('');
+  try {
+    await api(`/api/sessions/${sessionId}/act`, {
+      method: 'POST',
+      body: JSON.stringify({ intent }),
+    });
+    $('intent').value = '';
+    await refresh();
+  } catch (err) { showError(err.message); }
+  finally { busy = false; }
+}
+
+function renderWorld(state) {
+  const rows = [
+    ['场景', state.location],
+    ['时间/天气', `${state.time_of_day} · ${state.weather}`],
+    ['镜头', state.camera.movement],
+    ['叙事', state.narrative || '—'],
+    ['物体', (state.objects || []).join('、') || '—'],
+    ['回合', state.turn],
+  ];
+  $('world').innerHTML = rows
+    .map(([k, v]) => `<div><span class="muted">${k}：</span>${escapeHtml(String(v))}</div>`)
+    .join('');
+}
+
+function renderShots(shots) {
+  if (!shots.length) { $('shots').innerHTML = '<span class="muted">暂无镜头</span>'; return; }
+  $('shots').innerHTML = shots.slice().reverse().map((s) => {
+    const latency = s.finished_at ? `${(s.finished_at - s.created_at).toFixed(1)}s` : '…';
+    return `<div class="shot">
+      <div class="head">
+        <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s</span>
+        <span class="badge ${s.status}">${s.status} · ${latency}</span>
+      </div>
+      <div class="prompt">${escapeHtml(s.plan.prompt)}</div>
+      ${s.error ? `<div class="prompt" style="color:#f2777a">${escapeHtml(s.error)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function escapeHtml(str) {
+  return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function maybePlay(shots) {
+  if (playing) return;
+  const shot = shots.find((s) => s.index === nextIndex && s.status === 'ready');
+  if (!shot) return;
+  playing = true;
+  player.src = `/api/shots/${shot.id}/clip`;
+  player.play().catch(() => { playing = false; });
+}
+
+player.addEventListener('ended', () => { playing = false; nextIndex += 1; refresh(); });
+player.addEventListener('error', () => { if (playing) { playing = false; nextIndex += 1; } });
+
+async function refresh() {
+  if (!sessionId) return;
+  try {
+    const body = await api(`/api/sessions/${sessionId}`);
+    renderWorld(body.session.state);
+    renderShots(body.shots);
+    $('auto').checked = !!body.session.auto_advance;
+    const ready = body.shots.filter((s) => s.status === 'ready');
+    const last = ready[ready.length - 1];
+    if (last) { $('frame').hidden = false; $('frame').src = `/api/shots/${last.id}/frame`; }
+    else { $('frame').hidden = true; }
+    maybePlay(body.shots);
+  } catch (err) {
+    sessionId = null;
+    localStorage.removeItem('realizer.session');
+    $('world').textContent = '会话已失效，请新建';
+    $('shots').innerHTML = '<span class="muted">暂无镜头</span>';
+  }
+}
+
+$('create').addEventListener('click', createSession);
+$('send').addEventListener('click', () => sendIntent($('intent').value.trim()));
+$('intent').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('send').click(); });
+document.querySelectorAll('.quick button').forEach((b) =>
+  b.addEventListener('click', () => sendIntent(b.dataset.intent)));
+$('auto').addEventListener('change', async (e) => {
+  if (!sessionId) return;
+  try { await api(`/api/sessions/${sessionId}/auto`, {
+    method: 'POST', body: JSON.stringify({ enabled: e.target.checked }) }); }
+  catch (err) { showError(err.message); }
+});
+
+loadHealth();
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

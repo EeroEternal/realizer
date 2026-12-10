@@ -1,0 +1,360 @@
+"""Session store and the turn loop.
+
+One turn = user intent -> director decision -> H3 task -> clip -> last frame
+written back into the world state. Only one generation is in flight per
+session by default: the next shot is planned from the *finished* clip's last
+frame, which is what makes prefetching safe instead of a continuity gamble.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+from .config import Settings
+from .director import Director, build_director
+from .h3 import H3Error, build_h3, clamp_plan
+from .media import MediaError, extract_last_frame
+from .world import Session, Shot, WorldState
+
+PENDING = {"planned", "submitted", "running"}
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class Store:
+    """SQLite persistence for sessions and shots."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL,
+                    auto_advance INTEGER NOT NULL DEFAULT 0,
+                    max_shots INTEGER NOT NULL DEFAULT 12,
+                    state TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shots (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    intent TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    task_id TEXT,
+                    clip_path TEXT,
+                    last_frame_path TEXT,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS shots_session ON shots(session_id, idx);
+                """
+            )
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # --- sessions ---------------------------------------------------------
+    def create_session(self, session: Session) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO sessions (id, created_at, auto_advance, max_shots, state)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    session.id,
+                    session.created_at,
+                    int(session.auto_advance),
+                    session.max_shots,
+                    session.state.model_dump_json(),
+                ),
+            )
+
+    def update_session(self, session: Session) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET auto_advance = ?, max_shots = ?, state = ? WHERE id = ?",
+                (
+                    int(session.auto_advance),
+                    session.max_shots,
+                    session.state.model_dump_json(),
+                    session.id,
+                ),
+            )
+
+    def get_session(self, session_id: str) -> Session | None:
+        row = self._conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    def list_sessions(self) -> list[Session]:
+        rows = self._conn.execute("SELECT * FROM sessions ORDER BY created_at DESC").fetchall()
+        return [self._session_from_row(row) for row in rows]
+
+    @staticmethod
+    def _session_from_row(row: sqlite3.Row) -> Session:
+        return Session(
+            id=row["id"],
+            created_at=row["created_at"],
+            auto_advance=bool(row["auto_advance"]),
+            max_shots=row["max_shots"],
+            state=WorldState.model_validate_json(row["state"]),
+        )
+
+    # --- shots ------------------------------------------------------------
+    def add_shot(self, shot: Shot) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO shots (id, session_id, idx, intent, plan, status, task_id,"
+                " clip_path, last_frame_path, error, created_at, finished_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    shot.id,
+                    shot.session_id,
+                    shot.index,
+                    shot.intent,
+                    shot.plan.model_dump_json(),
+                    shot.status,
+                    shot.task_id,
+                    shot.clip_path,
+                    shot.last_frame_path,
+                    shot.error,
+                    shot.created_at,
+                    shot.finished_at,
+                ),
+            )
+
+    def update_shot(self, shot: Shot) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE shots SET status = ?, task_id = ?, clip_path = ?, last_frame_path = ?,"
+                " error = ?, finished_at = ? WHERE id = ?",
+                (
+                    shot.status,
+                    shot.task_id,
+                    shot.clip_path,
+                    shot.last_frame_path,
+                    shot.error,
+                    shot.finished_at,
+                    shot.id,
+                ),
+            )
+
+    def get_shot(self, shot_id: str) -> Shot | None:
+        row = self._conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+        return self._shot_from_row(row) if row else None
+
+    def list_shots(self, session_id: str) -> list[Shot]:
+        rows = self._conn.execute(
+            "SELECT * FROM shots WHERE session_id = ? ORDER BY idx ASC", (session_id,)
+        ).fetchall()
+        return [self._shot_from_row(row) for row in rows]
+
+    @staticmethod
+    def _shot_from_row(row: sqlite3.Row) -> Shot:
+        return Shot(
+            id=row["id"],
+            session_id=row["session_id"],
+            index=row["idx"],
+            intent=row["intent"],
+            plan=json.loads(row["plan"]),
+            status=row["status"],
+            task_id=row["task_id"],
+            clip_path=row["clip_path"],
+            last_frame_path=row["last_frame_path"],
+            error=row["error"],
+            created_at=row["created_at"],
+            finished_at=row["finished_at"],
+        )
+
+
+class Engine:
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store | None = None,
+        director: Director | None = None,
+        h3=None,
+    ) -> None:
+        self.settings = settings
+        self.store = store or Store(settings.db_path)
+        self.director = director or build_director(settings)
+        self.h3 = h3 or build_h3(settings)
+        self._tasks: set[asyncio.Task] = set()
+
+    def spawn(self, coro) -> asyncio.Task:
+        """Run a coroutine in the background without losing its reference."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def aclose(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        await self.h3.aclose()
+        self.store.close()
+
+    # --- sessions ---------------------------------------------------------
+    def new_session(
+        self,
+        location: str,
+        *,
+        style: str | None = None,
+        time_of_day: str | None = None,
+        weather: str | None = None,
+        auto_advance: bool = False,
+        max_shots: int = 12,
+    ) -> Session:
+        if not location.strip():
+            raise EngineError("location is required")
+        state = WorldState(location=location.strip())
+        if style:
+            state.continuity.style = style
+        if time_of_day:
+            state.time_of_day = time_of_day
+        if weather:
+            state.weather = weather
+        session = Session(state=state, auto_advance=auto_advance, max_shots=max_shots)
+        self.store.create_session(session)
+        return session
+
+    def get(self, session_id: str) -> tuple[Session, list[Shot]]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise EngineError(f"unknown session {session_id}")
+        return session, self.store.list_shots(session_id)
+
+    def set_auto_advance(self, session_id: str, enabled: bool) -> Session:
+        session, _ = self.get(session_id)
+        session.auto_advance = enabled
+        self.store.update_session(session)
+        return session
+
+    # --- turns ------------------------------------------------------------
+    async def act(self, session_id: str, intent: str) -> Shot:
+        session, shots = self.get(session_id)
+        pending = [s for s in shots if s.status in PENDING]
+        if len(pending) >= self.settings.max_pending_shots:
+            raise EngineError(
+                f"{len(pending)} generation(s) already in flight; wait for them to finish"
+            )
+        if len(shots) >= session.max_shots:
+            raise EngineError(f"session reached its cap of {session.max_shots} shots")
+
+        decision = await self.director.decide(session.state, intent)
+        decision.patch.apply(session.state)
+        session.state.touch()
+        plan = clamp_plan(decision.plan, self.settings)
+        if decision.warning:
+            plan.rationale = f"{plan.rationale} [{decision.warning}]".strip()
+
+        shot = Shot(
+            session_id=session_id,
+            index=len(shots),
+            intent=intent,
+            plan=plan,
+            status="planned",
+        )
+        try:
+            shot.task_id = await self.h3.create(plan)
+            shot.status = "submitted"
+        except H3Error as exc:
+            shot.status = "failed"
+            shot.error = str(exc)
+            shot.finished_at = time.time()
+        self.store.add_shot(shot)
+        self.store.update_session(session)
+        return shot
+
+    async def run_shot(self, shot_id: str) -> Shot:
+        shot = self.store.get_shot(shot_id)
+        if shot is None:
+            raise EngineError(f"unknown shot {shot_id}")
+        if shot.status not in PENDING or not shot.task_id:
+            return shot
+
+        shot.status = "running"
+        self.store.update_shot(shot)
+
+        def _on_update(info) -> None:
+            if info.status == "running" and shot.status != "running":
+                shot.status = "running"
+                self.store.update_shot(shot)
+
+        try:
+            info = await self.h3.wait(shot.task_id, on_update=_on_update)
+            clip = await self.h3.download(
+                info.url, self.settings.clips_dir / f"{shot.id}.mp4"
+            )
+            frame = extract_last_frame(clip, self.settings.frames_dir / f"{shot.id}.jpg")
+        except (H3Error, MediaError) as exc:
+            shot.status = "failed"
+            shot.error = str(exc)
+            shot.finished_at = time.time()
+            self.store.update_shot(shot)
+            return shot
+
+        shot.clip_path = str(clip)
+        shot.last_frame_path = str(frame)
+        shot.status = "ready"
+        shot.finished_at = time.time()
+        self.store.update_shot(shot)
+
+        session = self.store.get_session(shot.session_id)
+        if session is not None:
+            session.state.continuity.last_clip = str(clip)
+            session.state.continuity.last_frame = str(frame)
+            self.store.update_session(session)
+        return shot
+
+    async def act_and_run(self, session_id: str, intent: str) -> Shot:
+        shot = await self.act(session_id, intent)
+        if shot.status in PENDING:
+            shot = await self.run_shot(shot.id)
+        return shot
+
+    async def advance(self, session_id: str, intent: str = "继续前进") -> Shot | None:
+        """Prefetch the next shot when a session is set to auto-advance."""
+        session, shots = self.get(session_id)
+        if not session.auto_advance:
+            return None
+        if any(s.status in PENDING for s in shots):
+            return None
+        if not shots or shots[-1].status != "ready":
+            return None
+        if len(shots) >= session.max_shots:
+            return None
+        try:
+            return await self.act(session_id, intent)
+        except EngineError:
+            return None
+
+    async def auto_advance_loop(self, interval: float = 2.0) -> None:
+        while True:
+            try:
+                for session in self.store.list_sessions():
+                    shot = await self.advance(session.id)
+                    if shot is not None and shot.status in PENDING:
+                        self.spawn(self.run_shot(shot.id))
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # a bad session must not kill the loop
+                pass
+            await asyncio.sleep(interval)
