@@ -118,6 +118,9 @@ def test_full_loop_keeps_continuity(tmp_path):
             assert first.plan.mode == "t2v"
             assert first.clip_path and first.last_frame_path
             assert first.latency is not None
+            # Usage is recorded even offline; a mock provider has no real cost.
+            assert first.usage and first.usage["output_seconds"] == 6
+            assert first.cost_usd is None
 
             second = await engine.act_and_run(session.id, "左转")
             assert second.status == "ready", second.error
@@ -331,6 +334,119 @@ def test_retry_refuses_a_shot_that_was_never_submitted(tmp_path):
             assert shot.status == "failed" and shot.task_id is None
             with pytest.raises(EngineError, match="never submitted"):
                 await engine.retry_shot(shot.id)
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_prefetch_is_off_by_default_and_never_moves_the_world(tmp_path):
+    async def scenario():
+        engine = make_engine(tmp_path)
+        try:
+            session = engine.new_session("a market")
+            await engine.act_and_run(session.id, "往前走")
+            assert await engine.prefetch(session.id) is None
+
+            engine.set_prefetch(session.id, True)
+            before = engine.get(session.id)[0].state.model_dump()
+            guess = await engine.prefetch(session.id)
+            assert guess is not None and guess.speculative
+            assert guess.intent == "继续前进"  # rule director's guess
+            done = await engine.run_shot(guess.id)
+            assert done.status == "ready", done.error
+            # A guess must not touch the world until the user adopts it.
+            assert engine.get(session.id)[0].state.model_dump() == before
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_matching_intent_adopts_the_prefetched_clip(tmp_path):
+    class CountingH3(MockH3):
+        def __init__(self, settings):
+            super().__init__(settings, delay=0.0)
+            self.creates = 0
+
+        async def create(self, plan):
+            self.creates += 1
+            return await super().create(plan)
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        h3 = CountingH3(settings)
+        engine = Engine(settings, h3=h3)
+        try:
+            session = engine.new_session("a market", prefetch=True)
+            await engine.act_and_run(session.id, "往前走")
+            guess = await engine.prefetch(session.id)
+            await engine.run_shot(guess.id)
+            assert h3.creates == 2
+
+            adopted = await engine.act_and_run(session.id, "继续前进")
+            assert adopted.id == guess.id
+            assert adopted.speculative is False
+            assert h3.creates == 2  # the guess was reused, nothing new was paid for
+            state = engine.get(session.id)[0].state
+            assert state.continuity.last_frame == adopted.last_frame_path
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_wrong_guess_is_superseded(tmp_path):
+    class CountingH3(MockH3):
+        def __init__(self, settings):
+            super().__init__(settings, delay=0.0)
+            self.creates = 0
+
+        async def create(self, plan):
+            self.creates += 1
+            return await super().create(plan)
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="mock",
+            h3_poll_interval=0.05,
+            data_dir=str(tmp_path / "data"),
+            director="rule",
+        )
+        h3 = CountingH3(settings)
+        engine = Engine(settings, h3=h3)
+        try:
+            session = engine.new_session("a market", prefetch=True)
+            await engine.act_and_run(session.id, "往前走")
+            guess = await engine.prefetch(session.id)
+            await engine.run_shot(guess.id)
+
+            real = await engine.act_and_run(session.id, "左转")
+            assert real.id != guess.id
+            assert h3.creates == 3
+            assert engine.store.get_shot(guess.id).status == "superseded"
+            state = engine.get(session.id)[0].state
+            assert state.continuity.last_frame == real.last_frame_path
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_prefetch_keeps_one_guess_in_flight(tmp_path):
+    async def scenario():
+        engine = make_engine(tmp_path)
+        try:
+            session = engine.new_session("a market", prefetch=True, max_speculative=1)
+            await engine.act_and_run(session.id, "往前走")
+            assert await engine.prefetch(session.id) is not None
+            # One guess in flight is enough; a second one would just burn money.
+            assert await engine.prefetch(session.id) is None
         finally:
             await engine.aclose()
 

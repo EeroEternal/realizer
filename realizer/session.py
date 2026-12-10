@@ -18,10 +18,21 @@ from .config import Settings
 from .director import Director, build_director
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import MediaError, extract_first_frame, extract_last_frame, frame_similarity
-from .pricing import estimate_session_cost, estimate_shot_cost
+from .pricing import cost_from_usage, estimate_session_cost, estimate_shot_cost
 from .world import Session, Shot, WorldState
 
 PENDING = {"planned", "submitted", "running"}
+
+
+def _same_intent(a: str, b: str) -> bool:
+    """Loose match used to decide whether a speculative shot was guessed right."""
+    def norm(text: str) -> str:
+        return "".join(ch for ch in text.strip().lower() if ch.isalnum())
+
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return False
+    return na == nb or (len(na) >= 2 and len(nb) >= 2 and (na in nb or nb in na))
 
 
 class EngineError(RuntimeError):
@@ -47,6 +58,8 @@ class Store:
                     id TEXT PRIMARY KEY,
                     created_at REAL NOT NULL,
                     auto_advance INTEGER NOT NULL DEFAULT 0,
+                    prefetch INTEGER NOT NULL DEFAULT 0,
+                    max_speculative INTEGER NOT NULL DEFAULT 1,
                     max_shots INTEGER NOT NULL DEFAULT 12,
                     state TEXT NOT NULL
                 );
@@ -63,6 +76,11 @@ class Store:
                     first_frame_path TEXT,
                     seam_psnr REAL,
                     continuity_warning TEXT,
+                    drift_note TEXT,
+                    speculative INTEGER NOT NULL DEFAULT 0,
+                    patch TEXT,
+                    usage TEXT,
+                    cost_usd REAL,
                     error TEXT,
                     created_at REAL NOT NULL,
                     finished_at REAL
@@ -70,15 +88,29 @@ class Store:
                 CREATE INDEX IF NOT EXISTS shots_session ON shots(session_id, idx);
                 """
             )
-            # Migrate databases created before the continuity columns existed.
+            # Migrate databases created before these columns existed.
             existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(shots)")}
             for column, decl in (
                 ("first_frame_path", "TEXT"),
                 ("seam_psnr", "REAL"),
                 ("continuity_warning", "TEXT"),
+                ("drift_note", "TEXT"),
+                ("speculative", "INTEGER NOT NULL DEFAULT 0"),
+                ("patch", "TEXT"),
+                ("usage", "TEXT"),
+                ("cost_usd", "REAL"),
             ):
                 if column not in existing:
                     self._conn.execute(f"ALTER TABLE shots ADD COLUMN {column} {decl}")
+            existing_sessions = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(sessions)")
+            }
+            for column, decl in (
+                ("prefetch", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_speculative", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if column not in existing_sessions:
+                    self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {decl}")
 
     def close(self) -> None:
         self._conn.close()
@@ -87,12 +119,14 @@ class Store:
     def create_session(self, session: Session) -> None:
         with self._conn:
             self._conn.execute(
-                "INSERT INTO sessions (id, created_at, auto_advance, max_shots, state)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO sessions (id, created_at, auto_advance, prefetch,"
+                " max_speculative, max_shots, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     session.id,
                     session.created_at,
                     int(session.auto_advance),
+                    int(session.prefetch),
+                    session.max_speculative,
                     session.max_shots,
                     session.state.model_dump_json(),
                 ),
@@ -101,9 +135,12 @@ class Store:
     def update_session(self, session: Session) -> None:
         with self._conn:
             self._conn.execute(
-                "UPDATE sessions SET auto_advance = ?, max_shots = ?, state = ? WHERE id = ?",
+                "UPDATE sessions SET auto_advance = ?, prefetch = ?, max_speculative = ?,"
+                " max_shots = ?, state = ? WHERE id = ?",
                 (
                     int(session.auto_advance),
+                    int(session.prefetch),
+                    session.max_speculative,
                     session.max_shots,
                     session.state.model_dump_json(),
                     session.id,
@@ -126,6 +163,8 @@ class Store:
             id=row["id"],
             created_at=row["created_at"],
             auto_advance=bool(row["auto_advance"]),
+            prefetch=bool(row["prefetch"]),
+            max_speculative=row["max_speculative"],
             max_shots=row["max_shots"],
             state=WorldState.model_validate_json(row["state"]),
         )
@@ -136,8 +175,9 @@ class Store:
             self._conn.execute(
                 "INSERT INTO shots (id, session_id, idx, intent, plan, status, task_id,"
                 " clip_path, last_frame_path, first_frame_path, seam_psnr,"
-                " continuity_warning, error, created_at, finished_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " continuity_warning, drift_note, speculative, patch, usage, cost_usd,"
+                " error, created_at, finished_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shot.id,
                     shot.session_id,
@@ -151,6 +191,11 @@ class Store:
                     shot.first_frame_path,
                     shot.seam_psnr,
                     shot.continuity_warning,
+                    shot.drift_note,
+                    int(shot.speculative),
+                    shot.patch.model_dump_json() if shot.patch else None,
+                    json.dumps(shot.usage) if shot.usage else None,
+                    shot.cost_usd,
                     shot.error,
                     shot.created_at,
                     shot.finished_at,
@@ -161,8 +206,9 @@ class Store:
         with self._conn:
             self._conn.execute(
                 "UPDATE shots SET status = ?, task_id = ?, clip_path = ?, last_frame_path = ?,"
-                " first_frame_path = ?, seam_psnr = ?, continuity_warning = ?,"
-                " error = ?, finished_at = ? WHERE id = ?",
+                " first_frame_path = ?, seam_psnr = ?, continuity_warning = ?, drift_note = ?,"
+                " speculative = ?, patch = ?, usage = ?, cost_usd = ?, error = ?,"
+                " finished_at = ? WHERE id = ?",
                 (
                     shot.status,
                     shot.task_id,
@@ -171,6 +217,11 @@ class Store:
                     shot.first_frame_path,
                     shot.seam_psnr,
                     shot.continuity_warning,
+                    shot.drift_note,
+                    int(shot.speculative),
+                    shot.patch.model_dump_json() if shot.patch else None,
+                    json.dumps(shot.usage) if shot.usage else None,
+                    shot.cost_usd,
                     shot.error,
                     shot.finished_at,
                     shot.id,
@@ -202,6 +253,11 @@ class Store:
             first_frame_path=row["first_frame_path"],
             seam_psnr=row["seam_psnr"],
             continuity_warning=row["continuity_warning"],
+            drift_note=row["drift_note"],
+            speculative=bool(row["speculative"]),
+            patch=json.loads(row["patch"]) if row["patch"] else None,
+            usage=json.loads(row["usage"]) if row["usage"] else None,
+            cost_usd=row["cost_usd"],
             error=row["error"],
             created_at=row["created_at"],
             finished_at=row["finished_at"],
@@ -256,6 +312,8 @@ class Engine:
         time_of_day: str | None = None,
         weather: str | None = None,
         auto_advance: bool = False,
+        prefetch: bool = False,
+        max_speculative: int = 1,
         max_shots: int = 12,
     ) -> Session:
         if not location.strip():
@@ -267,7 +325,13 @@ class Engine:
             state.time_of_day = time_of_day
         if weather:
             state.weather = weather
-        session = Session(state=state, auto_advance=auto_advance, max_shots=max_shots)
+        session = Session(
+            state=state,
+            auto_advance=auto_advance,
+            prefetch=prefetch,
+            max_speculative=max(0, max_speculative),
+            max_shots=max_shots,
+        )
         self.store.create_session(session)
         return session
 
@@ -283,14 +347,61 @@ class Engine:
         self.store.update_session(session)
         return session
 
+    def set_prefetch(self, session_id: str, enabled: bool) -> Session:
+        session, _ = self.get(session_id)
+        session.prefetch = enabled
+        self.store.update_session(session)
+        return session
+
     def estimated_cost(self, session_id: str) -> float:
         _, shots = self.get(session_id)
         return estimate_session_cost(shots, self.settings)
 
     # --- turns ------------------------------------------------------------
-    async def act(self, session_id: str, intent: str) -> Shot:
+    def _try_adopt(self, session: Session, shots: list[Shot], intent: str) -> Shot | None:
+        """Turn a speculative shot into the real one when the guess was right."""
+        for shot in shots:
+            if not shot.speculative or shot.status == "superseded":
+                continue
+            if shot.status not in PENDING and shot.status != "ready":
+                continue
+            if not _same_intent(shot.intent, intent):
+                continue
+            shot.speculative = False
+            shot.intent = intent
+            if shot.patch is not None:
+                shot.patch.apply(session.state)
+            session.state.touch()
+            if shot.status == "ready" and shot.last_frame_path:
+                session.state.continuity.last_clip = shot.clip_path
+                session.state.continuity.last_frame = shot.last_frame_path
+            self.store.update_shot(shot)
+            self.store.update_session(session)
+            return shot
+        return None
+
+    def _supersede_speculative(self, shots: list[Shot]) -> None:
+        """Discard guesses the user did not ask for.
+
+        The remote task keeps running and may still be billed; we simply stop
+        using its result.
+        """
+        for shot in shots:
+            if shot.speculative and shot.status != "superseded":
+                shot.status = "superseded"
+                shot.finished_at = time.time()
+                self.store.update_shot(shot)
+
+    async def act(self, session_id: str, intent: str, *, speculative: bool = False) -> Shot:
         session, shots = self.get(session_id)
-        pending = [s for s in shots if s.status in PENDING]
+
+        if not speculative:
+            adopted = self._try_adopt(session, shots, intent)
+            if adopted is not None:
+                return adopted
+            self._supersede_speculative(shots)
+
+        pending = [s for s in shots if s.status in PENDING and not s.speculative]
         if len(pending) >= self.settings.max_pending_shots:
             # A pending shot nobody is polling means an earlier process died
             # mid-generation. Re-attach instead of locking the session forever.
@@ -305,7 +416,12 @@ class Engine:
             raise EngineError(
                 f"{len(pending)} generation(s) already in flight; wait for them to finish{detail}"
             )
-        if len(shots) >= session.max_shots:
+        if speculative:
+            live = [s for s in shots if s.speculative and s.status != "superseded"]
+            if len(live) >= session.max_speculative:
+                raise EngineError("a speculative shot is already in flight")
+        real = [s for s in shots if not s.speculative and s.status != "superseded"]
+        if len(real) >= session.max_shots:
             raise EngineError(f"session reached its cap of {session.max_shots} shots")
 
         decision = await self.director.decide(session.state, intent)
@@ -324,16 +440,19 @@ class Engine:
                     f"exceeds REALIZER_BUDGET_USD=${self.settings.budget_usd:.2f}"
                 )
 
-        decision.patch.apply(session.state)
-        session.state.touch()
-
         shot = Shot(
             session_id=session_id,
             index=len(shots),
             intent=intent,
             plan=plan,
             status="planned",
+            speculative=speculative,
+            patch=decision.patch if speculative else None,
         )
+        if not speculative:
+            decision.patch.apply(session.state)
+            session.state.touch()
+
         try:
             shot.task_id = await self.h3.create(plan)
             shot.status = "submitted"
@@ -362,6 +481,11 @@ class Engine:
 
         try:
             info = await self.h3.wait(shot.task_id, on_update=_on_update)
+            fresh = self.store.get_shot(shot.id)
+            if fresh is not None and fresh.status not in PENDING:
+                # Superseded while we were polling. The remote task may still
+                # finish and be billed; we just stop using its result.
+                return fresh
             clip = await self.h3.download(
                 info.url, self.settings.clips_dir / f"{shot.id}.mp4"
             )
@@ -374,9 +498,17 @@ class Engine:
             self.store.update_shot(shot)
             return shot
 
+        fresh = self.store.get_shot(shot.id)
+        if fresh is not None and fresh.status not in PENDING:
+            return fresh
+        if fresh is not None:
+            shot = fresh  # adoption may have flipped `speculative` and `intent`
+
         shot.clip_path = str(clip)
         shot.last_frame_path = str(frame)
         shot.first_frame_path = str(first)
+        shot.usage = info.usage
+        shot.cost_usd = cost_from_usage(info.usage, self.settings, info.resolution)
 
         # Continuity probe: an i2v clip must open on the frame it was given.
         source = shot.plan.first_frame
@@ -393,12 +525,30 @@ class Engine:
         shot.finished_at = time.time()
         self.store.update_shot(shot)
 
-        session = self.store.get_session(shot.session_id)
-        if session is not None:
-            session.state.continuity.last_clip = str(clip)
-            session.state.continuity.last_frame = str(frame)
-            self.store.update_session(session)
+        # A speculative clip stays out of the world until the user adopts it.
+        if not shot.speculative:
+            session = self.store.get_session(shot.session_id)
+            if session is not None:
+                session.state.continuity.last_clip = str(clip)
+                session.state.continuity.last_frame = str(frame)
+                self.store.update_session(session)
+            if self.settings.llm_drift_check:
+                self.spawn(self._drift_check(shot.id, str(frame)))
         return shot
+
+    async def _drift_check(self, shot_id: str, frame: str) -> None:
+        """Ask the director whether the new frame contradicts the world state."""
+        try:
+            shot = self.store.get_shot(shot_id)
+            session = self.store.get_session(shot.session_id) if shot else None
+            if shot is None or session is None:
+                return
+            note = await self.director.check_drift(session.state, frame)
+            if note:
+                shot.drift_note = note
+                self.store.update_shot(shot)
+        except Exception:  # a drift check must never break a turn
+            return
 
     async def act_and_run(self, session_id: str, intent: str) -> Shot:
         shot = await self.act(session_id, intent)
@@ -441,18 +591,49 @@ class Engine:
         return resumed
 
     async def advance(self, session_id: str, intent: str = "继续前进") -> Shot | None:
-        """Prefetch the next shot when a session is set to auto-advance."""
+        """Generate the next shot when a session is set to auto-advance."""
         session, shots = self.get(session_id)
         if not session.auto_advance:
             return None
         if any(s.status in PENDING for s in shots):
             return None
-        if not shots or shots[-1].status != "ready":
+        if any(s.speculative and s.status != "superseded" for s in shots):
             return None
-        if len(shots) >= session.max_shots:
+        real = [s for s in shots if not s.speculative and s.status != "superseded"]
+        if not real or real[-1].status != "ready":
+            return None
+        if len(real) >= session.max_shots:
             return None
         try:
             return await self.act(session_id, intent)
+        except EngineError:
+            return None
+
+    async def prefetch(self, session_id: str) -> Shot | None:
+        """Guess the next intent and generate it before the user asks.
+
+        The guess never touches the world state. If the user's next intent
+        matches, the clip is adopted instantly; otherwise it is superseded and
+        the wasted generation is the price of the speculation.
+        """
+        session, shots = self.get(session_id)
+        if not session.prefetch or session.max_speculative <= 0:
+            return None
+        if any(s.status in PENDING for s in shots):
+            return None
+        if any(s.speculative and s.status != "superseded" for s in shots):
+            return None
+        real = [s for s in shots if not s.speculative and s.status != "superseded"]
+        if not real or real[-1].status != "ready":
+            return None
+        if len(real) >= session.max_shots:
+            return None
+        try:
+            intent = await self.director.predict(session.state)
+        except Exception:
+            intent = "继续前进"
+        try:
+            return await self.act(session_id, intent, speculative=True)
         except EngineError:
             return None
 
@@ -461,6 +642,8 @@ class Engine:
             try:
                 for session in self.store.list_sessions():
                     shot = await self.advance(session.id)
+                    if shot is None:
+                        shot = await self.prefetch(session.id)
                     if shot is not None and shot.status in PENDING:
                         self.spawn(self.run_shot(shot.id), shot.id)
             except asyncio.CancelledError:

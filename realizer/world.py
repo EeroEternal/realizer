@@ -13,7 +13,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 ShotMode = Literal["t2v", "i2v", "r2v"]
-ShotStatus = Literal["planned", "submitted", "running", "ready", "failed", "cancelled"]
+ShotStatus = Literal[
+    "planned", "submitted", "running", "ready", "failed", "cancelled", "superseded"
+]
 
 
 class Camera(BaseModel):
@@ -117,6 +119,15 @@ class Shot(BaseModel):
     first_frame_path: str | None = None
     seam_psnr: float | None = None
     continuity_warning: str | None = None
+    drift_note: str | None = None
+    # A speculative shot is a guess at the user's next intent. It never touches
+    # the world state until the user actually asks for it.
+    speculative: bool = False
+    patch: StatePatch | None = None
+    # Measured usage and cost, present once the task has been queried with
+    # response_format=flat.
+    usage: dict | None = None
+    cost_usd: float | None = None
     error: str | None = None
     created_at: float = Field(default_factory=time.time)
     finished_at: float | None = None
@@ -132,5 +143,7 @@ class Session(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     state: WorldState
     auto_advance: bool = False
+    prefetch: bool = False
+    max_speculative: int = 1
     max_shots: int = 12
     created_at: float = Field(default_factory=time.time)

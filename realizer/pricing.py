@@ -21,8 +21,26 @@ USD_PER_SECOND: dict[str, dict[str, float]] = {
     "MiniMax-H3-NC": {"480P": 0.022, "768P": 0.03},
 }
 
+# Flagship models: the first 5 input images of a task are free, the rest are
+# billed per image. Extended (third-party) models are not modelled here.
+FREE_INPUT_IMAGES = 5
+USD_PER_INPUT_IMAGE: dict[str, float] = {
+    "MiniMax-H3": 0.04,
+    "MiniMax-H3-Highspeed": 0.03,
+    "MiniMax-H3-Lite": 0.02,
+}
+
 # Statuses that mean a task was actually submitted and may have been billed.
 BILLABLE = {"submitted", "running", "ready"}
+
+
+def _billable(shot: Shot) -> bool:
+    """A shot costs money once it has a task id, whatever happened later.
+
+    Failed and superseded shots are counted conservatively: the task may have
+    been accepted and billed even though we never used the result.
+    """
+    return shot.status in BILLABLE or (shot.task_id is not None and shot.status != "planned")
 
 
 def estimate_shot_cost(plan: ShotPlan, settings: Settings) -> float:
@@ -40,7 +58,29 @@ def estimate_shot_cost(plan: ShotPlan, settings: Settings) -> float:
     return round(price * float(duration), 4)
 
 
+def cost_from_usage(usage: dict | None, settings: Settings, resolution: str | None = None) -> float | None:
+    """Cost from the measured `usage` block of a flat task response."""
+    if settings.h3_provider != "minimax" or not usage:
+        return None
+    prices = USD_PER_SECOND.get(settings.h3_model)
+    if not prices:
+        return None
+    price = prices.get(resolution or settings.h3_resolution, min(prices.values()))
+    seconds = float(usage.get("output_seconds") or 0)
+    images = int(usage.get("input_image_count") or 0)
+    per_image = USD_PER_INPUT_IMAGE.get(settings.h3_model, 0.0)
+    extra_images = max(0, images - FREE_INPUT_IMAGES) if per_image else 0
+    return round(seconds * price + extra_images * per_image, 4)
+
+
 def estimate_session_cost(shots: list[Shot], settings: Settings) -> float:
-    return round(
-        sum(estimate_shot_cost(s.plan, settings) for s in shots if s.status in BILLABLE), 4
-    )
+    """Session cost, preferring measured usage over the list-price estimate."""
+    total = 0.0
+    for shot in shots:
+        if not _billable(shot):
+            continue
+        if shot.cost_usd is not None:
+            total += shot.cost_usd
+        else:
+            total += estimate_shot_cost(shot.plan, settings)
+    return round(total, 4)

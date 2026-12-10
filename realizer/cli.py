@@ -28,7 +28,12 @@ async def main_async(args: argparse.Namespace) -> int:
         settings.director = args.director
 
     engine = Engine(settings)
-    session = engine.new_session(args.location, auto_advance=False, max_shots=args.max_shots)
+    session = engine.new_session(
+        args.location,
+        auto_advance=False,
+        prefetch=args.prefetch,
+        max_shots=args.max_shots,
+    )
     print(f"session {session.id}  provider={settings.h3_provider} model={settings.h3_model}")
     print("输入意图后回车；w/a/s/d 为快捷方向，q 退出。")
 
@@ -68,6 +73,11 @@ def main() -> int:
     parser.add_argument("--provider", choices=["minimax", "mock"], default=None)
     parser.add_argument("--director", choices=["auto", "llm", "rule"], default=None)
     parser.add_argument("--max-shots", type=int, default=12)
+    parser.add_argument(
+        "--prefetch",
+        action="store_true",
+        help="guess the next intent and generate it ahead of time (a wrong guess is billed)",
+    )
     args = parser.parse_args()
     return asyncio.run(main_async(args))
 

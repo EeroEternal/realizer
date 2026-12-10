@@ -67,6 +67,11 @@
         <input type="checkbox" id="auto" />
         <label for="auto" style="margin:0">自动续拍（当前片段播完后自动生成下一段，会持续消耗额度）</label>
       </div>
+      <div class="toggle">
+        <input type="checkbox" id="prefetch" />
+        <label for="prefetch" style="margin:0">预生成（猜你的下一个意图并提前生成，猜错会浪费一次生成）</label>
+      </div>
+      <div id="prefetchHint" class="muted" style="margin-top:6px"></div>
       <div id="error"></div>
     </div>
   </section>
@@ -190,13 +195,15 @@ function renderShots(shots) {
   $('shots').innerHTML = shots.slice().reverse().map((s) => {
     const latency = s.finished_at ? `${(s.finished_at - s.created_at).toFixed(1)}s` : '…';
     const seam = s.seam_psnr != null ? ` · 接缝 ${s.seam_psnr.toFixed(1)}dB` : '';
+    const spec = s.speculative ? ' · 预生成' : '';
     return `<div class="shot">
       <div class="head">
-        <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s${seam}</span>
+        <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s${seam}${spec}</span>
         <span class="badge ${s.status}">${s.status} · ${latency}</span>
       </div>
       <div class="prompt">${escapeHtml(s.plan.prompt)}</div>
       ${s.continuity_warning ? `<div class="prompt" style="color:#e3c36a">⚠ ${escapeHtml(s.continuity_warning)}</div>` : ''}
+      ${s.drift_note ? `<div class="prompt" style="color:#e3c36a">⚠ ${escapeHtml(s.drift_note)}</div>` : ''}
       ${s.error ? `<div class="prompt" style="color:#f2777a">${escapeHtml(s.error)}</div>` : ''}
     </div>`;
   }).join('');
@@ -208,7 +215,8 @@ function escapeHtml(str) {
 
 function maybePlay(shots) {
   if (playing) return;
-  const shot = shots.find((s) => s.index === nextIndex && s.status === 'ready');
+  // A speculative clip is only a guess; it plays once the user adopts it.
+  const shot = shots.find((s) => s.index === nextIndex && s.status === 'ready' && !s.speculative);
   if (!shot) return;
   playing = true;
   player.src = `/api/shots/${shot.id}/clip`;
@@ -224,6 +232,12 @@ async function refresh() {
     const body = await api(`/api/sessions/${sessionId}`);
     renderWorld(body.session.state);
     renderShots(body.shots);
+    $('auto').checked = !!body.session.auto_advance;
+    $('prefetch').checked = !!body.session.prefetch;
+    const guess = body.shots.find((s) => s.speculative && s.status === 'ready');
+    $('prefetchHint').textContent = guess
+      ? `已预生成「${guess.intent}」——发送相同意图即可直接播放`
+      : '';
     const budget = body.budget_usd > 0 ? ` / 上限 $${body.budget_usd.toFixed(2)}` : '';
     $('cost').textContent = `预估花费 $${(body.estimated_cost_usd || 0).toFixed(2)}${budget}（按官方目录价估算，以控制台为准）`;
     $('auto').checked = !!body.session.auto_advance;
@@ -248,6 +262,12 @@ document.querySelectorAll('.quick button').forEach((b) =>
 $('auto').addEventListener('change', async (e) => {
   if (!sessionId) return;
   try { await api(`/api/sessions/${sessionId}/auto`, {
+    method: 'POST', body: JSON.stringify({ enabled: e.target.checked }) }); }
+  catch (err) { showError(err.message); }
+});
+$('prefetch').addEventListener('change', async (e) => {
+  if (!sessionId) return;
+  try { await api(`/api/sessions/${sessionId}/prefetch`, {
     method: 'POST', body: JSON.stringify({ enabled: e.target.checked }) }); }
   catch (err) { showError(err.message); }
 });

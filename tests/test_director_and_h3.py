@@ -145,7 +145,14 @@ def test_query_accepts_task_and_flat_shapes():
         if "flat" in request.url.path:
             return httpx.Response(
                 200,
-                json={"id": "t-2", "status": "succeeded", "content": {"url": "https://x/y.mp4"}},
+                json={
+                    "id": "t-2",
+                    "status": "succeeded",
+                    "content": {"url": "https://x/y.mp4"},
+                    "resolution": "768P",
+                    "duration": 4,
+                    "usage": {"output_seconds": 4, "input_image_count": 1},
+                },
             )
         return httpx.Response(
             200,
@@ -158,10 +165,33 @@ def test_query_accepts_task_and_flat_shapes():
         assert await h3.create(ShotPlan(prompt="x", mode="t2v")) == "t-1"
         nested = await h3.query("t-1")
         assert (nested.status, nested.url) == ("running", None)
+        assert nested.usage is None
         flat = await h3.query("flat")
         assert (flat.status, flat.url) == ("succeeded", "https://x/y.mp4")
+        assert flat.usage == {"output_seconds": 4, "input_image_count": 1}
+        assert (flat.resolution, flat.duration) == ("768P", 4)
 
     asyncio.run(scenario())
+
+
+def test_cost_from_usage_uses_measured_seconds():
+    from realizer.pricing import cost_from_usage
+
+    settings = Settings(
+        h3_provider="minimax", h3_model="MiniMax-H3-Highspeed", h3_resolution="768P"
+    )
+    usage = {"output_seconds": 4, "input_image_count": 1}
+    assert cost_from_usage(usage, settings, "768P") == 0.24
+    # The first five input images of a task are free; the 6th and 7th cost
+    # $0.03 each on Highspeed, on top of 4 output seconds at $0.06.
+    assert cost_from_usage({"output_seconds": 4, "input_image_count": 7}, settings) == 0.30
+    # Models without a published per-image price are not charged for images.
+    assert cost_from_usage(
+        {"output_seconds": 4, "input_image_count": 7},
+        Settings(h3_provider="minimax", h3_model="MiniMax-H3-NC", h3_resolution="768P"),
+    ) == 0.12
+    assert cost_from_usage(None, settings) is None
+    assert cost_from_usage(usage, Settings(h3_provider="mock")) is None
 
 
 def test_query_and_download_retry_transport_errors(tmp_path):
@@ -410,6 +440,39 @@ def test_vision_can_be_disabled(tmp_path):
     director._complete = fake_complete
     asyncio.run(director.decide(state, "往前走"))
     assert isinstance(captured["content"], str)
+
+
+def test_drift_check_reports_only_contradictions(tmp_path):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    director = LLMDirector(Settings(llm_api_key="k"))
+    replies = [
+        json.dumps({"contradiction": True, "note": "画面是白天，状态写的是夜晚"}),
+        json.dumps({"contradiction": False, "note": ""}),
+        "not json at all",
+    ]
+
+    async def fake_complete(messages):
+        return replies.pop(0)
+
+    director._complete = fake_complete
+    state = WorldState(location="a market", time_of_day="night")
+
+    assert asyncio.run(director.check_drift(state, str(frame))) == "画面是白天，状态写的是夜晚"
+    assert asyncio.run(director.check_drift(state, str(frame))) is None
+    assert asyncio.run(director.check_drift(state, str(frame))) is None
+
+
+def test_drift_check_needs_vision(tmp_path):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    director = LLMDirector(Settings(llm_api_key="k", llm_vision=False))
+
+    async def boom(messages):
+        raise AssertionError("must not call the model without vision")
+
+    director._complete = boom
+    assert asyncio.run(director.check_drift(WorldState(location="x"), str(frame))) is None
 
 
 def test_llm_director_falls_back_without_key():

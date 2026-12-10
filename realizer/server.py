@@ -28,6 +28,8 @@ class NewSession(BaseModel):
     time_of_day: str | None = None
     weather: str | None = None
     auto_advance: bool = False
+    prefetch: bool = False
+    max_speculative: int = Field(default=1, ge=0, le=4)
     max_shots: int = Field(default=12, ge=1, le=200)
 
 
@@ -91,6 +93,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 time_of_day=body.time_of_day,
                 weather=body.weather,
                 auto_advance=body.auto_advance,
+                prefetch=body.prefetch,
+                max_speculative=body.max_speculative,
                 max_shots=body.max_shots,
             )
         except EngineError as exc:
@@ -126,6 +130,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def set_auto(session_id: str, body: AutoToggle) -> dict:
         try:
             session = _engine().set_auto_advance(session_id, body.enabled)
+        except EngineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"session": session.model_dump(mode="json")}
+
+    @app.post("/api/sessions/{session_id}/prefetch")
+    async def set_prefetch(session_id: str, body: AutoToggle) -> dict:
+        try:
+            session = _engine().set_prefetch(session_id, body.enabled)
         except EngineError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"session": session.model_dump(mode="json")}

@@ -68,6 +68,10 @@ class Settings(BaseModel):
     h3_aigc_watermark: bool = False
     h3_audio: bool = True
     h3_prompt_expansion: str = ""
+    # "task" nests the task in query responses; "flat" returns task fields at
+    # the top level and includes `usage` (measured seconds and image counts),
+    # which is what turns the cost estimate into a measured figure.
+    h3_response_format: str = "flat"
 
     # --- Director LLM (OpenAI-compatible chat completions) -----------------
     director: str = Field(default="auto", description="auto | llm | rule")
@@ -81,6 +85,9 @@ class Settings(BaseModel):
     # Send the previous clip's last frame to the director so it can correct a
     # text state that has drifted away from the picture.
     llm_vision: bool = True
+    # After each clip, ask the director whether the new frame contradicts the
+    # recorded world state. Runs in the background; LLM tokens only.
+    llm_drift_check: bool = True
 
     # --- Storage / loop ----------------------------------------------------
     data_dir: str = "data"
@@ -91,8 +98,10 @@ class Settings(BaseModel):
     # 0 disables the guard.
     budget_usd: float = 0.0
     # Continuity probe: warn when a clip's first frame scores below this PSNR
-    # against the frame it was supposed to continue from.
-    seam_psnr_warn: float = 20.0
+    # against the frame it was supposed to continue from. Measured seams sit at
+    # 31-37 dB and a hard cut lands near 10-15 dB, so 25 dB catches subtle
+    # drift without false alarms.
+    seam_psnr_warn: float = 25.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -119,6 +128,7 @@ class Settings(BaseModel):
             h3_aigc_watermark=_env_bool("REALIZER_H3_AIGC_WATERMARK", False),
             h3_audio=_env_bool("REALIZER_H3_AUDIO", True),
             h3_prompt_expansion=_env("REALIZER_H3_PROMPT_EXPANSION"),
+            h3_response_format=_env("REALIZER_H3_RESPONSE_FORMAT", default="flat"),
             director=_env("REALIZER_DIRECTOR", default="auto"),
             llm_base_url=_env("REALIZER_LLM_BASE_URL", default="https://api.openai.com/v1"),
             llm_api_key=_env("REALIZER_LLM_API_KEY", "OPENAI_API_KEY"),
@@ -126,10 +136,11 @@ class Settings(BaseModel):
             llm_timeout=_env_float("REALIZER_LLM_TIMEOUT", 60.0),
             llm_reasoning_effort=_env("REALIZER_LLM_REASONING_EFFORT"),
             llm_vision=_env_bool("REALIZER_LLM_VISION", True),
+            llm_drift_check=_env_bool("REALIZER_LLM_DRIFT_CHECK", True),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),
             max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
             budget_usd=_env_float("REALIZER_BUDGET_USD", 0.0),
-            seam_psnr_warn=_env_float("REALIZER_SEAM_PSNR_WARN", 20.0),
+            seam_psnr_warn=_env_float("REALIZER_SEAM_PSNR_WARN", 25.0),
         )
 
     @property

@@ -65,8 +65,30 @@ Rules:
 """
 
 
+PREDICT_PROMPT = """\
+You predict what the user will most likely do next in this generated world.
+Reply with ONE short intent in the user's language (Chinese), no punctuation,
+no explanation, under 20 characters. Prefer continuing the current movement;
+only predict a turn or a stop when the world strongly suggests it.
+"""
+
+
+DRIFT_PROMPT = """\
+You compare a frame from a generated video with the recorded world state.
+Reply with JSON only: {"contradiction": true|false, "note": "..."}.
+Set contradiction to true only when the picture clearly disagrees with the
+state: wrong time of day, wrong weather, a place that is not where the state
+says, or an object the state claims is present but is not visible.
+Keep the note under 80 characters, in the user's language.
+"""
+
+
 class Director(Protocol):
     async def decide(self, state: WorldState, intent: str) -> DirectorDecision: ...
+
+    async def predict(self, state: WorldState) -> str: ...
+
+    async def check_drift(self, state: WorldState, frame: str) -> str | None: ...
 
 
 _MOVES: list[tuple[tuple[str, ...], str, str]] = [
@@ -135,6 +157,12 @@ class RuleDirector:
     """Deterministic fallback: keyword intent -> camera move -> shot plan."""
 
     name = "rule"
+
+    async def predict(self, state: WorldState) -> str:
+        return "继续前进"
+
+    async def check_drift(self, state: WorldState, frame: str) -> str | None:
+        return None
 
     async def decide(self, state: WorldState, intent: str) -> DirectorDecision:
         text = intent.lower()
@@ -238,6 +266,60 @@ class LLMDirector:
 
         decision.source = self.name
         return decision
+
+    async def predict(self, state: WorldState) -> str:
+        """Guess the user's next intent, used for speculative prefetching."""
+        if not self.settings.llm_api_key:
+            return await self.fallback.predict(state)
+        payload = {
+            "world_state": state.model_dump(mode="json"),
+            "last_narrative": state.narrative,
+        }
+        messages = [
+            {"role": "system", "content": PREDICT_PROMPT},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+        try:
+            content = await self._complete(messages)
+        except Exception:
+            return await self.fallback.predict(state)
+        text = content.strip().strip('"').splitlines()[0].strip() if content.strip() else ""
+        return text[:60] or "继续前进"
+
+    async def check_drift(self, state: WorldState, frame: str) -> str | None:
+        """Return a short note when the picture contradicts the text state."""
+        if not (self.settings.llm_api_key and self.settings.llm_vision):
+            return await self.fallback.check_drift(state, frame)
+        try:
+            image = {
+                "type": "image_url",
+                "image_url": {"url": to_media_url(frame), "detail": "low"},
+            }
+        except MediaError:
+            return None
+        messages = [
+            {"role": "system", "content": DRIFT_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": json.dumps(state.model_dump(mode="json"), ensure_ascii=False)},
+                    image,
+                ],
+            },
+        ]
+        try:
+            content = await self._complete(messages)
+        except Exception:
+            return None
+        start, end = content.find("{"), content.rfind("}")
+        if start == -1 or end == -1:
+            return None
+        try:
+            data = json.loads(content[start : end + 1])
+        except ValueError:
+            return None
+        note = str(data.get("note") or "").strip()
+        return note[:160] if data.get("contradiction") and note else None
 
     async def _complete(self, messages: list[dict]) -> str:
         async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:

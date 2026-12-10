@@ -85,6 +85,10 @@ class TaskInfo:
     status: str
     url: str | None = None
     error: str | None = None
+    # Present when the task was created with response_format=flat.
+    usage: dict | None = None
+    resolution: str | None = None
+    duration: int | None = None
 
     @property
     def done(self) -> bool:
@@ -180,6 +184,8 @@ def build_payload(plan: ShotPlan, settings: Settings) -> dict:
     }
     if not settings.h3_audio:
         payload["audio"] = False
+    if settings.h3_response_format and settings.h3_response_format != "task":
+        payload["response_format"] = settings.h3_response_format
     if settings.h3_prompt_expansion and settings.h3_model in SUPPORTS_EXTRA:
         payload["extra"] = {"prompt_expansion_mode": settings.h3_prompt_expansion}
     if settings.h3_aigc_watermark:
@@ -297,6 +303,9 @@ class H3Client:
             status=status,
             url=content.get("url") if isinstance(content, dict) else None,
             error=error_text,
+            usage=task.get("usage") if isinstance(task.get("usage"), dict) else None,
+            resolution=task.get("resolution"),
+            duration=task.get("duration"),
         )
 
     async def wait(self, task_id: str, on_update=None) -> TaskInfo:
@@ -374,7 +383,19 @@ class MockH3:
             except MediaError as exc:
                 return TaskInfo(id=task_id, status="failed", error=str(exc))
             task["path"] = out
-        return TaskInfo(id=task_id, status="succeeded", url=f"file://{task['path']}")
+        plan = clamp_plan(task["plan"], self.settings)
+        return TaskInfo(
+            id=task_id,
+            status="succeeded",
+            url=f"file://{task['path']}",
+            usage={
+                "output_seconds": int(plan.duration or 6),
+                "input_seconds": 0,
+                "input_image_count": 1 if plan.first_frame else 0,
+            },
+            resolution=plan.resolution,
+            duration=plan.duration,
+        )
 
     async def wait(self, task_id: str, on_update=None) -> TaskInfo:
         deadline = time.monotonic() + self.settings.h3_poll_timeout
