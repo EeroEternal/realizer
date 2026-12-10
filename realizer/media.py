@@ -61,23 +61,16 @@ def extract_last_frame(video: str | Path, out: str | Path) -> Path:
     if not video.exists():
         raise MediaError(f"video not found: {video}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    # -sseof seeks near the end; -update 1 keeps overwriting so the last
-    # decoded frame is the one left on disk.
-    _run(
-        [
-            "-sseof",
-            "-1",
-            "-i",
-            str(video),
-            "-update",
-            "1",
-            "-q:v",
-            "2",
-            "-frames:v",
-            "1",
-            str(out),
-        ]
-    )
+    # `-update 1` overwrites the same file for every decoded frame, so what is
+    # left on disk is the last frame the decoder produced. Never add
+    # `-frames:v 1` here: combined with `-sseof` it stops after the first frame
+    # after the seek point, which is a frame about a second before the end.
+    # That fed the next clip a stale anchor and made every seam jump back.
+    try:
+        _run(["-sseof", "-1", "-i", str(video), "-update", "1", "-q:v", "2", str(out)])
+    except MediaError:
+        # Clips shorter than the seek window: decode from the start instead.
+        _run(["-i", str(video), "-update", "1", "-q:v", "2", str(out)])
     if not out.exists() or out.stat().st_size == 0:
         raise MediaError(f"no frame extracted from {video}")
     return out

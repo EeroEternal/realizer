@@ -465,3 +465,34 @@ def test_extract_last_frame_from_mock_clip(tmp_path):
             await engine.aclose()
 
     asyncio.run(scenario())
+
+
+def test_extract_last_frame_is_the_final_frame(tmp_path):
+    """The next clip is generated from this frame, so it must be the last one.
+
+    The placeholder burns a running frame counter into the picture, which makes
+    an off-by-one-second extraction visible.
+    """
+    import subprocess
+
+    from realizer.media import ffmpeg_path
+
+    clip = render_placeholder(tmp_path / "clip.mp4", duration=3)
+    dump = tmp_path / "frames"
+    dump.mkdir()
+    subprocess.run(
+        [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
+         "-q:v", "2", str(dump / "%04d.jpg")],
+        check=True,
+    )
+    frames = sorted(dump.glob("*.jpg"))
+    assert len(frames) > 48
+
+    out = extract_last_frame(clip, tmp_path / "last.jpg")
+    to_final = frame_similarity(out, frames[-1])
+    to_one_second_earlier = frame_similarity(out, frames[-25])
+
+    assert to_final is not None and to_final > 40
+    assert to_one_second_earlier is not None
+    assert to_final > to_one_second_earlier + 5
+
