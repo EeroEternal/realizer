@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
-from .pricing import USD_PER_SECOND, estimate_session_cost
+from .pricing import active_model, estimate_session_cost, usd_per_second
 from .session import Engine, EngineError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -72,16 +72,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict:
         return {
             "h3_provider": settings.h3_provider,
-            "h3_model": settings.h3_model,
+            "h3_model": active_model(settings),
             "h3_resolution": settings.h3_resolution,
             "h3_duration": settings.h3_duration,
             "director": getattr(_engine().director, "name", "unknown"),
-            "h3_key_configured": bool(settings.h3_api_key),
+            "h3_key_configured": bool(
+                settings.sand_api_key if settings.h3_provider == "sand" else settings.h3_api_key
+            ),
             "llm_key_configured": bool(settings.llm_api_key),
             "budget_usd": settings.budget_usd,
-            "usd_per_second": USD_PER_SECOND.get(settings.h3_model, {}).get(
-                settings.h3_resolution
-            ),
+            "usd_per_second": usd_per_second(settings),
         }
 
     @app.post("/api/sessions")

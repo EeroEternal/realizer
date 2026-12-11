@@ -51,7 +51,7 @@ class Settings(BaseModel):
     """Runtime configuration. See `.env.example` for the variable names."""
 
     # --- H3 realizer -------------------------------------------------------
-    h3_provider: str = Field(default="minimax", description="minimax | mock")
+    h3_provider: str = Field(default="minimax", description="minimax | sand | mock")
     h3_api_key: str = ""
     h3_base_url: str = "https://api.minimax.cn/v2"
     h3_model: str = "MiniMax-H3"
@@ -72,6 +72,16 @@ class Settings(BaseModel):
     # the top level and includes `usage` (measured seconds and image counts),
     # which is what turns the cost estimate into a measured figure.
     h3_response_format: str = "flat"
+
+    # --- Sand AI (Ark-compatible endpoint) ---------------------------------
+    # Same content[] + role shape as H3, different paths and field names.
+    sand_api_key: str = ""
+    sand_base_url: str = "https://api.sand.ai/compatible/ark/api/v3"
+    sand_model: str = "magi-2"
+    # The docs ask for one poll every 10 s per generation.
+    sand_poll_interval: float = 10.0
+    # Only sent when true; the endpoint rejects unknown create fields.
+    sand_enhance_prompt: bool = False
 
     # --- Director LLM (OpenAI-compatible chat completions) -----------------
     director: str = Field(default="auto", description="auto | llm | rule")
@@ -129,6 +139,14 @@ class Settings(BaseModel):
             h3_audio=_env_bool("REALIZER_H3_AUDIO", True),
             h3_prompt_expansion=_env("REALIZER_H3_PROMPT_EXPANSION"),
             h3_response_format=_env("REALIZER_H3_RESPONSE_FORMAT", default="flat"),
+            sand_api_key=_env("REALIZER_SAND_API_KEY", "SAND_API_KEY"),
+            sand_base_url=_env(
+                "REALIZER_SAND_BASE_URL",
+                default="https://api.sand.ai/compatible/ark/api/v3",
+            ),
+            sand_model=_env("REALIZER_SAND_MODEL", default="magi-2"),
+            sand_poll_interval=_env_float("REALIZER_SAND_POLL_INTERVAL", 10.0),
+            sand_enhance_prompt=_env_bool("REALIZER_SAND_ENHANCE_PROMPT", False),
             director=_env("REALIZER_DIRECTOR", default="auto"),
             llm_base_url=_env("REALIZER_LLM_BASE_URL", default="https://api.openai.com/v1"),
             llm_api_key=_env("REALIZER_LLM_API_KEY", "OPENAI_API_KEY"),

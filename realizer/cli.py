@@ -10,6 +10,7 @@ import asyncio
 import sys
 
 from .config import Settings
+from .pricing import active_model
 from .session import Engine, EngineError
 
 QUICK = {
@@ -34,7 +35,9 @@ async def main_async(args: argparse.Namespace) -> int:
         prefetch=args.prefetch,
         max_shots=args.max_shots,
     )
-    print(f"session {session.id}  provider={settings.h3_provider} model={settings.h3_model}")
+    print(
+        f"session {session.id}  provider={settings.h3_provider} model={active_model(settings)}"
+    )
     print("输入意图后回车；w/a/s/d 为快捷方向，q 退出。")
 
     try:
@@ -70,7 +73,7 @@ async def main_async(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Realizer terminal loop")
     parser.add_argument("--location", required=True, help="初始场景描述")
-    parser.add_argument("--provider", choices=["minimax", "mock"], default=None)
+    parser.add_argument("--provider", choices=["minimax", "sand", "mock"], default=None)
     parser.add_argument("--director", choices=["auto", "llm", "rule"], default=None)
     parser.add_argument("--max-shots", type=int, default=12)
     parser.add_argument(

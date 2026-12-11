@@ -481,3 +481,140 @@ def test_llm_director_falls_back_without_key():
     )
     assert decision.source == "rule"
     assert decision.warning
+
+
+# --- Sand AI (Ark-compatible) ---------------------------------------------
+
+
+def sand_settings() -> Settings:
+    return Settings(
+        h3_provider="sand", sand_api_key="k", h3_ratio="16:9", h3_duration=5
+    )
+
+
+def test_sand_t2v_payload_uses_the_ark_shape():
+    from realizer.h3 import build_sand_payload
+
+    payload = build_sand_payload(ShotPlan(prompt="A rainy street.", mode="t2v"), sand_settings())
+    assert payload["model"] == "magi-2"
+    assert payload["content"] == [{"type": "text", "text": "A rainy street."}]
+    assert payload["resolution"] == "1080p"
+    assert payload["duration"] == 5
+    assert payload["ratio"] == "16:9"
+    # MiniMax-only knobs would be rejected as unknown create fields.
+    for key in ("audio", "response_format", "extra", "aigc_watermark"):
+        assert key not in payload
+
+
+def test_sand_i2v_keeps_a_concrete_ratio():
+    from realizer.h3 import build_sand_payload
+
+    plan = ShotPlan(prompt="Turn left.", mode="i2v", first_frame=FRAME)
+    payload = build_sand_payload(plan, sand_settings())
+    assert payload["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": FRAME},
+        "role": "first_frame",
+    }
+    # Sand has no `adaptive`: a first-frame request still names its ratio.
+    assert payload["ratio"] == "16:9"
+
+
+def test_sand_clamp_falls_back_to_1080p_and_caps_duration():
+    from realizer.h3 import clamp_plan
+
+    plan = ShotPlan(prompt="x", mode="t2v", duration=99, resolution="768P", ratio="adaptive")
+    clamped = clamp_plan(plan, sand_settings())
+    assert clamped.resolution == "1080p"
+    assert clamped.duration == 15
+    assert clamped.ratio == "16:9"
+
+
+def test_sand_rejects_an_inline_reference_video():
+    from realizer.h3 import build_sand_payload
+
+    plan = ShotPlan(
+        prompt="x",
+        mode="r2v",
+        reference_images=[FRAME],
+        reference_videos=["data:video/mp4;base64,AAAA"],
+    )
+    with pytest.raises(H3Error, match="public HTTPS"):
+        build_sand_payload(plan, sand_settings())
+
+
+def test_sand_frames_and_references_stay_mutually_exclusive():
+    from realizer.h3 import build_sand_payload
+
+    plan = ShotPlan(prompt="x", mode="i2v", first_frame=FRAME, reference_images=[FRAME])
+    with pytest.raises(H3Error, match="cannot be combined"):
+        build_sand_payload(plan, sand_settings())
+
+
+def test_sand_create_and_query_read_the_ark_fields():
+    import httpx
+
+    from realizer.h3 import SandArkClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "g-1"})
+        if request.url.path.endswith("/g-2"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "g-2",
+                    "status": "expired",
+                    "error": {"code": "Expired", "message": "gone"},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "g-1",
+                "status": "succeeded",
+                "content": {"video_url": "https://x/y.mp4"},
+                "resolution": "1080p",
+                "duration": 5,
+            },
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        sand = SandArkClient(sand_settings(), client=client)
+        assert await sand.create(ShotPlan(prompt="x", mode="t2v")) == "g-1"
+        info = await sand.query("g-1")
+        assert (info.status, info.url) == ("succeeded", "https://x/y.mp4")
+        # Sand reports no usage, so the cost stays a list-price estimate.
+        assert info.usage is None
+        expired = await sand.query("g-2")
+        assert expired.done and expired.error == "Expired: gone"
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_sand_polls_at_its_own_interval():
+    from realizer.h3 import H3Client, SandArkClient
+
+    assert SandArkClient(sand_settings()).poll_interval == 10.0
+    assert H3Client(Settings(h3_api_key="k")).poll_interval == 3.0
+
+
+def test_build_h3_picks_the_client_for_the_provider():
+    from realizer.h3 import H3Client, MockH3, SandArkClient, build_h3
+
+    assert isinstance(build_h3(Settings(h3_provider="mock")), MockH3)
+    assert isinstance(build_h3(sand_settings()), SandArkClient)
+    assert isinstance(build_h3(Settings(h3_api_key="k")), H3Client)
+
+
+def test_sand_pricing_is_a_list_price_estimate():
+    from realizer.pricing import active_model, cost_from_usage, estimate_shot_cost
+
+    s = sand_settings()
+    assert active_model(s) == "magi-2"
+    plan = ShotPlan(prompt="x", mode="t2v", duration=5, resolution="1080p")
+    assert estimate_shot_cost(plan, s) == 0.4
+    # No usage block on the Ark response, so there is nothing to measure.
+    assert cost_from_usage({"output_seconds": 5}, s) is None

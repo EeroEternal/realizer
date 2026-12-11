@@ -59,7 +59,7 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `REALIZER_H3_PROVIDER` | `minimax` | `minimax` 官方 API；`mock` 离线占位片段 |
+| `REALIZER_H3_PROVIDER` | `minimax` | `minimax` 官方 API；`sand` Sand AI（Ark 兼容端点）；`mock` 离线占位片段 |
 | `REALIZER_H3_API_KEY` | — | 也接受 `MINIMAX_API_KEY` |
 | `REALIZER_H3_BASE_URL` | `https://api.minimax.cn/v2` | 国际站用 `https://api.minimax.io/v2` |
 | `REALIZER_H3_MODEL` | `MiniMax-H3` | 见下方变体表 |
@@ -79,6 +79,11 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_MAX_PENDING_SHOTS` | `1` | 每会话在途生成上限 |
 | `REALIZER_BUDGET_USD` | `0` | 每会话预估花费硬上限（实测 usage 优先，否则目录价估算），`0` 关闭 |
 | `REALIZER_SEAM_PSNR_WARN` | `25` | 接缝 PSNR 低于该值时在镜头上打连续性告警 |
+| `REALIZER_SAND_API_KEY` | — | 仅 `provider=sand`；也接受 `SAND_API_KEY` |
+| `REALIZER_SAND_BASE_URL` | `https://api.sand.ai/compatible/ark/api/v3` | Ark 兼容端点 |
+| `REALIZER_SAND_MODEL` | `magi-2` | 目前文档只列了这一个模型 |
+| `REALIZER_SAND_POLL_INTERVAL` | `10` | 文档要求单个任务每 10 秒轮询一次 |
+| `REALIZER_SAND_ENHANCE_PROMPT` | `false` | 为 `true` 时才发送 `enhance_prompt`（端点拒绝未知创建字段） |
 
 预生成缓冲不是环境变量，而是**每会话**的开关：建会话时传 `prefetch` / `max_speculative`（0–4，默认 1），
 或之后 `POST /api/sessions/{id}/prefetch`；CLI 用 `--prefetch`。
@@ -97,6 +102,27 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 每个任务的前 5 张输入图免费，所以“末帧续拍”不产生额外输入费用；超出后按图计费
 （H3 $0.04 / Highspeed $0.03 / Lite $0.02 每张，其余变体未建模）。
 
+### 另一个生成模型：Sand AI（magi-2）
+
+`REALIZER_H3_PROVIDER=sand` 改用 Sand AI 的 **Ark 兼容端点**。请求形态和 H3 一样
+（`content[]` + `role: first_frame`，图片可内联 data URI），所以导演、连续性链和引擎都不用改；
+只有路径、几个字段名和比例规则不同（实现见 `realizer/h3.py` 的 `SandArkClient` / `build_sand_payload`）：
+
+| | MiniMax H3 V2 | Sand Ark |
+|---|---|---|
+| 创建 | `POST {base}/video_generation` → `task_id` | `POST {base}/contents/generations/tasks` → `id`（HTTP 200） |
+| 查询 | `GET {base}/query/video_generation/{id}` | `GET {base}/contents/generations/tasks/{id}` |
+| 视频地址 | `content.url` | `content.video_url` |
+| 终态 | succeeded / failed / cancelled | succeeded / failed / cancelled / **expired** |
+| 比例 | i2v 恒 `adaptive` | **没有** `adaptive`，必须给具体比例 |
+| 分辨率 | `768P` / `2K` | `1080p` |
+| 实测 usage | 有（flat 响应） | **没有**，计费退回目录价估算（$0.08/秒） |
+| 轮询 | 3 秒 | 文档要求 10 秒 |
+| 专有字段 | `audio` / `response_format` / `extra` / `aigc_watermark` | `enhance_prompt`（其它未知创建字段会 400） |
+
+Sand 的参考视频只接受公开 HTTPS URL（图片和音频可以内联 data URI），所以 `reference_videos`
+给本地路径会被直接拒绝，而不是发出一个注定 400 的请求。
+
 ## 目录
 
 ```
@@ -104,14 +130,14 @@ realizer/
   config.py     环境变量配置（自动读取 .env）
   world.py      WorldState / ShotPlan / Shot / Session 模型（含 speculative / patch / usage / drift_note）
   director.py   RuleDirector（关键词）+ LLMDirector（看图、兜底、连续性强制、意图预测、漂移检查）
-  h3.py         H3 V2 客户端、请求体校验与钳制、免费调用重试、MockH3
+  h3.py         H3 V2 客户端、Sand Ark 客户端、请求体校验与钳制、免费调用重试、MockH3
   media.py      ffmpeg 抽首/末帧、接缝 PSNR、占位片段、本地文件 → data URI
   pricing.py    目录价 + 实测 usage 计费（预算护栏用）
   session.py    SQLite 存储 + 回合循环（act / run_shot / retry_shot / resume_pending / advance / prefetch）
   server.py     FastAPI：会话、意图、重试、预生成开关、片段与末帧流、预估花费
   cli.py        终端循环（--prefetch）
 web/index.html  前端：播放队列、意图输入、自动续拍与预生成开关、花费 / 接缝 / 漂移显示
-tests/          50 项测试
+tests/          60 项测试
 .github/workflows/tests.yml  push / PR 跑 pytest
 ```
 
@@ -164,8 +190,16 @@ tests/          50 项测试
   `total_tokens`）以及 `resolution` / `duration` / `ratio` / `task_type`，计费因此可以从估算换成实测。
 - **导演模型延迟**（同一意图，`effort=low`）：`MiniMax-M4` 10.0 秒；`MiniMax-M3.1-Flash` 5.8 秒，
   物体清单更细、prompt 用中文。默认仍是 M4（画质/一致性优先），需要更快可换 Flash。
-- 预算护栏、请求体约束、重试 / 恢复路径、预生成命中 / 丢弃、漂移检查、实测计费、末帧抽取、mock 全链路：
-  51 项测试通过。
+- 预算护栏、请求体约束、重试 / 恢复路径、预生成命中 / 丢弃、漂移检查、实测计费、末帧抽取、
+  Sand Ark 载荷与响应、mock 全链路：60 项测试通过。
+
+**Sand AI（`provider=sand`，2026-12-11，magi-2 + 规则导演）**：
+
+- 用仓库代码跑通 2 回合（t2v → i2v）：两段都 `ready`，**真实接缝 PSNR 30.14 dB**，无连续性告警。
+- 输出 1920×1080、25 fps、请求 5 秒实际 5.2 秒、H.264 + AAC；t2v 约 92 秒、i2v 约 102 秒。
+- Ark 响应确实没有 `usage`，所以 `cost_usd` 为空，会话花费走目录价估算（2 × 5 秒 × $0.08 = $0.80）。
+- 另用独立探测验证过一次 `first_frame` data URI 续拍：接缝 27.45 dB，而片段内部相邻帧是 24.7–25.4 dB，
+  即接缝的变化量和正常运动一个量级。
 
 **已作废的结论**：早先报告的“接缝 PSNR 31.2–37.1 dB、零连续性告警”**量错了对象**。
 探针比较的是「上传给 H3 的首帧」和「新片段实际首帧」——这两张本来就该一样，所以分数永远很高，
@@ -186,7 +220,9 @@ tests/          50 项测试
 
 - 超过 12 回合的漂移；2K 输出；`Lite` / `Max` / `NC` 等其他变体的实际表现。
 - `last_frame` 单独使用、reference-to-video、callback 回调。
-- **末帧修复后还没有用真实 API 重跑多回合会话**（修复本身有单元测试覆盖）。
+- **末帧修复后只用真实 API 跑过 2 回合**（Sand）；MiniMax 侧的多回合长会话还没有用修复后的代码重跑。
+- **Sand 侧只验证了 1080p / 5 秒 / 16:9 / t2v + first_frame**；其它时长（`SAND_MODEL_LIMITS` 里的 4–15 秒是照搬 H3 的，
+  没有实测）、其它比例、`enhance_prompt`、`reference_image`、限流表现和错误体格式都没试。
 - **预生成缓冲只经过单元测试**（mock provider）：命中采纳、未命中丢弃、独立上限、猜测不改世界状态。
   真实 API 下的命中率、猜测镜头的实际浪费比例还没有数据 —— 建议先小额度试。
 - **漂移检查只经过单元测试**：真实画面上的误报 / 漏报率未知。

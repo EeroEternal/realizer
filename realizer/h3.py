@@ -18,6 +18,11 @@ Contract, read from the official international docs on 2026-12-11
 Request shapes are verified against the docs and one live generation; latency,
 cost and continuity quality are measured, not guaranteed, and depend on the
 account, model variant and resolution.
+
+A second provider is wired in here: Sand AI's Ark-compatible endpoint
+(``SandArkClient``). It speaks the same ``content[]`` + ``role`` shape, so the
+director, the continuity chain and the engine are unchanged; only paths, a few
+field names and the ratio rule differ. See ``build_sand_payload``.
 """
 
 from __future__ import annotations
@@ -54,7 +59,18 @@ MAX_REFERENCE_IMAGES = 9
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_AUDIOS = 3
 
-_TERMINAL = {"succeeded", "failed", "cancelled"}
+# --- Sand AI (Ark-compatible) ---------------------------------------------
+# Verified against the live API on 2026-12-11: 1080p, 5 s, 16:9, text-to-video
+# and first-frame continuation both succeed. The duration range below mirrors
+# the H3 contract and is NOT verified beyond 5 s; `h3_max_duration` still caps it.
+SAND_MODEL_LIMITS: dict[str, dict[str, object]] = {
+    "magi-2": {"resolutions": {"1080p"}, "min": 4, "max": 15},
+}
+# Sand has no `adaptive` ratio: a first-frame request still needs a concrete one.
+SAND_RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}
+SAND_DEFAULT_RESOLUTION = "1080p"
+
+_TERMINAL = {"succeeded", "failed", "cancelled", "expired"}
 
 
 class H3Error(RuntimeError):
@@ -97,6 +113,8 @@ class TaskInfo:
 
 def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     """Force duration / resolution / ratio into what the model accepts."""
+    if settings.h3_provider == "sand":
+        return clamp_sand_plan(plan, settings)
     limits = MODEL_LIMITS.get(settings.h3_model, MODEL_LIMITS["MiniMax-H3"])
     resolutions = limits["resolutions"]
     duration = plan.duration or settings.h3_duration
@@ -125,20 +143,39 @@ def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     )
 
 
+def clamp_sand_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
+    """Force duration / resolution / ratio into what the Sand model accepts."""
+    limits = SAND_MODEL_LIMITS.get(settings.sand_model, SAND_MODEL_LIMITS["magi-2"])
+    resolutions = limits["resolutions"]
+    duration = plan.duration or settings.h3_duration
+    lowest = int(limits["min"])
+    highest = min(int(limits["max"]), max(lowest, int(settings.h3_max_duration or limits["max"])))
+    duration = max(lowest, min(highest, int(duration)))
+    resolution = plan.resolution or SAND_DEFAULT_RESOLUTION
+    if resolution not in resolutions:
+        resolution = sorted(resolutions)[0]
+    # No `adaptive` here: even a first-frame request needs a concrete ratio.
+    ratio = plan.ratio if plan.ratio in SAND_RATIOS else None
+    if ratio is None:
+        ratio = settings.h3_ratio if settings.h3_ratio in SAND_RATIOS else "16:9"
+    return plan.model_copy(
+        update={"duration": duration, "resolution": resolution, "ratio": ratio}
+    )
+
+
 def _media_item(kind: str, url: str, role: str) -> dict:
     key = {"image": "image_url", "video": "video_url", "audio": "audio_url"}[kind]
     return {"type": key, key: {"url": url}, "role": role}
 
 
-def build_payload(plan: ShotPlan, settings: Settings) -> dict:
-    """Turn a ShotPlan into an H3 create request body, validating as we go."""
+def _validate_plan(plan: ShotPlan) -> str:
+    """Shared plan checks. Returns the stripped prompt."""
     prompt = plan.prompt.strip()
     if not prompt:
         raise H3Error("prompt must not be empty")
     if len(prompt) > MAX_TEXT_CHARS:
         raise H3Error(f"prompt is {len(prompt)} chars, limit is {MAX_TEXT_CHARS}")
 
-    plan = clamp_plan(plan, settings)
     has_frames = bool(plan.first_frame or plan.last_frame)
     has_refs = bool(plan.reference_images or plan.reference_videos or plan.reference_audios)
     if has_frames and has_refs:
@@ -159,6 +196,13 @@ def build_payload(plan: ShotPlan, settings: Settings) -> dict:
         raise H3Error(f"at most {MAX_REFERENCE_AUDIOS} reference audio clips")
     if plan.reference_audios and not (plan.reference_images or plan.reference_videos):
         raise H3Error("reference audio must travel with an image or video reference")
+    return prompt
+
+
+def build_payload(plan: ShotPlan, settings: Settings) -> dict:
+    """Turn a ShotPlan into an H3 create request body, validating as we go."""
+    plan = clamp_plan(plan, settings)
+    prompt = _validate_plan(plan)
 
     try:
         content: list[dict] = [{"type": "text", "text": prompt}]
@@ -190,6 +234,64 @@ def build_payload(plan: ShotPlan, settings: Settings) -> dict:
         payload["extra"] = {"prompt_expansion_mode": settings.h3_prompt_expansion}
     if settings.h3_aigc_watermark:
         payload["aigc_watermark"] = True
+    return payload
+
+
+def _sand_media_url(kind: str, value: str) -> str:
+    """Sand takes inline data URIs for images and audio, but not for video."""
+    url = to_media_url(value)
+    if kind == "video" and not url.startswith(("http://", "https://")):
+        raise H3Error(
+            "a Sand reference video must be a public HTTPS URL; inline data is not accepted"
+        )
+    return url
+
+
+def build_sand_payload(plan: ShotPlan, settings: Settings) -> dict:
+    """Turn a ShotPlan into a Sand AI Ark-compatible create request body.
+
+    Same `content[]` + `role` shape as H3, so the continuity chain works
+    unchanged. Differences that matter: no `adaptive` ratio, no `audio` /
+    `response_format` / `extra` / `aigc_watermark` (the endpoint rejects
+    unknown create fields), and the option is called `enhance_prompt`.
+    """
+    plan = clamp_sand_plan(plan, settings)
+    prompt = _validate_plan(plan)
+
+    try:
+        content: list[dict] = [{"type": "text", "text": prompt}]
+        if plan.first_frame:
+            content.append(
+                _media_item("image", _sand_media_url("image", plan.first_frame), "first_frame")
+            )
+        if plan.last_frame:
+            content.append(
+                _media_item("image", _sand_media_url("image", plan.last_frame), "last_frame")
+            )
+        for ref in plan.reference_images:
+            content.append(
+                _media_item("image", _sand_media_url("image", ref), "reference_image")
+            )
+        for ref in plan.reference_videos:
+            content.append(
+                _media_item("video", _sand_media_url("video", ref), "reference_video")
+            )
+        for ref in plan.reference_audios:
+            content.append(
+                _media_item("audio", _sand_media_url("audio", ref), "reference_audio")
+            )
+    except MediaError as exc:
+        raise H3Error(str(exc)) from exc
+
+    payload: dict = {
+        "model": settings.sand_model,
+        "content": content,
+        "resolution": plan.resolution,
+        "duration": plan.duration,
+        "ratio": plan.ratio,
+    }
+    if settings.sand_enhance_prompt:
+        payload["enhance_prompt"] = True
     return payload
 
 
@@ -308,6 +410,11 @@ class H3Client:
             duration=task.get("duration"),
         )
 
+    @property
+    def poll_interval(self) -> float:
+        """Seconds between polls; providers with stricter limits override this."""
+        return self.settings.h3_poll_interval
+
     async def wait(self, task_id: str, on_update=None) -> TaskInfo:
         deadline = time.monotonic() + self.settings.h3_poll_timeout
         while True:
@@ -318,13 +425,11 @@ class H3Client:
                 if not info.url:
                     raise H3Error("task succeeded without a content url")
                 return info
-            if info.status == "failed":
-                raise H3Error(info.error or "generation failed")
-            if info.status == "cancelled":
-                raise H3Error("generation cancelled")
+            if info.status in _TERMINAL:
+                raise H3Error(info.error or f"generation {info.status}")
             if time.monotonic() > deadline:
                 raise H3Error(f"timed out after {self.settings.h3_poll_timeout:.0f}s")
-            await asyncio.sleep(self.settings.h3_poll_interval)
+            await asyncio.sleep(self.poll_interval)
 
     async def download(self, url: str, dest: str | Path) -> Path:
         dest = Path(dest)
@@ -346,6 +451,73 @@ class H3Client:
             return dest
 
         return await self._with_retry(call)
+
+
+class SandArkClient(H3Client):
+    """Sand AI's Ark-compatible endpoint.
+
+    Verified against the live API on 2026-12-11 with `magi-2`:
+    ``POST {base}/contents/generations/tasks`` returns HTTP 200 and ``{"id"}``;
+    ``GET {base}/contents/generations/tasks/{id}`` returns a flat task whose
+    video sits at ``content.video_url``. There is no ``usage`` block, so cost
+    falls back to the list-price estimate.
+    """
+
+    @property
+    def poll_interval(self) -> float:
+        return self.settings.sand_poll_interval
+
+    def _headers(self) -> dict[str, str]:
+        if not self.settings.sand_api_key:
+            raise H3Error("Sand API key is not configured (SAND_API_KEY)")
+        return {
+            "Authorization": f"Bearer {self.settings.sand_api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _url(self, path: str) -> str:
+        return self.settings.sand_base_url.rstrip("/") + path
+
+    async def create(self, plan: ShotPlan) -> str:
+        payload = build_sand_payload(plan, self.settings)
+        try:
+            response = await self._client.post(
+                self._url("/contents/generations/tasks"), headers=self._headers(), json=payload
+            )
+        except httpx.HTTPError as exc:
+            # Same rule as H3: creation is not idempotent, so never resend.
+            raise H3Error(f"create request failed: {exc}", uncertain=True) from exc
+        _raise_for_error(response)
+        task_id = _safe_json(response).get("id")
+        if not task_id:
+            raise H3Error("create response has no id", uncertain=True)
+        return str(task_id)
+
+    async def query(self, task_id: str) -> TaskInfo:
+        async def call() -> httpx.Response:
+            response = await self._client.get(
+                self._url(f"/contents/generations/tasks/{task_id}"), headers=self._headers()
+            )
+            _raise_for_error(response)
+            return response
+
+        response = await self._with_retry(call)
+        body = _safe_json(response)
+        status = str(body.get("status", "running"))
+        content = body.get("content") or {}
+        error = body.get("error") or {}
+        error_text = None
+        if isinstance(error, dict) and error:
+            error_text = f"{error.get('code', '')}: {error.get('message', '')}".strip(": ")
+        return TaskInfo(
+            id=str(body.get("id", task_id)),
+            status=status,
+            url=content.get("video_url") if isinstance(content, dict) else None,
+            error=error_text,
+            usage=body.get("usage") if isinstance(body.get("usage"), dict) else None,
+            resolution=body.get("resolution"),
+            duration=body.get("duration"),
+        )
 
 
 class MockH3:
@@ -423,4 +595,6 @@ class MockH3:
 def build_h3(settings: Settings):
     if settings.h3_provider == "mock":
         return MockH3(settings)
+    if settings.h3_provider == "sand":
+        return SandArkClient(settings)
     return H3Client(settings)
