@@ -61,10 +61,11 @@ MAX_REFERENCE_AUDIOS = 3
 
 # --- Sand AI (Ark-compatible) ---------------------------------------------
 # Verified against the live API on 2026-12-11: 1080p, 16:9, text-to-video and
-# first-frame continuation at both 5 s and 15 s (the top of the range below).
-# `h3_max_duration` still caps it per session.
+# first-frame continuation at 5 s and 15 s, plus a 20 s text-to-video shot.
+# 20 s is the top of the range below; whether the API accepts more is unknown.
+# `h3_max_duration` (default 15) still caps a session, so 20 s needs that too.
 SAND_MODEL_LIMITS: dict[str, dict[str, object]] = {
-    "magi-2": {"resolutions": {"1080p"}, "min": 4, "max": 15},
+    "magi-2": {"resolutions": {"1080p"}, "min": 4, "max": 20},
 }
 # Sand has no `adaptive` ratio: a first-frame request still needs a concrete one.
 SAND_RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}

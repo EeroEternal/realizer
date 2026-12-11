@@ -526,8 +526,12 @@ def test_sand_clamp_falls_back_to_1080p_and_caps_duration():
     plan = ShotPlan(prompt="x", mode="t2v", duration=99, resolution="768P", ratio="adaptive")
     clamped = clamp_plan(plan, sand_settings())
     assert clamped.resolution == "1080p"
+    # The session cap (h3_max_duration, default 15) is the tighter of the two.
     assert clamped.duration == 15
     assert clamped.ratio == "16:9"
+
+    long_session = sand_settings().model_copy(update={"h3_max_duration": 20})
+    assert clamp_plan(plan, long_session).duration == 20
 
 
 def test_sand_rejects_an_inline_reference_video():
