@@ -1,5 +1,7 @@
 # Realizer
 
+[Film Studio V2 使用指南](docs/film-studio-v2.md) · [双镜头示例](examples/film.json) · [开发路线图](https://github.com/EeroEternal/realizer/issues/1)
+
 **LLM 宇宙 + Agent 导演 + DiT 实现器（MiniMax H3）** —— 一个可交互的生成式世界循环。
 
 用户输入一个意图（“往前走”“左转进那家店”“下雨了”），Agent 导演更新世界状态并规划下一个镜头，

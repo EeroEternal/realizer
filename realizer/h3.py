@@ -122,6 +122,10 @@ def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     duration = plan.duration or settings.h3_duration
     lowest = int(limits["min"])
     highest = min(int(limits["max"]), max(lowest, int(settings.h3_max_duration or limits["max"])))
+    if settings.h3_provider == "omni":
+        # FastH3 at 24 fps aligns requests up to 17*n+5 frames. Four
+        # seconds becomes 107 frames, fifteen becomes 362 (valid: 120..360).
+        lowest, highest = 5, min(14, highest)
     duration = max(lowest, min(highest, int(duration)))
     resolution = plan.resolution or settings.h3_resolution
     if resolution not in resolutions:
@@ -573,7 +577,7 @@ class OmniClient:
     def _url(self, path: str) -> str:
         return self.settings.omni_base_url.rstrip("/") + path
 
-    async def create(self, plan: ShotPlan) -> str:
+    async def create(self, plan: ShotPlan, *, seed: int | None = None) -> str:
         clamped = clamp_plan(plan, self.settings)
         prompt = (clamped.prompt or "").strip()
         if not prompt:
@@ -600,6 +604,8 @@ class OmniClient:
                 }
             ),
         }
+        if seed is not None:
+            data["seed"] = str(seed)
         files = None
         if clamped.first_frame:
             frame_path = Path(clamped.first_frame)
@@ -668,10 +674,10 @@ class MockH3:
     async def aclose(self) -> None:
         return None
 
-    async def create(self, plan: ShotPlan) -> str:
+    async def create(self, plan: ShotPlan, *, seed: int | None = None) -> str:
         build_payload(plan, self.settings)  # validate exactly like the real client
         task_id = f"mock-{uuid.uuid4().hex[:10]}"
-        self._tasks[task_id] = {"plan": plan, "created": time.monotonic(), "path": None}
+        self._tasks[task_id] = {"plan": plan, "seed": seed, "created": time.monotonic(), "path": None}
         return task_id
 
     async def query(self, task_id: str) -> TaskInfo:
@@ -684,7 +690,7 @@ class MockH3:
             plan = clamp_plan(task["plan"], self.settings)
             out = self.settings.clips_dir / f"{task_id}.mp4"
             try:
-                render_placeholder(out, duration=int(plan.duration or 6))
+                render_placeholder(out, duration=int(plan.duration or 6), seed=task["seed"])
             except MediaError as exc:
                 return TaskInfo(id=task_id, status="failed", error=str(exc))
             task["path"] = out

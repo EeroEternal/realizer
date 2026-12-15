@@ -18,8 +18,8 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          # `media` bundles an ffmpeg binary in case the runner has none.
-          pip install -e ".[dev,media]"
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install -e ".[dev,media,studio]"
 
       - name: Test
         run: pytest -q

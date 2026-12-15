@@ -200,6 +200,30 @@ class RuleDirector:
         return DirectorDecision(patch=patch, plan=plan, source=self.name)
 
 
+async def complete_chat(settings: Settings, messages: list[dict]) -> str:
+    async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
+        response = await client.post(
+            settings.llm_base_url.rstrip("/") + "/chat/completions",
+            headers={
+                **({"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else {}),
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": settings.llm_model,
+                "messages": messages,
+                "temperature": 0.4,
+                **(
+                    {"reasoning_effort": settings.llm_reasoning_effort}
+                    if settings.llm_reasoning_effort
+                    else {}
+                ),
+            },
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
+    return response.json()["choices"][0]["message"]["content"]
+
+
 class LLMDirector:
     """OpenAI-compatible director with a rule-based safety net."""
 
@@ -322,27 +346,7 @@ class LLMDirector:
         return note[:160] if data.get("contradiction") and note else None
 
     async def _complete(self, messages: list[dict]) -> str:
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:
-            response = await client.post(
-                self.settings.llm_base_url.rstrip("/") + "/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.settings.llm_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": self.settings.llm_model,
-                    "messages": messages,
-                    "temperature": 0.4,
-                    **(
-                        {"reasoning_effort": self.settings.llm_reasoning_effort}
-                        if self.settings.llm_reasoning_effort
-                        else {}
-                    ),
-                },
-            )
-        if response.status_code >= 400:
-            raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
-        return response.json()["choices"][0]["message"]["content"]
+        return await complete_chat(self.settings, messages)
 
     def _parse(self, content: str, state: WorldState) -> DirectorDecision:
         text = content.strip()

@@ -273,7 +273,13 @@ def main() -> None:
     pipe.audio_vae.to(device)
     proxy = DistributedDiTProxy(fast_tr, rank=0, world_size=world_size)
     vae_proxy = DistributedVAEProxy(local_vae, rank=0, world_size=world_size)
-    pipe.update_components(text_encoder=text_encoder, transformer=proxy, vae=vae_proxy)
+    default_shift = 6.0 if ("_768p" in LORA_PATH and "8step_v1.2" not in LORA_PATH) else 12.0
+    pipe.update_components(
+        text_encoder=text_encoder,
+        transformer=proxy,
+        vae=vae_proxy,
+        scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=default_shift),
+    )
 
     app = FastAPI(title="FastH3 Standalone Engine")
     infer_lock = asyncio.Lock()
@@ -290,7 +296,7 @@ def main() -> None:
         aspect_ratio: str = Form("16:9"),
         fps: int = Form(24),
         num_inference_steps: int = Form(4),
-        flow_shift: float = Form(12.0),
+        flow_shift: float = Form(6.0),
         seed: int = Form(1101),
         extra_params: str = Form("{}"),
         input_reference: UploadFile | None = File(None),
@@ -311,6 +317,10 @@ def main() -> None:
             t_start = time.perf_counter()
             proxy.diffuse_time_s = 0.0
             vae_proxy.decode_time_s = 0.0
+            if abs(float(pipe.scheduler.config.shift) - float(flow_shift)) > 1e-4:
+                pipe.update_components(
+                    scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=float(flow_shift))
+                )
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
             kwargs: dict[str, Any] = {

@@ -123,7 +123,7 @@ def frame_similarity(a: str | Path, b: str | Path) -> float | None:
     return 99.0 if value == "inf" else round(float(value), 2)
 
 
-def render_placeholder(out: str | Path, duration: int = 6, size: str = "1280x720") -> Path:
+def render_placeholder(out: str | Path, duration: int = 6, size: str = "1280x720", *, seed: int | None = None) -> Path:
     """Render a synthetic clip with a burned-in clock (mock provider only).
 
     testsrc2 draws a running frame counter, which makes continuity and
@@ -136,7 +136,7 @@ def render_placeholder(out: str | Path, duration: int = 6, size: str = "1280x720
             "-f",
             "lavfi",
             "-i",
-            f"testsrc2=size={size}:rate=24",
+            f"testsrc2=size={size}:rate=24" + (f",hue=h={(seed * 137) % 360}" if seed is not None else ""),
             "-f",
             "lavfi",
             "-i",

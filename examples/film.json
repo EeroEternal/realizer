@@ -1,0 +1,20 @@
+{
+  "title": "Last ferry",
+  "seed": 810,
+  "actors": {
+    "Lin": {"appearance": "Adult ferry pilot with short dark curls", "costume": "Yellow raincoat"}
+  },
+  "shots": [
+    {
+      "prompt": "At dawn Lin walks along an empty pier. Fog curls over the harbor.",
+      "cast": {"Lin": {"start": [-1, 0, 0], "end": [0, 0, 0]}},
+      "camera": {"lens_mm": 35, "start": [0, -7, 1.5], "end": [0, -5, 1.5]},
+      "duration": 5, "takes": 2
+    },
+    {
+      "prompt": "Lin stops and looks up. A ferry emerges from the mist.",
+      "cast": {"Lin": {}}, "continue_previous": true,
+      "duration": 5, "takes": 2, "retakes": 1
+    }
+  ]
+}

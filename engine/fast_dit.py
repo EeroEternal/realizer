@@ -49,18 +49,19 @@ def fuse_minimax_h3_lora(model: nn.Module, lora_path: str) -> int:
 
 
 class FP8Linear(nn.Module):
-    """Per-tensor FP8 W8A8 Linear using Blackwell native torch._scaled_mm."""
+    """Row-wise (per-token x per-channel) FP8 W8A8 Linear using Blackwell native torch._scaled_mm."""
 
     def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None = None) -> None:
         super().__init__()
         with torch.no_grad():
             w_f32 = weight.detach().to(torch.float32)
-            w_max = w_f32.abs().max().clamp(min=1e-12)
-            w_scale = (w_max / 448.0).to(torch.float32)
-            w_fp8 = (w_f32 / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-            # _scaled_mm expects (in_features, out_features) column-major contiguous
+            # Per-output-channel scale: (out_features, 1) -> stored as (1, out_features) for _scaled_mm
+            w_max = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+            w_scale_col = (w_max / 448.0).to(torch.float32)
+            w_fp8 = (w_f32 / w_scale_col).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            # _scaled_mm expects mat2 (in_features, out_features) column-major -> w_fp8.contiguous().t()
             self.register_buffer("weight_col", w_fp8.contiguous())
-            self.register_buffer("weight_scale", w_scale)
+            self.register_buffer("weight_scale", w_scale_col.t().contiguous())
             if bias is not None:
                 self.register_buffer("bias", bias.detach().to(torch.bfloat16).contiguous())
             else:
@@ -69,9 +70,9 @@ class FP8Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x2d = x.reshape(-1, orig_shape[-1])
-        x_max = x2d.abs().max().to(torch.float32).clamp(min=1e-12)
-        x_scale = x_max / 448.0
-        x_fp8 = (x2d / x_scale.to(x2d.dtype)).to(torch.float8_e4m3fn)
+        x_max = x2d.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-12)
+        x_scale = (x_max / 448.0).contiguous()
+        x_fp8 = (x2d.to(torch.float32) / x_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         out = torch._scaled_mm(
             x_fp8,
             self.weight_col.t(),
@@ -180,8 +181,8 @@ class FastSwiGLU(nn.Module):
             self.dn_proj = dn_proj
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.up_proj(x).chunk(2, dim=-1)
-        return self.dn_proj(F.silu(gate) * up)
+        hidden, gate = self.up_proj(x).chunk(2, dim=-1)
+        return self.dn_proj(hidden * F.silu(gate))
 
 
 class FastH3Block(nn.Module):
@@ -248,7 +249,7 @@ class FastH3Transformer(nn.Module):
         target_dev = device or base.device
         self.device = target_dev
         self.sp_size = dist.get_world_size() if dist.is_initialized() else 1
-        self.sp_rank = dist.get_rank(sp_group) if sp_group is not None else 0
+        self.sp_rank = dist.get_rank() if dist.is_initialized() else 0
 
         self.proj_in = base.proj_in
         self.audio_proj_in = base.audio_proj_in

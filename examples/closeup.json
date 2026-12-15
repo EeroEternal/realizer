@@ -1,0 +1,50 @@
+{
+  "title": "Last Ferry — A familiar face",
+  "seed": 17840,
+  "actors": {
+    "Lin": {
+      "appearance": "A 38 year old East Asian woman, oval face, short dark curly hair, fine freckles on her cheeks",
+      "costume": "Mustard yellow raincoat, hood down"
+    }
+  },
+  "shots": [
+    {
+      "prompt": "Photoreal live action, steady intimate close up at a harbor at dawn. Lin faces camera, takes a slow breath, then looks slightly left, expectant. Keep eyes, nose and mouth sharp and unobscured throughout. Out of focus ferry in the far distance. No text. Ambient waves.",
+      "lighting": "Warm sunrise rim light, soft frontal daylight on both eyes.",
+      "camera": {
+        "lens_mm": 85,
+        "movement": "locked tripod"
+      },
+      "cast": {
+        "Lin": {}
+      },
+      "duration": 5,
+      "takes": 2,
+      "retakes": 0,
+      "threshold": 65
+    },
+    {
+      "prompt": "A single continuous photorealistic close-up. The same woman looks toward a ferry arriving off screen, eyes glistening. Her expression gradually softens into a slight relieved smile. Soft harbor breeze. Keep her face in clear focus and fully visible. Distant ferry horn.",
+      "lighting": "Warm sunrise rim light, soft frontal daylight on both eyes.",
+      "camera": {
+        "lens_mm": 85,
+        "movement": "locked tripod"
+      },
+      "cast": {
+        "Lin": {}
+      },
+      "duration": 5,
+      "takes": 1,
+      "retakes": 1,
+      "threshold": 65,
+      "continue_previous": true,
+      "min_identity": 80
+    }
+  ],
+  "color_grade": {
+    "contrast": 1.025,
+    "gamma": 1.035,
+    "saturation": 0.96,
+    "split_tone": 0.025
+  }
+}
