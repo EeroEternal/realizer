@@ -28,6 +28,7 @@ field names and the ratio rule differ. See ``build_sand_payload``.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 import uuid
@@ -521,6 +522,137 @@ class SandArkClient(H3Client):
         )
 
 
+_OMNI_SIZES: dict[tuple[str, str], tuple[int, int]] = {
+    ("768P", "16:9"): (1344, 768),
+    ("768P", "9:16"): (768, 1344),
+    ("768P", "4:3"): (1024, 768),
+    ("768P", "3:4"): (768, 1024),
+    ("768P", "1:1"): (768, 768),
+    ("768P", "21:9"): (1696, 768),
+    ("480P", "16:9"): (832, 480),
+    ("480P", "9:16"): (480, 832),
+    ("480P", "4:3"): (640, 480),
+    ("480P", "3:4"): (480, 640),
+    ("480P", "1:1"): (480, 480),
+    ("480P", "21:9"): (1120, 480),
+}
+
+
+def _omni_dimensions(resolution: str | None, ratio: str | None) -> tuple[int, int, str]:
+    res = resolution if resolution in {"480P", "768P"} else "768P"
+    rat = ratio if ratio and ratio != "adaptive" else "16:9"
+    w, h = _OMNI_SIZES.get((res, rat), _OMNI_SIZES[("768P", "16:9")])
+    return w, h, rat
+
+
+def _copy_local_file(url: str, dest: str | Path) -> Path:
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    source = url[len("file://") :] if url.startswith("file://") else url
+    if Path(source).resolve() != dest.resolve():
+        shutil.copyfile(source, dest)
+    return dest
+
+
+class OmniClient:
+    """Async client for a self-hosted vLLM-Omni MiniMax-H3 `/v1/videos/sync` server."""
+
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        self.settings = settings
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.h3_poll_timeout),
+            trust_env=False,
+        )
+        self._owns_client = client is None
+        self._tasks: dict[str, TaskInfo] = {}
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _url(self, path: str) -> str:
+        return self.settings.omni_base_url.rstrip("/") + path
+
+    async def create(self, plan: ShotPlan) -> str:
+        clamped = clamp_plan(plan, self.settings)
+        prompt = (clamped.prompt or "").strip()
+        if not prompt:
+            raise H3Error("prompt must not be empty")
+        width, height, aspect_ratio = _omni_dimensions(
+            clamped.resolution, plan.ratio if plan.ratio != "adaptive" else self.settings.h3_ratio
+        )
+        duration = float(clamped.duration or self.settings.h3_duration)
+        task_name = "fl2va" if clamped.first_frame else "t2va"
+
+        data: dict[str, str] = {
+            "prompt": prompt,
+            "width": str(width),
+            "height": str(height),
+            "aspect_ratio": aspect_ratio,
+            "fps": "24",
+            "num_inference_steps": str(self.settings.omni_steps),
+            "flow_shift": str(self.settings.omni_flow_shift),
+            "extra_params": json.dumps(
+                {
+                    "task": task_name,
+                    "duration": duration,
+                    "audio_flow_shift": 3.0,
+                }
+            ),
+        }
+        files = None
+        if clamped.first_frame:
+            frame_path = Path(clamped.first_frame)
+            if not frame_path.exists():
+                raise H3Error(f"first_frame file not found: {frame_path}")
+            mime = "image/jpeg" if frame_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+            files = {"input_reference": (frame_path.name, frame_path.read_bytes(), mime)}
+
+        try:
+            response = await self._client.post(self._url("/v1/videos/sync"), data=data, files=files)
+        except httpx.HTTPError as exc:
+            raise H3Error(f"omni request failed: {exc}", uncertain=True) from exc
+        if response.status_code >= 400:
+            raise H3Error(
+                f"HTTP {response.status_code}: {response.text[:300]}",
+                http_status=response.status_code,
+            )
+
+        task_id = f"omni-{uuid.uuid4().hex[:10]}"
+        out_path = self.settings.clips_dir / f"{task_id}.mp4"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(response.content)
+
+        self._tasks[task_id] = TaskInfo(
+            id=task_id,
+            status="succeeded",
+            url=f"file://{out_path}",
+            usage={
+                "output_seconds": int(duration),
+                "input_seconds": 0,
+                "input_image_count": 1 if clamped.first_frame else 0,
+            },
+            resolution=clamped.resolution,
+            duration=int(duration),
+        )
+        return task_id
+
+    async def query(self, task_id: str) -> TaskInfo:
+        info = self._tasks.get(task_id)
+        if info is None:
+            raise H3Error(f"unknown task {task_id}")
+        return info
+
+    async def wait(self, task_id: str, on_update=None) -> TaskInfo:
+        info = await self.query(task_id)
+        if on_update:
+            on_update(info)
+        return info
+
+    async def download(self, url: str, dest: str | Path) -> Path:
+        return _copy_local_file(url, dest)
+
+
 class MockH3:
     """Offline stand-in that renders a synthetic clip with ffmpeg.
 
@@ -585,12 +717,7 @@ class MockH3:
             await asyncio.sleep(min(self.settings.h3_poll_interval, 0.5))
 
     async def download(self, url: str, dest: str | Path) -> Path:
-        dest = Path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        source = url[len("file://") :] if url.startswith("file://") else url
-        if Path(source).resolve() != dest.resolve():
-            shutil.copyfile(source, dest)
-        return dest
+        return _copy_local_file(url, dest)
 
 
 def build_h3(settings: Settings):
@@ -598,4 +725,6 @@ def build_h3(settings: Settings):
         return MockH3(settings)
     if settings.h3_provider == "sand":
         return SandArkClient(settings)
+    if settings.h3_provider == "omni":
+        return OmniClient(settings)
     return H3Client(settings)

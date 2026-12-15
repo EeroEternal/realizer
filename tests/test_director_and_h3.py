@@ -606,11 +606,54 @@ def test_sand_polls_at_its_own_interval():
 
 
 def test_build_h3_picks_the_client_for_the_provider():
-    from realizer.h3 import H3Client, MockH3, SandArkClient, build_h3
+    from realizer.h3 import H3Client, MockH3, OmniClient, SandArkClient, build_h3
 
     assert isinstance(build_h3(Settings(h3_provider="mock")), MockH3)
     assert isinstance(build_h3(sand_settings()), SandArkClient)
+    assert isinstance(build_h3(Settings(h3_provider="omni")), OmniClient)
     assert isinstance(build_h3(Settings(h3_api_key="k")), H3Client)
+
+
+def test_omni_client_t2va_and_fl2va(tmp_path):
+    import httpx
+    from realizer.h3 import OmniClient
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"url": str(request.url), "body": request.content})
+        return httpx.Response(200, content=b"FAKE_MP4_BYTES")
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="omni",
+            omni_base_url="http://127.0.0.1:8002",
+            omni_steps=4,
+            data_dir=str(tmp_path),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = OmniClient(settings, client=http)
+            tid1 = await client.create(ShotPlan(prompt="Neon street in rain", mode="t2v", duration=5))
+            info1 = await client.wait(tid1)
+            assert info1.status == "succeeded"
+            dest1 = await client.download(info1.url, tmp_path / "shot1.mp4")
+            assert dest1.read_bytes() == b"FAKE_MP4_BYTES"
+
+            frame = tmp_path / "frame.png"
+            frame.write_bytes(b"PNG_DATA")
+            tid2 = await client.create(
+                ShotPlan(prompt="Camera pushes forward", mode="i2v", duration=5, first_frame=str(frame))
+            )
+            info2 = await client.wait(tid2)
+            assert info2.status == "succeeded"
+
+        assert len(seen) == 2
+        assert seen[0]["url"] == "http://127.0.0.1:8002/v1/videos/sync"
+        assert b"t2va" in seen[0]["body"]
+        assert b'"task": "fl2va"' in seen[1]["body"]
+        assert b"PNG_DATA" in seen[1]["body"]
+
+    asyncio.run(scenario())
 
 
 def test_sand_pricing_is_a_list_price_estimate():

@@ -73,7 +73,7 @@ async def main_async(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Realizer terminal loop")
     parser.add_argument("--location", required=True, help="初始场景描述")
-    parser.add_argument("--provider", choices=["minimax", "sand", "mock"], default=None)
+    parser.add_argument("--provider", choices=["minimax", "sand", "omni", "mock"], default=None)
     parser.add_argument("--director", choices=["auto", "llm", "rule"], default=None)
     parser.add_argument("--max-shots", type=int, default=12)
     parser.add_argument(

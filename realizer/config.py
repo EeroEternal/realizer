@@ -51,7 +51,7 @@ class Settings(BaseModel):
     """Runtime configuration. See `.env.example` for the variable names."""
 
     # --- H3 realizer -------------------------------------------------------
-    h3_provider: str = Field(default="minimax", description="minimax | sand | mock")
+    h3_provider: str = Field(default="minimax", description="minimax | sand | omni | mock")
     h3_api_key: str = ""
     h3_base_url: str = "https://api.minimax.cn/v2"
     h3_model: str = "MiniMax-H3"
@@ -82,6 +82,11 @@ class Settings(BaseModel):
     sand_poll_interval: float = 10.0
     # Only sent when true; the endpoint rejects unknown create fields.
     sand_enhance_prompt: bool = False
+
+    # --- Local vLLM-Omni H3 endpoint ----------------------------------------
+    omni_base_url: str = "http://127.0.0.1:8002"
+    omni_steps: int = 4
+    omni_flow_shift: float = 12.0
 
     # --- Director LLM (OpenAI-compatible chat completions) -----------------
     director: str = Field(default="auto", description="auto | llm | rule")
@@ -147,6 +152,9 @@ class Settings(BaseModel):
             sand_model=_env("REALIZER_SAND_MODEL", default="magi-2"),
             sand_poll_interval=_env_float("REALIZER_SAND_POLL_INTERVAL", 10.0),
             sand_enhance_prompt=_env_bool("REALIZER_SAND_ENHANCE_PROMPT", False),
+            omni_base_url=_env("REALIZER_OMNI_BASE_URL", default="http://127.0.0.1:8002"),
+            omni_steps=_env_int("REALIZER_OMNI_STEPS", 4),
+            omni_flow_shift=_env_float("REALIZER_OMNI_FLOW_SHIFT", 12.0),
             director=_env("REALIZER_DIRECTOR", default="auto"),
             llm_base_url=_env("REALIZER_LLM_BASE_URL", default="https://api.openai.com/v1"),
             llm_api_key=_env("REALIZER_LLM_API_KEY", "OPENAI_API_KEY"),
