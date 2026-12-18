@@ -72,7 +72,17 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_H3_RESPONSE_FORMAT` | `flat` | `flat` 响应带实测 `usage`（输出秒数、输入图数），计费按实测算；`task` 是嵌套结构，无 usage |
 | `REALIZER_H3_POLL_INTERVAL` / `POLL_TIMEOUT` | `3` / `900` | 轮询间隔与超时（秒） |
 | `REALIZER_H3_RETRY_DELAY` | `2` | 查询 / 下载重试的退避基数（秒） |
-| `REALIZER_DIRECTOR` | `auto` | `auto`（有 LLM key 用 LLM，否则规则）/ `llm` / `rule` |
+| `REALIZER_DIRECTOR` | `auto` | `auto`（有 LLM key 用直接 LLM，否则规则）/ `agent`（外部 agent CLI）/ `llm` / `rule` |
+| `REALIZER_AGENT_TYPE` | `opencode` | Agent 运行时：`opencode` 或 `command`（自定义 CLI 命令模板） |
+| `REALIZER_AGENT_PROFILE` | `director` | OpenCode agent 类型，生成 `.opencode/agents/<profile>.md` |
+| `REALIZER_AGENT_MODEL` | 空 | `provider/model`，如 `tokenhub/deepseek-v4-1-flash-261017` |
+| `REALIZER_AGENT_CLI` | `opencode` | opencode 可执行文件名或绝对路径 |
+| `REALIZER_AGENT_WORKDIR` | 空 | agent 子进程工作目录；空表示仓库根目录 |
+| `REALIZER_AGENT_TIMEOUT` | `300` | 单次 agent 调用超时（秒） |
+| `REALIZER_AGENT_STANDALONE` | `true` | 每次调用用独立 OpenCode server，不复用后台服务 |
+| `REALIZER_AGENT_SKILLS` | `h3-prompt-writing,universal-cinematic-video-prompting` | 启动时安装到 `.opencode/skills` 的两个 skill |
+| `REALIZER_AGENT_COMMAND` | 空 | `agent_type=command` 时的命令模板；占位符 `{prompt_file}` `{system_file}` `{model}` `{agent}` `{files}` |
+| `REALIZER_IMAGE_MODEL` | 空 | 可选；写进导演系统提示词里的图片模型名称 |
 | `REALIZER_LLM_BASE_URL` / `API_KEY` / `MODEL` | OpenAI 兼容 | 例：`https://api.minimax.io/v1` + `MiniMax-M4` |
 | `REALIZER_LLM_REASONING_EFFORT` | 空 | M 系列思考深度 `low`–`max`；导演建议 `low`（实测 6–9 秒/次） |
 | `REALIZER_LLM_VISION` | `true` | 把上一段末帧作为图像喂给导演；接口不支持图像时自动退回纯文本 |
@@ -89,6 +99,83 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 
 预生成缓冲不是环境变量，而是**每会话**的开关：建会话时传 `prefetch` / `max_speculative`（0–4，默认 1），
 或之后 `POST /api/sessions/{id}/prefetch`；CLI 用 `--prefetch`。
+
+### Agent 导演（OpenCode CLI）
+
+`REALIZER_DIRECTOR=agent` 时，LLM 导演不再是单次 `chat/completions` 调用，而是由外部 agent CLI 运行。默认运行时是 **OpenCode**（v2 的 `opencode run`）；`REALIZER_AGENT_TYPE=command` 可以用自定义命令模板接其它 CLI。
+
+```bash
+# 在 Realizer 进程的 .env 里
+REALIZER_DIRECTOR=agent
+REALIZER_AGENT_TYPE=opencode
+REALIZER_AGENT_PROFILE=director
+REALIZER_AGENT_MODEL=tokenhub/deepseek-v4-1-flash-261017
+REALIZER_AGENT_CLI=/root/.opencode/bin/opencode
+REALIZER_AGENT_WORKDIR=/home/dlb/realizer
+REALIZER_LLM_API_KEY=...          # opencode.json 用 {env:REALIZER_LLM_API_KEY} 读取
+```
+
+启动 LLM 导演时会做两件事：
+
+1. 把 `skills/h3-prompt-writing/` 和 `skills/universal-cinematic-video-prompting/` 安装到 `.opencode/skills/`；
+2. 生成 `.opencode/agents/<profile>.md`，其系统提示词说明：
+   - 导演的身份和职责；
+   - 图片/视觉模型（导演自身，支持看上一段末帧）和当前配置的视频模型（H3 / Sand / 本地 FastH3 / mock）；
+   - 两个已安装 skill 的用途与加载要求；
+   - `plan_scene` / `plan_shot` / `review_shot` / `predict_next_intent` / `check_drift` 任务和 JSON 输出格式。
+   - `plan_scene` 从完整剧本提取角色、场景和分镜；`review_shot` 直接拿视频路径，用 shell/ffmpeg 自行抽帧检查完整 take。
+
+`.opencode/` 是启动时生成的目录，已加入 `.gitignore`；源码 skill 仍在 `skills/` 下，便于审阅和升级。项目根目录的 `opencode.json` 定义 `tokenhub` provider 和模型，**不要**把 API key 写进该文件，它通过 `{env:REALIZER_LLM_API_KEY}` 从环境读取。
+
+导演 agent 通过 `opencode run --standalone --format json --agent <profile> --model <model> --file <末帧>` 调用；每次调用都带上一段末帧（若存在）。返回 JSON 中的 `plan.prompt` 交给视频模型，`storyboard_prompt` 是用 `universal-cinematic-video-prompting` 设计出的完整分镜/电影提示词，会记录在：
+
+- `Shot.storyboard_prompt`（SQLite `shots.storyboard_prompt`）；
+- `GET /api/sessions/{id}` 的 `shots[].storyboard_prompt`；
+- Web 前端的「分镜提示词」折叠块。
+
+agent 调用失败时会回退到规则导演，并在 `plan.rationale` 中留下 warning。直接测试 agent：
+
+```bash
+cd /home/dlb/realizer
+.venv/bin/python -m realizer.agent            # 只安装 skill/agent profile
+.venv/bin/python -m realizer.agent --prompt "用 h3-prompt-writing 写一个 5 秒镜头提示词"
+# 或直接调用 OpenCode（需要先 export REALIZER_LLM_API_KEY）
+opencode run --standalone --format json --agent director \
+  --model tokenhub/deepseek-v4-1-flash-261017 "Reply: OK"
+```
+
+`REALIZER_AGENT_TYPE=command` 时，用 `REALIZER_AGENT_COMMAND` 提供命令模板，占位符为 `{prompt_file}`、`{system_file}`、`{model}`、`{agent}`、`{files}`；`skills/` 仍会安装到 `.opencode/skills`，系统提示词写入 `.opencode/realizer/<profile>.system.txt`。
+
+### Agent Film（剧本 → 分镜 → 提示词 → 生成 → 验收）
+
+`realizer-agent-film` 是剧本驱动的新流水线，输入只有剧本文本，不再手工写 `project.json` 或角色卡：
+
+```text
+剧本.txt
+  → Agent plan_scene      角色卡、场景、分镜、连续性、对白、屏幕文字
+  → Agent plan_shot       每镜的 H3 plan.prompt + storyboard_prompt
+  → H3 provider           生成 take
+  → Agent review_shot     视频路径 + 技术检查（agent 用 shell/ffmpeg 自行抽帧）
+  → 最多重拍 2 次         失败则停止
+  → 混音/拼接             master.mp4 + report.json
+```
+
+```bash
+cd /home/dlb/realizer
+.venv/bin/realizer-agent-film data/rental_night.txt \
+  --out data/agent-film/rental-night \
+  --provider omni --retries 2 --max-shots 10
+# 也可以用模块入口：
+.venv/bin/python -m realizer.agent_film data/rental_night.txt --provider omni
+```
+
+- `--provider omni` 使用当前 `.env` 的本地 FastH3；`--provider mock` 可用于离线验证流程，但 mock 生成的是测试图案，Agent 通常会判不合格。
+- 技术检查复用 `studio.inspect_clip`：曝光、运动、音视频时长/音频存在、接缝 PSNR；画面验收时 Agent 拿到入选视频路径，用 shell/ffmpeg 自行抽取帧（可看多于 6 帧）检查完整视频，6 帧 contact sheet 只作为可选参考。
+- 验收规则：技术检查通过且 Agent `accepted=true` 且 `score >= --score`（默认 60）才算通过；不通过时如果 `needs_prompt_revision=true`，会带着 `prompt_feedback` 重新调用 `plan_shot` 生成新提示词，否则换 seed 重拍；每镜最多重拍 `--retries` 次，之后停止。
+- 每镜的 `plan.prompt`、`storyboard_prompt`、每个 attempt 的技术指标、Agent review、seed、选中片段和末帧都记录在 `report.json` 和 `shot-XXX/shot.json`。
+- 输出目录：`master.mp4`、`master.jpg`、`report.json`、`scene_plan.json`、`script.txt`、`shot-XXX/attempt-XX.mp4`、`attempt-XX.jpg`、`selected-last.jpg`。
+- 当前验收范围是**画面 + 技术检查**：Agent 直接检查视频路径并用 shell/ffmpeg 自行抽帧，能覆盖完整视频的画面与时间连续性；它仍不能听音频，台词内容需要 ASR，屏幕小字需要后期 overlay；这两项尚未纳入自动验收。
+- 采用 `shot_context` 的显式连续性：`hard_cut` 用 t2v；`continue_previous` 使用上一镜末帧；`from_shot` 使用更早某镜的末帧（用于插入后回到人物镜头）。
 
 ### H3 变体与目录价（国际站，美元 / 输出秒）
 

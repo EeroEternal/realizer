@@ -44,7 +44,8 @@ Return ONLY a JSON object, no prose, with this shape:
     "hard_cut": false,
     "duration": 4-15,
     "rationale": "why this shot"
-  }
+  },
+  "storyboard_prompt": "the full cinematic/storyboard prompt, for display"
 }
 
 Rules:
@@ -197,7 +198,12 @@ class RuleDirector:
             first_frame=frame,
             rationale="rule-based camera move" + (" from last frame" if frame else ""),
         )
-        return DirectorDecision(patch=patch, plan=plan, source=self.name)
+        return DirectorDecision(
+            patch=patch,
+            plan=plan,
+            source=self.name,
+            storyboard_prompt=prompt,
+        )
 
 
 async def complete_chat(settings: Settings, messages: list[dict]) -> str:
@@ -222,6 +228,148 @@ async def complete_chat(settings: Settings, messages: list[dict]) -> str:
     if response.status_code >= 400:
         raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
     return response.json()["choices"][0]["message"]["content"]
+
+
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _escape_control_chars_in_strings(text: str) -> str:
+    """Escape raw newlines/tabs inside JSON strings.
+
+    Language models occasionally emit a multi-line prompt as a literal newline
+    inside a JSON string instead of ``\n``.  This small repair lets the
+    director accept that reply without accepting arbitrary invalid JSON.
+    """
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                out.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                out.append(char)
+                escaped = True
+                continue
+            if char == '"':
+                in_string = False
+                out.append(char)
+                continue
+            if char == "\n":
+                out.append("\\n")
+                continue
+            if char == "\r":
+                out.append("\\r")
+                continue
+            if char == "\t":
+                out.append("\\t")
+                continue
+            out.append(char)
+        else:
+            if char == '"':
+                in_string = True
+            out.append(char)
+    return "".join(out)
+
+
+def loads_json_object(text: str) -> dict:
+    """Load a JSON object, repairing raw newlines inside string literals."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = json.loads(_escape_control_chars_in_strings(text))
+    if not isinstance(data, dict):
+        raise ValueError("director JSON is not an object")
+    return data
+
+
+def parse_decision(content: str, state: WorldState, *, source: str) -> DirectorDecision:
+    """Parse a director JSON reply and enforce shot continuity in code."""
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.split("```", 2)[1]
+        if text.startswith("json"):
+            text = text[4:]
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError("no JSON object in director reply")
+    data = loads_json_object(text[start : end + 1])
+
+    patch = StatePatch.model_validate(data.get("patch") or {})
+    plan_data = data.get("plan") or {}
+
+    # Only accept references that are real addresses or assets the world
+    # state already knows about; a hallucinated path would fail at the API.
+    known = {c.appearance_ref for c in state.characters if c.appearance_ref}
+
+    def _usable(value) -> bool:
+        return isinstance(value, str) and (
+            value.startswith(("http://", "https://", "data:", "mm_file://"))
+            or value in known
+        )
+
+    references = {
+        key: [v for v in (plan_data.get(key) or []) if _usable(v)]
+        for key in ("reference_images", "reference_videos", "reference_audios")
+    }
+
+    plan = ShotPlan.model_validate(
+        {
+            "prompt": plan_data.get("prompt", ""),
+            "mode": plan_data.get("mode", "i2v"),
+            "hard_cut": _as_bool(plan_data.get("hard_cut", False)),
+            "duration": plan_data.get("duration"),
+            "ratio": plan_data.get("ratio"),
+            "rationale": plan_data.get("rationale", ""),
+            **references,
+        }
+    )
+    if not plan.prompt.strip():
+        raise ValueError("director returned an empty prompt")
+
+    # Continuity is enforced here, not trusted to the model: a frame we
+    # already have must be reused unless the director explicitly asks for
+    # a hard cut. Rewriting `location` is not a cut - the model does that
+    # on almost every turn.
+    frame = state.continuity.last_frame
+    if plan.hard_cut:
+        plan.mode = "t2v"
+        plan.first_frame = None
+    elif frame:
+        if plan.mode == "r2v" and (
+            plan.reference_images or plan.reference_videos or plan.reference_audios
+        ):
+            pass  # a real reference request wins over frame continuity
+        else:
+            plan.mode = "i2v"
+            plan.first_frame = frame
+    else:
+        if plan.mode == "i2v":
+            plan.mode = "t2v"
+        elif plan.mode == "r2v" and not (
+            plan.reference_images or plan.reference_videos or plan.reference_audios
+        ):
+            plan.mode = "t2v"
+
+    raw_storyboard = data.get("storyboard_prompt")
+    if isinstance(raw_storyboard, str):
+        storyboard_prompt = raw_storyboard.strip() or plan.prompt
+    elif raw_storyboard:
+        storyboard_prompt = json.dumps(raw_storyboard, ensure_ascii=False)
+    else:
+        storyboard_prompt = plan.prompt
+
+    return DirectorDecision(
+        patch=patch,
+        plan=plan,
+        source=source,
+        storyboard_prompt=storyboard_prompt,
+    )
 
 
 class LLMDirector:
@@ -339,7 +487,7 @@ class LLMDirector:
         if start == -1 or end == -1:
             return None
         try:
-            data = json.loads(content[start : end + 1])
+            data = loads_json_object(content[start : end + 1])
         except ValueError:
             return None
         note = str(data.get("note") or "").strip()
@@ -349,79 +497,17 @@ class LLMDirector:
         return await complete_chat(self.settings, messages)
 
     def _parse(self, content: str, state: WorldState) -> DirectorDecision:
-        text = content.strip()
-        if text.startswith("```"):
-            text = text.split("```", 2)[1]
-            if text.startswith("json"):
-                text = text[4:]
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end == -1:
-            raise ValueError("no JSON object in LLM reply")
-        data = json.loads(text[start : end + 1])
-
-        patch = StatePatch.model_validate(data.get("patch") or {})
-        plan_data = data.get("plan") or {}
-
-        # Only accept references that are real addresses or assets the world
-        # state already knows about; a hallucinated path would fail at the API.
-        known = {c.appearance_ref for c in state.characters if c.appearance_ref}
-
-        def _usable(value) -> bool:
-            return isinstance(value, str) and (
-                value.startswith(("http://", "https://", "data:", "mm_file://"))
-                or value in known
-            )
-
-        references = {
-            key: [v for v in (plan_data.get(key) or []) if _usable(v)]
-            for key in ("reference_images", "reference_videos", "reference_audios")
-        }
-
-        plan = ShotPlan.model_validate(
-            {
-                "prompt": plan_data.get("prompt", ""),
-                "mode": plan_data.get("mode", "i2v"),
-                "hard_cut": bool(plan_data.get("hard_cut", False)),
-                "duration": plan_data.get("duration"),
-                "ratio": plan_data.get("ratio"),
-                "rationale": plan_data.get("rationale", ""),
-                **references,
-            }
-        )
-        if not plan.prompt.strip():
-            raise ValueError("LLM returned an empty prompt")
-
-        # Continuity is enforced here, not trusted to the model: a frame we
-        # already have must be reused unless the director explicitly asks for
-        # a hard cut. Rewriting `location` is not a cut - the model does that
-        # on almost every turn.
-        frame = state.continuity.last_frame
-        if plan.hard_cut:
-            plan.mode = "t2v"
-            plan.first_frame = None
-        elif frame:
-            if plan.mode == "r2v" and (
-                plan.reference_images or plan.reference_videos or plan.reference_audios
-            ):
-                pass  # a real reference request wins over frame continuity
-            else:
-                plan.mode = "i2v"
-                plan.first_frame = frame
-        else:
-            if plan.mode == "i2v":
-                plan.mode = "t2v"
-            elif plan.mode == "r2v" and not (
-                plan.reference_images or plan.reference_videos or plan.reference_audios
-            ):
-                plan.mode = "t2v"
-
-        return DirectorDecision(patch=patch, plan=plan, source=self.name)
+        return parse_decision(content, state, source=self.name)
 
 
 def build_director(settings: Settings) -> Director:
     mode = settings.director.lower()
     if mode == "rule":
         return RuleDirector()
+    if mode in {"agent", "llm-agent"}:
+        from .agent import AgentDirector
+
+        return AgentDirector(settings)
     if mode == "llm":
         return LLMDirector(settings)
     if settings.llm_api_key:

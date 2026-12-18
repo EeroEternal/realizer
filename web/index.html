@@ -30,7 +30,9 @@
   .shot { border-top: 1px solid #1e232a; padding: 10px 0; }
   .shot:first-child { border-top: 0; }
   .shot .head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: #9aa4b1; }
-  .shot .prompt { font-size: 12px; color: #c5cad1; margin-top: 4px; word-break: break-word; }
+  .shot .prompt { font-size: 12px; color: #c5cad1; margin-top: 4px; word-break: break-word; white-space: pre-wrap; }
+  .shot .storyboard { margin-top: 6px; }
+  .shot .storyboard summary { cursor: pointer; font-size: 12px; color: #9aa4b1; }
   .badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid #2c343f; }
   .ready { color: #6fd08c; border-color: #245c39; }
   .failed { color: #f2777a; border-color: #6b2b2d; }
@@ -201,7 +203,8 @@ function renderShots(shots) {
         <span>#${s.index} · ${escapeHtml(s.intent)} · ${s.plan.mode} · ${s.plan.duration}s${seam}${spec}</span>
         <span class="badge ${s.status}">${s.status} · ${latency}</span>
       </div>
-      <div class="prompt">${escapeHtml(s.plan.prompt)}</div>
+      <div class="prompt"><span class="muted">视频提示词：</span>${escapeHtml(s.plan.prompt)}</div>
+      ${s.storyboard_prompt ? `<details class="storyboard"><summary>分镜提示词</summary><div class="prompt">${escapeHtml(s.storyboard_prompt)}</div></details>` : ''}
       ${s.continuity_warning ? `<div class="prompt" style="color:#e3c36a">⚠ ${escapeHtml(s.continuity_warning)}</div>` : ''}
       ${s.drift_note ? `<div class="prompt" style="color:#e3c36a">⚠ ${escapeHtml(s.drift_note)}</div>` : ''}
       ${s.error ? `<div class="prompt" style="color:#f2777a">${escapeHtml(s.error)}</div>` : ''}
