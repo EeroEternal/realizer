@@ -11,6 +11,8 @@ from realizer.taskboard import (
     TaskNotFound,
     compat_paths,
     data_root,
+    get_call,
+    list_calls,
     list_tasks,
     load_task,
     media_url,
@@ -882,3 +884,196 @@ def test_load_task_selected_attempt_field_aligns_assets_and_reviews(tmp_path):
     assert selected_shot["selected"]["review"] == selected_shot["review"]
     summary = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
     assert summary["average_score"] == 87.5
+
+
+def write_transcript(run: Path, calls: list[dict]) -> dict:
+    """Write a minimal agent transcript with the given calls."""
+    payload = {"generated_at": "2026-12-18T14:16:28", "calls": calls}
+    (run / "agent_transcript.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    return payload
+
+
+def transcript_calls() -> list[dict]:
+    """Two call-shaped records exercising every serialized summary field."""
+    return [
+        {
+            "index": 1,
+            "kind": "plan_scene",
+            "shot_id": None,
+            "title": "Scene plan",
+            "agent": "director",
+            "model": "model-a",
+            "session_id": "ses_1",
+            "time_created": 100,
+            "user_text": "plan the scene",
+            "assistant_texts": [
+                {"message_seq": 1, "ordinal": 0, "text": "thinking"}
+            ],
+            "tool_calls": [
+                {
+                    "message_seq": 1,
+                    "ordinal": 0,
+                    "name": "skill",
+                    "input": {"id": "prompt-writing"},
+                },
+                {
+                    "message_seq": 1,
+                    "ordinal": 1,
+                    "name": "read",
+                    "input": {"file": "world.json"},
+                },
+            ],
+            "final_text": '{"title": "t"}',
+        },
+        {
+            "index": 2,
+            "kind": "plan_shot",
+            "shot_id": "shot_1",
+            "title": "Shot 1",
+            "agent": "director",
+            "model": "model-b",
+            "session_id": "ses_2",
+            "time_created": 200,
+            "user_text": "设计镜头",
+            "assistant_texts": [
+                {"message_seq": 2, "ordinal": 0, "text": "reply"}
+            ],
+            "tool_calls": [],
+            "final_text": "镜头设计",
+        },
+    ]
+
+
+def test_list_calls_summarizes_transcript_calls(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    write_transcript(run, transcript_calls())
+
+    result = list_calls(tmp_path / "data", tmp_path, "run-a")
+
+    assert result["available"] is True
+    assert result["count"] == 2
+    assert result["source"] == "agent_transcript.json"
+    assert result["note"] is not None
+    summaries = result["calls"]
+    assert [summary["index"] for summary in summaries] == [1, 2]
+
+    first, second = summaries
+    assert first["kind"] == "plan_scene"
+    assert first["shot_id"] is None
+    assert first["title"] == "Scene plan"
+    assert first["agent"] == "director"
+    assert first["model"] == "model-a"
+    assert first["session_id"] == "ses_1"
+    assert first["time_created"] == 100
+    assert first["tool_names"] == ["skill", "read"]
+    assert first["user_chars"] == 14
+    assert first["final_chars"] == 14
+    assert "user_text" not in first
+    assert "assistant_texts" not in first
+    assert "tool_calls" not in first
+    assert "final_text" not in first
+
+    assert second["kind"] == "plan_shot"
+    assert second["shot_id"] == "shot_1"
+    assert second["tool_names"] == []
+    assert second["user_chars"] == 4
+    assert second["final_chars"] == 4
+
+
+def test_get_call_returns_exact_full_call_and_missing_index_none(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    calls = transcript_calls()
+    write_transcript(run, calls)
+
+    full = get_call(tmp_path / "data", tmp_path, "run-a", 1)
+
+    assert full == calls[0]
+    assert full["user_text"] == "plan the scene"
+    assert full["assistant_texts"] == calls[0]["assistant_texts"]
+    assert full["tool_calls"] == calls[0]["tool_calls"]
+    assert full["final_text"] == '{"title": "t"}'
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 2) == calls[1]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 99) is None
+
+
+def test_list_calls_missing_transcript_is_unavailable(tmp_path):
+    write_run(tmp_path, "run-a", master=False)
+
+    result = list_calls(tmp_path / "data", tmp_path, "run-a")
+
+    assert result["available"] is False
+    assert result["count"] == 0
+    assert result["calls"] == []
+    assert result["note"]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert detail["calls"]["available"] is False
+    assert detail["calls"]["count"] == 0
+    assert detail["calls"]["note"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["{not json", "[]", '{"calls": {"index": 1}}'],
+)
+def test_list_calls_malformed_transcript_is_unavailable_with_note(tmp_path, payload):
+    run = write_run(tmp_path, "run-a", master=False)
+    (run / "agent_transcript.json").write_text(payload, encoding="utf-8")
+
+    result = list_calls(tmp_path / "data", tmp_path, "run-a")
+
+    assert result["available"] is False
+    assert result["count"] == 0
+    assert result["calls"] == []
+    assert result["source"] == "agent_transcript.json"
+    assert result["note"]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert detail["calls"]["available"] is False
+    assert detail["calls"]["note"]
+
+
+def test_load_task_calls_block_matches_list_without_call_bodies(tmp_path):
+    run = write_detail_run(tmp_path)
+    write_transcript(run, transcript_calls())
+
+    listed = list_calls(tmp_path / "data", tmp_path, "run-a")
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["calls"] == {
+        key: listed[key] for key in ("available", "count", "source", "note")
+    }
+    assert detail["calls"]["available"] is True
+    assert detail["calls"]["count"] == 2
+    assert detail["calls"]["source"] == "agent_transcript.json"
+    assert "calls" not in detail["calls"]
+    assert "user_text" not in detail["calls"]
+    assert "tool_calls" not in detail["calls"]
+    assert "final_text" not in detail["calls"]
+
+
+def test_calls_note_flags_video_path_review(tmp_path):
+    run = write_detail_run(tmp_path)
+    write_transcript(run, transcript_calls())
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    note = detail["calls"]["note"]
+    assert note
+    assert "video_path" in note
+    assert "早于" in note
+    assert list_calls(tmp_path / "data", tmp_path, "run-a")["note"] == note
+
+    update_report(run, review_method="legacy")
+    legacy = list_calls(tmp_path / "data", tmp_path, "run-a")
+    assert legacy["available"] is True
+    assert legacy["note"] is None
+
+
+def test_list_calls_missing_task_raises_task_not_found(tmp_path):
+    with pytest.raises(TaskNotFound):
+        list_calls(tmp_path / "data", tmp_path, "missing")

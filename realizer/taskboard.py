@@ -19,6 +19,13 @@ log = logging.getLogger(__name__)
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MEDIA_SUFFIXES = {".mp4", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".gif"}
+TRANSCRIPT_NAME = "agent_transcript.json"
+CALLS_MISSING_NOTE = "未找到 agent_transcript.json，暂无调用记录。"
+CALLS_MALFORMED_NOTE = "agent_transcript.json 无法解析，调用记录不可用。"
+CALLS_REVIEW_NOTE = (
+    "调用记录可能早于当前 video_path 复核，未包含后续复核调用；"
+    "请以结果页的复核结果为准。"
+)
 
 
 class TaskError(RuntimeError):
@@ -412,6 +419,92 @@ def _read_report(run_dir: Path) -> dict[str, Any]:
     return report
 
 
+def _coerce_index(value: Any) -> int | None:
+    """Return a transcript/request index as an int, or ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _read_transcript(
+    run_dir: Path,
+) -> tuple[list[dict[str, Any]] | None, str | None, str | None]:
+    """Return ``(calls, source, note)``; ``calls`` is ``None`` when unavailable.
+
+    The transcript is optional.  Missing, unreadable, or structurally invalid
+    files must never fail task detail, so this helper reports unavailability
+    instead of raising.
+    """
+    path = run_dir / TRANSCRIPT_NAME
+    if not path.is_file():
+        return None, None, CALLS_MISSING_NOTE
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        log.warning("failed to parse agent transcript for task %s", run_dir.name)
+        return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
+    if not isinstance(payload, dict) or not isinstance(payload.get("calls"), list):
+        log.warning("malformed agent transcript for task %s", run_dir.name)
+        return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
+    raw_calls = payload["calls"]
+    calls = [call for call in raw_calls if isinstance(call, dict)]
+    if len(calls) != len(raw_calls):
+        log.warning(
+            "skipping malformed entries in agent transcript for %s", run_dir.name
+        )
+    return calls, TRANSCRIPT_NAME, None
+
+
+def _calls_state(
+    run_dir: Path, report: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Build the compact calls block shared by list and detail read models."""
+    calls, source, note = _read_transcript(run_dir)
+    if calls is None:
+        return (
+            {"available": False, "count": 0, "source": source, "note": note},
+            None,
+        )
+    if report.get("review_method") == "video_path":
+        note = CALLS_REVIEW_NOTE
+    return (
+        {"available": True, "count": len(calls), "source": source, "note": note},
+        calls,
+    )
+
+
+def _call_summary(call: dict[str, Any]) -> dict[str, Any]:
+    """Serialize one transcript call without its full message bodies."""
+    raw_tool_calls = call.get("tool_calls")
+    tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
+    user_text = call.get("user_text")
+    final_text = call.get("final_text")
+    return {
+        "index": _coerce_index(call.get("index")),
+        "kind": call.get("kind"),
+        "shot_id": call.get("shot_id"),
+        "title": call.get("title"),
+        "agent": call.get("agent"),
+        "model": call.get("model"),
+        "session_id": call.get("session_id"),
+        "time_created": call.get("time_created"),
+        "tool_names": [
+            item["name"]
+            for item in tool_calls
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        ],
+        "user_chars": len(user_text) if isinstance(user_text, str) else 0,
+        "final_chars": len(final_text) if isinstance(final_text, str) else 0,
+    }
+
+
 def _prompt_translations(run_dir: Path) -> dict[str, str]:
     path = run_dir / "video_model_prompts.json"
     if not path.is_file():
@@ -643,6 +736,7 @@ def load_task(
             run_dir, task_id, report.get("master"), Path(repo_root)
         )
         scene_plan = _scene_plan(run_dir, report)
+        calls_block, _calls = _calls_state(run_dir, report)
     except (TypeError, ValueError) as exc:
         raise TaskError(f"invalid report for task {task_id}: {exc}") from exc
     return {
@@ -657,10 +751,43 @@ def load_task(
         "scene_plan": scene_plan,
         "master": master,
         "shots": shots,
+        "calls": calls_block,
         "prompt_translation_available": any(
             shot["prompt_zh"] is not None for shot in shots
         ),
     }
+
+
+def list_calls(
+    data_dir: str | Path, repo_root: Path, task_id: str
+) -> dict[str, Any]:
+    """Return call summaries from an optional ``agent_transcript.json``.
+
+    Unavailable transcripts return ``available: false`` with a note instead of
+    raising, so a missing or malformed transcript never breaks task detail.
+    """
+    run_dir = _require_run(data_dir, repo_root, task_id)
+    report = _read_report(run_dir)
+    block, calls = _calls_state(run_dir, report)
+    block["calls"] = [_call_summary(call) for call in calls or []]
+    return block
+
+
+def get_call(
+    data_dir: str | Path, repo_root: Path, task_id: str, index: int
+) -> dict[str, Any] | None:
+    """Return one exact transcript call by its 1-based index, or ``None``."""
+    run_dir = _require_run(data_dir, repo_root, task_id)
+    calls, _source, _note = _read_transcript(run_dir)
+    if calls is None:
+        return None
+    wanted = _coerce_index(index)
+    if wanted is None:
+        return None
+    for call in calls:
+        if _coerce_index(call.get("index")) == wanted:
+            return call
+    return None
 
 
 def resolve_media(
