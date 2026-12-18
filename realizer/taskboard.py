@@ -419,18 +419,16 @@ def _read_report(run_dir: Path) -> dict[str, Any]:
     return report
 
 
-def _coerce_index(value: Any) -> int | None:
-    """Return a transcript/request index as an int, or ``None``."""
-    if isinstance(value, bool):
+def _positive_int_index(value: Any) -> int | None:
+    """Return ``value`` only when it is a strictly positive, non-bool int.
+
+    Transcript call indices and requested call indices share the declared
+    1-based ``int`` contract.  Booleans, numeric strings, floats, and values
+    ``<= 0`` are rejected rather than coerced.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None
+    return value if value > 0 else None
 
 
 def _read_transcript(
@@ -440,7 +438,8 @@ def _read_transcript(
 
     The transcript is optional.  Missing, unreadable, or structurally invalid
     files must never fail task detail, so this helper reports unavailability
-    instead of raising.
+    instead of raising.  A non-object ``calls[]`` entry makes the whole
+    transcript malformed; it is not skipped.
     """
     path = run_dir / TRANSCRIPT_NAME
     if not path.is_file():
@@ -454,12 +453,10 @@ def _read_transcript(
         log.warning("malformed agent transcript for task %s", run_dir.name)
         return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
     raw_calls = payload["calls"]
-    calls = [call for call in raw_calls if isinstance(call, dict)]
-    if len(calls) != len(raw_calls):
-        log.warning(
-            "skipping malformed entries in agent transcript for %s", run_dir.name
-        )
-    return calls, TRANSCRIPT_NAME, None
+    if any(not isinstance(call, dict) for call in raw_calls):
+        log.warning("malformed calls in agent transcript for task %s", run_dir.name)
+        return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
+    return list(raw_calls), TRANSCRIPT_NAME, None
 
 
 def _calls_state(
@@ -487,7 +484,7 @@ def _call_summary(call: dict[str, Any]) -> dict[str, Any]:
     user_text = call.get("user_text")
     final_text = call.get("final_text")
     return {
-        "index": _coerce_index(call.get("index")),
+        "index": _positive_int_index(call.get("index")),
         "kind": call.get("kind"),
         "shot_id": call.get("shot_id"),
         "title": call.get("title"),
@@ -776,16 +773,21 @@ def list_calls(
 def get_call(
     data_dir: str | Path, repo_root: Path, task_id: str, index: int
 ) -> dict[str, Any] | None:
-    """Return one exact transcript call by its 1-based index, or ``None``."""
+    """Return one exact transcript call by its 1-based index, or ``None``.
+
+    ``index`` must be a strictly positive ``int``; booleans, numeric strings,
+    floats, zero, and negative values are rejected rather than coerced.
+    Lookup uses each transcript call's ``index`` field, not its list position.
+    """
     run_dir = _require_run(data_dir, repo_root, task_id)
     calls, _source, _note = _read_transcript(run_dir)
     if calls is None:
         return None
-    wanted = _coerce_index(index)
+    wanted = _positive_int_index(index)
     if wanted is None:
         return None
     for call in calls:
-        if _coerce_index(call.get("index")) == wanted:
+        if _positive_int_index(call.get("index")) == wanted:
             return call
     return None
 

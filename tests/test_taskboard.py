@@ -1074,6 +1074,65 @@ def test_calls_note_flags_video_path_review(tmp_path):
     assert legacy["note"] is None
 
 
+@pytest.mark.parametrize("entry", [None, "call", 3, [], ["index", 1]])
+def test_list_calls_non_object_call_entry_is_unavailable(tmp_path, entry):
+    run = write_run(tmp_path, "run-a", master=False)
+    write_transcript(run, [{"index": 1, "user_text": "hello"}, entry])
+
+    result = list_calls(tmp_path / "data", tmp_path, "run-a")
+
+    assert result["available"] is False
+    assert result["count"] == 0
+    assert result["calls"] == []
+    assert result["source"] == "agent_transcript.json"
+    assert result["note"]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert detail["calls"]["available"] is False
+    assert detail["calls"]["count"] == 0
+    assert detail["calls"]["note"]
+
+
+def test_get_call_looks_up_by_transcript_index_not_list_position(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    calls = transcript_calls()
+    calls[0]["index"] = 5
+    calls[1]["index"] = 2
+    reordered = calls + [
+        {**calls[1], "index": 9, "kind": "review_shot", "shot_id": "shot_9"}
+    ]
+    write_transcript(run, reordered)
+
+    summaries = list_calls(tmp_path / "data", tmp_path, "run-a")["calls"]
+
+    assert [summary["index"] for summary in summaries] == [5, 2, 9]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 5) == reordered[0]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 2) == reordered[1]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 9) == reordered[2]
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 3) is None
+
+
+@pytest.mark.parametrize("index", [0, -1, -5, True, False, "2", "abc", 2.0, None])
+def test_get_call_rejects_non_positive_and_non_integer_indices(tmp_path, index):
+    run = write_run(tmp_path, "run-a", master=False)
+    write_transcript(run, transcript_calls())
+
+    assert get_call(tmp_path / "data", tmp_path, "run-a", index) is None
+
+
+def test_get_call_cannot_return_zero_or_negative_transcript_indices(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    calls = transcript_calls()
+    calls[0]["index"] = 0
+    calls[1]["index"] = -1
+    write_transcript(run, calls)
+
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 0) is None
+    assert get_call(tmp_path / "data", tmp_path, "run-a", -1) is None
+
+
 def test_list_calls_missing_task_raises_task_not_found(tmp_path):
     with pytest.raises(TaskNotFound):
         list_calls(tmp_path / "data", tmp_path, "missing")
