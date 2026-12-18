@@ -148,6 +148,8 @@ opencode run --standalone --format json --agent director \
 
 ### Agent Film（剧本 → 分镜 → 提示词 → 生成 → 验收）
 
+使用说明见 [Agent Film 文档](docs/agent-film.md)。Web 服务的 `/tasks` 任务中心以只读方式列出 Agent Film 运行；详情页展示完整剧本、分页镜头设计、视频提示词、生成结果和 Agent 调用记录，浏览已有运行无需启动 H3。
+
 `realizer-agent-film` 是剧本驱动的新流水线，输入只有剧本文本，不再手工写 `project.json` 或角色卡：
 
 ```text

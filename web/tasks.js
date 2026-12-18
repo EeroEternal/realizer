@@ -460,13 +460,8 @@ function renderDetailFromUrl() {
     renderPrompts(currentDetail, activePanel);
   } else if (tab === "results") {
     renderResults(currentDetail, activePanel);
-  } else {
-    const messages = {
-      calls: "Agent 调用记录将在后续任务中提供。",
-    };
-    activePanel.replaceChildren(
-      makeElement("div", "detail-placeholder", messages[tab]),
-    );
+  } else if (tab === "calls") {
+    void renderCalls(currentDetail, activePanel);
   }
 }
 
@@ -1173,6 +1168,207 @@ function renderResults(detail, panel) {
     fragment.append(list);
   }
   panel.replaceChildren(fragment);
+}
+
+async function fetchCallJson(path) {
+  const response = await fetch(path, {
+    headers: { Accept: "application/json" },
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message = payload && typeof payload === "object" ? payload.detail : null;
+    throw new Error(asText(message, `HTTP ${response.status}`));
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("调用记录接口返回格式不正确。");
+  }
+  return payload;
+}
+
+function formatCallTime(value) {
+  const number = finiteNumber(value);
+  if (number !== null) {
+    const seconds = Math.abs(number) >= 100000000000 ? number / 1000 : number;
+    return formatCreatedAt(seconds);
+  }
+  return asText(value, "未知");
+}
+
+function formatToolInput(value) {
+  if (typeof value === "string") return value || "暂无输入。";
+  if (value === undefined) return "暂无输入。";
+  try {
+    const formatted = JSON.stringify(value, null, 2);
+    return formatted === undefined ? "输入不可显示。" : formatted;
+  } catch (_error) {
+    return "输入不可显示。";
+  }
+}
+
+function makeCallTextSection(label, value, emptyMessage) {
+  const section = makeElement("section", "prompt-text-section call-text-section");
+  section.append(
+    makeElement("h4", "", label),
+    makeElement("pre", "prompt-text", asText(value, emptyMessage)),
+  );
+  return section;
+}
+
+function renderCallDetail(body, call) {
+  if (!call || typeof call !== "object" || Array.isArray(call) || !Array.isArray(call.tool_calls)) {
+    throw new Error("调用详情接口返回格式不正确。");
+  }
+  const fragment = document.createDocumentFragment();
+  fragment.append(
+    makeCallTextSection("用户消息", call.user_text, "暂无用户消息。"),
+    makeCallTextSection("Agent 最终回复", call.final_text, "暂无最终回复。"),
+  );
+
+  const tools = makeElement("section", "prompt-text-section call-tools");
+  tools.append(makeElement("h4", "", "工具调用"));
+  if (call.tool_calls.length === 0) {
+    tools.append(makeElement("p", "detail-empty", "无工具调用。"));
+  } else {
+    call.tool_calls.forEach((toolCall, index) => {
+      const record = toolCall && typeof toolCall === "object" && !Array.isArray(toolCall)
+        ? toolCall
+        : null;
+      const block = makeElement("section", "prompt-text-section call-tool");
+      block.append(
+        makeElement("h4", "", `${index + 1}. ${asText(record?.name, "未命名工具")}`),
+        makeElement("pre", "prompt-text", formatToolInput(record ? record.input : toolCall)),
+      );
+      tools.append(block);
+    });
+  }
+  fragment.append(tools);
+  body.replaceChildren(fragment);
+}
+
+function createCallRow(summary, taskId) {
+  if (!summary || typeof summary !== "object" || Array.isArray(summary)
+      || !Number.isInteger(summary.index) || summary.index <= 0) {
+    throw new Error("调用摘要格式不正确。");
+  }
+  const index = summary.index;
+  const row = makeElement("details", "prompt-shot call-row");
+  const toggle = makeElement("summary", "prompt-shot-summary");
+  const heading = makeElement("span", "prompt-shot-heading");
+  heading.append(
+    makeElement("strong", "", `#${index} · ${asText(summary.kind, "unknown")}`),
+    makeElement("span", "prompt-shot-scene", asText(summary.title, "未命名调用")),
+  );
+  const toolNames = Array.isArray(summary.tool_names)
+    ? summary.tool_names.map((name) => asText(name, "")).filter(Boolean).join("、")
+    : "";
+  const metadata = makeElement(
+    "span",
+    "prompt-shot-scene",
+    `镜头：${asText(summary.shot_id)} · 时间：${formatCallTime(summary.time_created)} · 模型：${asText(summary.model, "未知")} · 工具：${toolNames || "无"}`,
+  );
+  toggle.append(heading, metadata);
+  row.append(toggle);
+
+  const body = makeElement("div", "prompt-shot-body call-detail");
+  body.setAttribute("aria-live", "polite");
+  row.append(body);
+  let state = "idle";
+
+  async function loadDetail() {
+    if (state === "loading" || state === "loaded") return;
+    state = "loading";
+    body.setAttribute("aria-busy", "true");
+    body.replaceChildren(makeElement("p", "detail-empty", "正在加载调用详情…"));
+    try {
+      const call = await fetchCallJson(
+        `/api/film-tasks/${encodeURIComponent(taskId)}/calls/${index}`,
+      );
+      renderCallDetail(body, call);
+      state = "loaded";
+    } catch (error) {
+      state = "error";
+      const message = error instanceof Error ? error.message : asText(error, "未知错误");
+      const alert = makeElement("div", "state state--error");
+      alert.setAttribute("role", "alert");
+      alert.append(
+        makeElement("p", "state-title", "调用详情加载失败"),
+        makeElement("p", "state-detail", message),
+      );
+      const retry = makeElement("button", "page-button call-retry", "重试");
+      retry.type = "button";
+      retry.addEventListener("click", () => { void loadDetail(); });
+      body.replaceChildren(alert, retry);
+    } finally {
+      body.setAttribute("aria-busy", "false");
+    }
+  }
+
+  row.addEventListener("toggle", () => {
+    if (row.open) void loadDetail();
+  });
+  return row;
+}
+
+async function renderCalls(detail, panel) {
+  const taskId = currentDetailId;
+  panel.setAttribute("aria-busy", "true");
+  const loadingState = makeElement("div", "state state--loading");
+  loadingState.setAttribute("role", "status");
+  loadingState.append(
+    makeElement("p", "state-title", "正在加载 Agent 调用…"),
+    makeElement("p", "state-detail", "正在读取调用摘要。"),
+  );
+  panel.replaceChildren(loadingState);
+
+  try {
+    const payload = await fetchCallJson(`/api/film-tasks/${encodeURIComponent(taskId)}/calls`);
+    if (currentDetail !== detail || currentDetailId !== taskId) return;
+    if (typeof payload.available !== "boolean"
+        || (payload.available && !Array.isArray(payload.calls))) {
+      throw new Error("调用记录接口返回格式不正确。");
+    }
+
+    const compact = detail.calls && typeof detail.calls === "object" && !Array.isArray(detail.calls)
+      ? detail.calls
+      : {};
+    const source = asText(payload.source ?? compact.source, "");
+    const note = asText(payload.note ?? compact.note, "");
+    const fragment = document.createDocumentFragment();
+    if (source) fragment.append(makeElement("p", "master-note", `记录来源：${source}`));
+    if (note) fragment.append(makeElement("div", "detail-warning", note));
+
+    if (!payload.available) {
+      fragment.append(makeElement("p", "detail-empty", "调用记录不可用。"));
+      panel.replaceChildren(fragment);
+      return;
+    }
+
+    const calls = payload.calls;
+    fragment.append(makeElement("p", "shot-count", `共 ${calls.length} 次原始 Agent 调用`));
+    if (calls.length === 0) {
+      fragment.append(makeElement("p", "detail-empty", "暂无 Agent 调用记录。"));
+    } else {
+      const list = makeElement("div", "prompt-list call-list");
+      calls.forEach((summary) => list.append(createCallRow(summary, taskId)));
+      fragment.append(list);
+    }
+    panel.replaceChildren(fragment);
+  } catch (error) {
+    if (currentDetail !== detail || currentDetailId !== taskId) return;
+    const message = error instanceof Error ? error.message : asText(error, "未知错误");
+    const alert = makeElement("div", "state state--error");
+    alert.setAttribute("role", "alert");
+    alert.append(
+      makeElement("p", "state-title", "调用记录加载失败"),
+      makeElement("p", "state-detail", `${message} 请点击“重试”。`),
+    );
+    const retry = makeElement("button", "page-button", "重试");
+    retry.type = "button";
+    retry.addEventListener("click", () => { void renderCalls(detail, panel); });
+    panel.replaceChildren(alert, retry);
+  } finally {
+    panel.setAttribute("aria-busy", "false");
+  }
 }
 
 function renderTaskDetail(detail) {

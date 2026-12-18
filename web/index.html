@@ -10,6 +10,8 @@
   body { margin: 0; font: 14px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; background: #0d0f12; color: #e6e8eb; }
   header { padding: 14px 20px; border-bottom: 1px solid #1e232a; display: flex; gap: 12px; align-items: baseline; }
   header h1 { font-size: 16px; margin: 0; letter-spacing: .04em; }
+  header a { color: #9aa4b1; font-size: 12px; }
+  header a:focus-visible { outline: 2px solid #2f6fde; outline-offset: 3px; }
   header span { color: #7d8794; font-size: 12px; }
   main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px; max-width: 1400px; margin: 0 auto; }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
@@ -47,6 +49,7 @@
 <body>
 <header>
   <h1>Realizer</h1>
+  <a href="/tasks">任务中心</a>
   <span id="health">连接中…</span>
 </header>
 

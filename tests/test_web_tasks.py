@@ -94,6 +94,22 @@ def test_results_tab_has_selected_assets_reviews_and_video_source_fallback():
     assert 'video.addEventListener("error"' in js
 
 
+def test_calls_tab_fetches_summaries_and_renders_full_call_details():
+    js = read_web("tasks.js")
+
+    assert "/calls" in js
+    assert "user_text" in js
+    assert "final_text" in js
+    assert "tool_calls" in js
+
+
+def test_existing_index_links_to_the_task_center():
+    html = read_web("index.html")
+
+    assert 'href="/tasks"' in html
+    assert "任务中心" in html
+
+
 def test_tasks_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:
