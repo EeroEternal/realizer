@@ -66,6 +66,34 @@ def test_shot_pagination_has_controls_and_url_query_state():
     assert '"popstate"' in js
 
 
+def test_prompt_tab_shows_final_prompt_translation_and_copy_controls():
+    js = read_web("tasks.js")
+
+    assert "renderPrompts" in js
+    assert "shot.plan.prompt" in js
+    assert "prompt_zh" in js
+    assert "参考译文（未发送）" in js
+    assert "storyboard_prompt" in js
+    assert "rationale" in js
+    assert "navigator.clipboard.writeText(shot.plan.prompt)" in js
+    assert "复制英文提示词" in js
+
+
+def test_results_tab_has_selected_assets_reviews_and_video_source_fallback():
+    js = read_web("tasks.js")
+
+    assert "renderResults" in js
+    assert "shot.selected" in js
+    assert "shot.attempts" in js
+    assert "shot.review" in js
+    assert "shot.review_6frame" in js
+    assert "master.sources" in js
+    assert "contact_sheet_url" in js
+    assert "last_frame_url" in js
+    assert "sources" in js
+    assert 'video.addEventListener("error"' in js
+
+
 def test_tasks_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

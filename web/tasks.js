@@ -456,10 +456,12 @@ function renderDetailFromUrl() {
     renderOverview(currentDetail, activePanel);
   } else if (tab === "shots") {
     renderShots(currentDetail, activePanel, page, totalPages);
+  } else if (tab === "prompts") {
+    renderPrompts(currentDetail, activePanel);
+  } else if (tab === "results") {
+    renderResults(currentDetail, activePanel);
   } else {
     const messages = {
-      prompts: "视频提示词将在后续任务中提供。",
-      results: "生成结果将在后续任务中提供。",
       calls: "Agent 调用记录将在后续任务中提供。",
     };
     activePanel.replaceChildren(
@@ -545,6 +547,89 @@ function renderSceneCards(container, scenes) {
   container.append(grid);
 }
 
+function playbackSources(sourceList, primaryValue) {
+  const sources = [];
+  const seen = new Set();
+  const primaryUrl = sameOriginMediaUrl(primaryValue);
+  if (primaryUrl) {
+    sources.push({ label: "原版", url: primaryUrl });
+    seen.add(primaryUrl);
+  }
+  if (!Array.isArray(sourceList)) return sources;
+
+  for (const source of sourceList) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+    const url = sameOriginMediaUrl(source.url);
+    if (!url || seen.has(url)) continue;
+    sources.push({
+      label: asText(source.label, sources.length === 0 ? "原版" : "兼容版"),
+      url,
+    });
+    seen.add(url);
+  }
+  return sources;
+}
+
+function createVideoPlayer(sources, label, posterValue, videoClass) {
+  if (!Array.isArray(sources) || sources.length === 0) return null;
+  const player = makeElement("div", "media-player");
+  const video = makeElement("video", videoClass);
+  video.controls = true;
+  video.preload = "metadata";
+  video.playsInline = true;
+  video.setAttribute("aria-label", label);
+  const posterUrl = sameOriginMediaUrl(posterValue);
+  if (posterUrl) video.poster = posterUrl;
+
+  const controls = makeElement("div", "media-source-controls");
+  const sourceLabel = makeElement("label", "media-source-label");
+  const select = makeElement("select", "media-source-select");
+  select.setAttribute("aria-label", `${label} 播放来源`);
+  sources.forEach((source, index) => {
+    const option = makeElement("option", "", source.label);
+    option.value = String(index);
+    select.append(option);
+  });
+  sourceLabel.append(makeElement("span", "", "播放来源"), select);
+  const status = makeElement("p", "media-playback-status", `当前来源：${sources[0].label}`);
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  status.setAttribute("aria-atomic", "true");
+  controls.append(sourceLabel);
+  player.append(video, controls, status);
+
+  let currentIndex = 0;
+  function selectSource(index, message) {
+    currentIndex = index;
+    select.value = String(index);
+    video.src = sources[index].url;
+    video.load();
+    status.textContent = message || `当前来源：${sources[index].label}`;
+  }
+
+  select.addEventListener("change", () => {
+    const index = Number(select.value);
+    if (Number.isInteger(index) && index >= 0 && index < sources.length) {
+      selectSource(index, `已切换至${sources[index].label}。`);
+    }
+  });
+  video.addEventListener("error", () => {
+    const failedLabel = sources[currentIndex].label;
+    if (currentIndex + 1 < sources.length) {
+      const nextIndex = currentIndex + 1;
+      selectSource(nextIndex, `${failedLabel} 播放失败，已切换至${sources[nextIndex].label}。`);
+      const playAttempt = video.play();
+      if (playAttempt && typeof playAttempt.catch === "function") {
+        playAttempt.catch(() => {});
+      }
+    } else {
+      status.textContent = `${failedLabel} 播放失败；没有更多可用来源。`;
+    }
+  });
+  video.src = sources[0].url;
+  return player;
+}
+
 function renderMaster(container, master, title) {
   const record = master && typeof master === "object" && !Array.isArray(master) ? master : null;
   if (!record) {
@@ -553,32 +638,11 @@ function renderMaster(container, master, title) {
   }
 
   const card = makeElement("div", "master-card");
-  const primaryUrl = sameOriginMediaUrl(record.url);
   const posterUrl = sameOriginMediaUrl(record.poster_url);
-  const sources = Array.isArray(record.sources) ? record.sources : [];
-  const sourceElements = [];
-  for (const source of sources) {
-    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
-    const sourceUrl = sameOriginMediaUrl(source.url);
-    if (!sourceUrl) continue;
-    const sourceElement = makeElement("source");
-    sourceElement.src = sourceUrl;
-    sourceElements.push(sourceElement);
-  }
-
-  if (primaryUrl || sourceElements.length > 0) {
-    const video = makeElement("video", "master-video");
-    video.controls = true;
-    video.preload = "metadata";
-    video.playsInline = true;
-    video.setAttribute("aria-label", `${title} 成片`);
-    if (posterUrl) video.poster = posterUrl;
-    if (sourceElements.length > 0) {
-      video.append(...sourceElements);
-    } else {
-      video.src = primaryUrl;
-    }
-    card.append(video);
+  const sources = playbackSources(master.sources, master.url);
+  const player = createVideoPlayer(sources, `${title} 成片`, record.poster_url, "master-video");
+  if (player) {
+    card.append(player);
   } else if (posterUrl) {
     const image = makeElement("img", "master-poster");
     image.src = posterUrl;
@@ -779,6 +843,335 @@ function renderShots(detail, panel, page, totalPages) {
   pageLabel.setAttribute("aria-live", "polite");
   pageLabel.setAttribute("aria-atomic", "true");
   fragment.append(pagination);
+  panel.replaceChildren(fragment);
+}
+
+function makePromptTextSection(label, value, className = "") {
+  const section = makeElement("section", `prompt-text-section ${className}`.trim());
+  section.append(
+    makeElement("h4", "", label),
+    makeElement("pre", "prompt-text", asText(value, "暂无内容。")),
+  );
+  return section;
+}
+
+function createPromptCard(shot, index) {
+  const card = makeElement("details", "prompt-shot");
+  card.open = index === 0;
+  const shotId = asText(shot.shot_id, `镜头 ${index + 1}`);
+  const status = asText(shot.status, "unknown");
+  const summary = makeElement("summary", "prompt-shot-summary");
+  const heading = makeElement("span", "prompt-shot-heading");
+  heading.append(
+    makeElement("strong", "", shotId),
+    makeElement("span", "prompt-shot-scene", asText(shot.scene_heading, "未命名场景")),
+  );
+  summary.append(
+    heading,
+    makeElement("span", `status-badge ${statusTone(status)}`, status),
+  );
+  card.append(summary);
+
+  const body = makeElement("div", "prompt-shot-body");
+  const prompt = asText(shot.plan?.prompt, "");
+  const primary = makeElement("section", "prompt-primary");
+  const primaryHeading = makeElement("div", "prompt-primary-heading");
+  const copyButton = makeElement("button", "copy-prompt-button", "复制英文提示词");
+  copyButton.type = "button";
+  copyButton.disabled = !prompt;
+  primaryHeading.append(
+    makeElement("h4", "", "最终英文提示词（已发送）"),
+    copyButton,
+  );
+  const feedback = makeElement("p", "copy-feedback");
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
+  primary.append(
+    primaryHeading,
+    makeElement("pre", "prompt-text prompt-text--primary", prompt || "暂无最终英文提示词。"),
+    feedback,
+  );
+  if (prompt) {
+    copyButton.addEventListener("click", async () => {
+      copyButton.disabled = true;
+      feedback.className = "copy-feedback";
+      try {
+        await navigator.clipboard.writeText(shot.plan.prompt);
+        feedback.textContent = "已复制英文提示词。";
+        feedback.classList.add("is-success");
+      } catch (_error) {
+        feedback.textContent = "复制失败，请手动选择英文提示词。";
+        feedback.classList.add("is-error");
+      } finally {
+        copyButton.disabled = false;
+      }
+    });
+  }
+  body.append(primary);
+
+  const facts = makeElement("dl", "shot-facts prompt-facts");
+  facts.append(
+    makeShotFact("模式", asText(shot.plan?.mode)),
+    makeShotFact("时长", formatDuration(shot.plan?.duration ?? shot.duration)),
+    makeShotFact("Seed", asText(shot.plan?.seed)),
+  );
+  body.append(facts);
+
+  const promptZh = asText(shot.prompt_zh, "");
+  if (promptZh) {
+    body.append(makePromptTextSection("参考译文（未发送）", promptZh, "prompt-translation"));
+  }
+  body.append(
+    makePromptTextSection("分镜提示词", shot.storyboard_prompt),
+    makePromptTextSection("提示词依据（rationale）", shot.plan?.rationale),
+  );
+  card.append(body);
+  return card;
+}
+
+function renderPrompts(detail, panel) {
+  const shots = validShots(detail);
+  if (shots.length === 0) {
+    panel.replaceChildren(makeElement("p", "detail-empty", "暂无视频提示词。"));
+    return;
+  }
+  const list = makeElement("div", "prompt-list");
+  shots.forEach((shot, index) => list.append(createPromptCard(shot, index)));
+  panel.replaceChildren(list);
+}
+
+function reviewRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function reviewIssues(review) {
+  const record = reviewRecord(review);
+  if (!record) return [];
+  const values = Array.isArray(record.issues) ? record.issues : [record.issues];
+  return values.map((issue) => {
+    if (issue && typeof issue === "object" && !Array.isArray(issue)) {
+      const text = asText(
+        issue.message ?? issue.description ?? issue.text ?? issue.issue ?? issue.name,
+        "",
+      );
+      return text || JSON.stringify(issue);
+    }
+    return asText(issue, "");
+  }).filter(Boolean);
+}
+
+function createIssuesBlock(title, review, emptyMessage) {
+  const block = makeElement("section", "review-block");
+  block.append(makeElement("h4", "", title));
+  const issues = reviewIssues(review);
+  if (issues.length === 0) {
+    block.append(makeElement("p", "review-empty", emptyMessage));
+  } else {
+    const list = makeElement("ul", "review-issues");
+    issues.forEach((issue) => list.append(makeElement("li", "", issue)));
+    block.append(list);
+  }
+  return block;
+}
+
+function createResultAsset(label, value, alt) {
+  const figure = makeElement("figure", "result-asset");
+  const url = sameOriginMediaUrl(value);
+  if (url) {
+    const image = makeElement("img", "result-asset-image");
+    image.src = url;
+    image.alt = alt;
+    image.loading = "lazy";
+    image.addEventListener("error", () => {
+      image.replaceWith(makeElement("div", "result-asset-unavailable", "图片加载失败。"));
+    }, { once: true });
+    figure.append(image);
+  } else {
+    figure.append(makeElement("div", "result-asset-unavailable", "暂无图片。"));
+  }
+  figure.append(makeElement("figcaption", "", label));
+  return figure;
+}
+
+function createAttemptRow(attempt, index, selectedAttempt) {
+  const row = makeElement("article", "attempt-row");
+  const attemptNumber = asText(attempt.attempt, String(index + 1));
+  const header = makeElement("header", "attempt-row-header");
+  const badges = makeElement("div", "attempt-badges");
+  const isSelected = selectedAttempt !== null && selectedAttempt !== undefined
+    && String(attempt.attempt) === String(selectedAttempt);
+  if (isSelected) {
+    row.classList.add("is-selected");
+    badges.append(makeElement("span", "status-badge is-progress", "当前选中"));
+  }
+  if (typeof attempt.accepted === "boolean") {
+    badges.append(makeElement(
+      "span",
+      `status-badge ${attempt.accepted ? "is-success" : "is-danger"}`,
+      attempt.accepted ? "已接受" : "未接受",
+    ));
+  }
+  header.append(makeElement("h5", "", `尝试 ${attemptNumber}`), badges);
+  row.append(header);
+
+  const review = reviewRecord(attempt.review);
+  const technicalPass = typeof attempt.technical_pass === "boolean"
+    ? (attempt.technical_pass ? "通过" : "未通过")
+    : "—";
+  const facts = makeElement("dl", "attempt-facts");
+  facts.append(
+    makeShotFact("Seed", asText(attempt.seed)),
+    makeShotFact("评分", formatAverageScore(review?.score)),
+    makeShotFact("技术检查", technicalPass),
+  );
+  row.append(facts);
+  const task = asText(attempt.task, "");
+  if (task) row.append(makeElement("p", "attempt-task", `任务：${task}`));
+  const error = asText(attempt.error, "");
+  if (error) row.append(makeElement("p", "attempt-error", error));
+  return row;
+}
+
+function createShotResultCard(shot, index) {
+  const shotId = asText(shot.shot_id, `镜头 ${index + 1}`);
+  const status = asText(shot.status, "unknown");
+  const rejected = shot.status === "rejected" || shot.accepted === false;
+  const card = makeElement("article", `shot-result-card${rejected ? " is-rejected" : ""}`);
+  const headingId = `result-shot-heading-${index + 1}`;
+  card.setAttribute("aria-labelledby", headingId);
+  const heading = makeElement("h3", "", shotId);
+  heading.id = headingId;
+  const badgeText = rejected && !status.includes("未通过") ? `${status} · 未通过` : status;
+  const header = makeElement("header", "shot-card-header");
+  header.append(
+    heading,
+    makeElement(
+      "span",
+      `status-badge ${rejected ? "is-danger" : statusTone(status)}`,
+      badgeText,
+    ),
+  );
+  card.append(
+    header,
+    makeElement("p", "shot-scene", asText(shot.scene_heading, "未命名场景")),
+  );
+  if (rejected) {
+    card.append(makeElement(
+      "div",
+      "shot-rejected-warning",
+      "该镜头未通过当前评审，所选结果可能需要重新生成。",
+    ));
+  }
+
+  const selected = reviewRecord(shot.selected);
+  const mediaSection = makeElement("section", "result-media-section");
+  mediaSection.append(makeElement("h4", "result-subheading", "所选镜头视频"));
+  const sources = selected ? playbackSources(selected.sources, selected.clip_url) : [];
+  const player = createVideoPlayer(sources, `${shotId} 所选视频`, null, "shot-result-video");
+  if (player) {
+    mediaSection.append(player);
+  } else {
+    mediaSection.append(makeElement(
+      "p",
+      "result-unavailable",
+      "所选镜头视频不可用。",
+    ));
+  }
+  card.append(mediaSection);
+
+  const assets = makeElement("div", "result-asset-grid");
+  assets.append(
+    createResultAsset(
+      "Contact sheet（接触表）",
+      selected?.contact_sheet_url,
+      `${shotId} 接触表`,
+    ),
+    createResultAsset(
+      "最后一帧",
+      selected?.last_frame_url || shot.last_frame_url,
+      `${shotId} 最后一帧`,
+    ),
+  );
+  card.append(assets);
+
+  const currentReview = reviewRecord(shot.review) || reviewRecord(selected?.review);
+  const selectedAttempt = shot.selected_attempt ?? selected?.attempt;
+  const technicalPass = typeof selected?.technical_pass === "boolean"
+    ? (selected.technical_pass ? "通过" : "未通过")
+    : "—";
+  const facts = makeElement("dl", "shot-facts result-facts");
+  facts.append(
+    makeShotFact("当前评分", formatAverageScore(currentReview?.score)),
+    makeShotFact("当前状态", status),
+    makeShotFact("所选尝试", asText(selectedAttempt)),
+    makeShotFact("技术检查", technicalPass),
+  );
+  card.append(facts);
+  card.append(createIssuesBlock(
+    "当前评审问题",
+    currentReview,
+    currentReview ? "当前评审未记录问题。" : "暂无当前评审。",
+  ));
+
+  const oldReview = reviewRecord(shot.review_6frame);
+  if (oldReview) {
+    const oldReviewDetails = makeElement("details", "old-review");
+    const verdict = typeof oldReview.accepted === "boolean"
+      ? (oldReview.accepted ? "已接受" : "未通过")
+      : "未标记结论";
+    oldReviewDetails.append(
+      makeElement(
+        "summary",
+        "",
+        `旧版 6-frame 评审 · 评分 ${formatAverageScore(oldReview.score)} · ${verdict}`,
+      ),
+      createIssuesBlock("旧版 6-frame 评审问题", oldReview, "旧版评审未记录问题。"),
+    );
+    card.append(oldReviewDetails);
+  }
+
+  const attemptsSection = makeElement("section", "attempts-section");
+  attemptsSection.append(makeElement("h4", "result-subheading", "生成尝试"));
+  const attempts = Array.isArray(shot.attempts)
+    ? shot.attempts.filter((attempt) => reviewRecord(attempt))
+    : [];
+  if (attempts.length === 0) {
+    attemptsSection.append(makeElement("p", "attempt-empty", "暂无生成尝试记录。"));
+  } else {
+    const list = makeElement("div", "attempt-list");
+    attempts.forEach((attempt, attemptIndex) => {
+      list.append(createAttemptRow(attempt, attemptIndex, selectedAttempt));
+    });
+    attemptsSection.append(list);
+  }
+  card.append(attemptsSection);
+  return card;
+}
+
+function renderResults(detail, panel) {
+  const fragment = document.createDocumentFragment();
+  const status = asText(detail.status, "unknown");
+  if (status !== "complete") {
+    fragment.append(makeElement(
+      "div",
+      "detail-warning master-result-warning",
+      `任务状态为 ${status}，成片与镜头结果可能尚未完成。`,
+    ));
+  }
+
+  const masterSection = makeElement("section", "results-master-section");
+  masterSection.append(makeElement("h3", "detail-section-title", "成片结果"));
+  renderMaster(masterSection, detail.master, asText(detail.title, currentDetailId));
+  fragment.append(masterSection);
+
+  const shots = validShots(detail);
+  if (shots.length === 0) {
+    fragment.append(makeElement("p", "detail-empty", "暂无镜头生成结果。"));
+  } else {
+    const list = makeElement("div", "shot-result-list");
+    shots.forEach((shot, index) => list.append(createShotResultCard(shot, index)));
+    fragment.append(list);
+  }
   panel.replaceChildren(fragment);
 }
 
