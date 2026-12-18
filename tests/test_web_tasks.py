@@ -45,6 +45,27 @@ def test_task_center_css_has_card_status_and_tab_styles():
     assert ".tab" in css
 
 
+def test_task_detail_has_all_five_tabs():
+    js = read_web("tasks.js")
+
+    for label in ("总览", "镜头设计", "视频提示词", "生成结果", "Agent 调用"):
+        assert label in js
+
+
+def test_shot_pagination_has_controls_and_url_query_state():
+    js = read_web("tasks.js")
+
+    for text in ("首页", "上一页", "下一页", "末页", "第 ", " / ", " 页", "每页"):
+        assert text in js
+    assert 'params.get("tab")' in js
+    assert 'params.get("page")' in js
+    assert 'params.set("tab"' in js
+    assert 'params.set("page"' in js
+    assert 'params.delete("page")' in js
+    assert "history.pushState" in js
+    assert '"popstate"' in js
+
+
 def test_tasks_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

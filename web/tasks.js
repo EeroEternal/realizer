@@ -7,6 +7,19 @@ const taskState = document.getElementById("task-state");
 const taskErrors = document.getElementById("task-errors");
 const taskErrorList = document.getElementById("task-error-list");
 const refreshButton = document.getElementById("refresh");
+const app = document.getElementById("app");
+const detailTabs = [
+  { id: "overview", label: "总览" },
+  { id: "shots", label: "镜头设计" },
+  { id: "prompts", label: "视频提示词" },
+  { id: "results", label: "生成结果" },
+  { id: "calls", label: "Agent 调用" },
+];
+const detailTabButtons = new Map();
+const detailPanels = new Map();
+let currentDetail = null;
+let currentDetailId = "";
+let pageSize = 3;
 let loading = false;
 
 function makeElement(tag, className, text) {
@@ -249,5 +262,566 @@ async function loadTasks() {
   }
 }
 
-refreshButton.addEventListener("click", loadTasks);
-void loadTasks();
+function detailTaskIdFromPath(pathname) {
+  const match = /^\/tasks\/([^/]+)\/?$/.exec(pathname);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch (_error) {
+    return match[1];
+  }
+}
+
+function makeBackLink() {
+  const link = makeElement("a", "back-link", "← 返回任务列表");
+  link.href = "/tasks";
+  return link;
+}
+
+function renderDetailMessage(title, detail, tone) {
+  const section = makeElement("section", "task-center detail-state-page");
+  const state = makeElement("div", `state state--${tone}`);
+  state.setAttribute("role", tone === "error" ? "alert" : "status");
+  state.setAttribute("aria-live", "polite");
+  state.append(
+    makeElement("p", "state-title", title),
+    makeElement("p", "state-detail", detail),
+  );
+  section.append(makeBackLink(), state);
+  app.replaceChildren(section);
+}
+
+async function fetchTaskDetail(taskId) {
+  const response = await fetch(`/api/film-tasks/${encodeURIComponent(taskId)}`, {
+    headers: { Accept: "application/json" },
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message = payload && typeof payload === "object" ? payload.detail : null;
+    const error = new Error(asText(message, `HTTP ${response.status}`));
+    error.status = response.status;
+    throw error;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("任务详情接口返回格式不正确。");
+  }
+  return payload;
+}
+
+function makeDetailMetaItem(label, value, className = "") {
+  const item = makeElement("div", `detail-meta-item ${className}`.trim());
+  item.append(makeElement("dt", "", label), makeElement("dd", "", value));
+  return item;
+}
+
+function renderDetailHeader(detail) {
+  const header = makeElement("header", "task-detail-header");
+  const title = asText(detail.title, currentDetailId);
+  const status = asText(detail.status, "unknown");
+  const titleRow = makeElement("div", "task-detail-title-row");
+  titleRow.append(
+    makeElement("h2", "", title),
+    makeElement("span", `status-badge ${statusTone(status)}`, status),
+  );
+
+  const heading = makeElement("div", "task-detail-heading");
+  heading.setAttribute("id", "task-detail-title");
+  heading.append(makeElement("p", "eyebrow", "AGENT FILM TASK"), titleRow);
+
+  const metadata = makeElement("dl", "detail-meta");
+  metadata.append(
+    makeDetailMetaItem("任务 ID", currentDetailId, "is-monospace"),
+    makeDetailMetaItem("创建时间", formatCreatedAt(detail.created_at)),
+    makeDetailMetaItem("Provider", asText(detail.provider, "未知"), "is-monospace"),
+    makeDetailMetaItem("Review 方法", asText(detail.review_method, "legacy"), "is-monospace"),
+  );
+  header.append(makeBackLink(), heading, metadata);
+  return header;
+}
+
+function renderDetailTabs() {
+  detailTabButtons.clear();
+  detailPanels.clear();
+  const fragment = document.createDocumentFragment();
+  const tabs = makeElement("div", "tabs");
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "任务详情标签");
+
+  detailTabs.forEach((tab, index) => {
+    const button = makeElement("button", "tab", tab.label);
+    button.type = "button";
+    button.id = `tab-${tab.id}`;
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-controls", `panel-${tab.id}`);
+    button.addEventListener("click", () => navigateDetail(tab.id, 1));
+    button.addEventListener("keydown", (event) => handleDetailTabKeydown(event, index));
+    detailTabButtons.set(tab.id, button);
+    tabs.append(button);
+
+    const panel = makeElement("section", "detail-panel");
+    panel.id = `panel-${tab.id}`;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", button.id);
+    panel.tabIndex = 0;
+    panel.hidden = true;
+    detailPanels.set(tab.id, panel);
+    fragment.append(panel);
+  });
+
+  return { tabs, panels: fragment };
+}
+
+function handleDetailTabKeydown(event, index) {
+  let nextIndex = null;
+  if (event.key === "ArrowRight") nextIndex = (index + 1) % detailTabs.length;
+  if (event.key === "ArrowLeft") nextIndex = (index - 1 + detailTabs.length) % detailTabs.length;
+  if (event.key === "Home") nextIndex = 0;
+  if (event.key === "End") nextIndex = detailTabs.length - 1;
+  if (nextIndex === null) return;
+
+  event.preventDefault();
+  const nextTab = detailTabs[nextIndex];
+  navigateDetail(nextTab.id, 1);
+  detailTabButtons.get(nextTab.id).focus();
+}
+
+function clampShotPage(value, totalPages) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 1;
+  return Math.min(totalPages, Math.max(1, Math.trunc(number)));
+}
+
+function navigateDetail(tab, page) {
+  const params = new URLSearchParams(window.location.search);
+  const url = new URL(window.location.href);
+  params.set("tab", tab);
+  if (tab === "shots") {
+    params.set("page", String(page));
+  } else {
+    params.delete("page");
+  }
+  url.search = params.toString();
+  history.pushState({ tab, page }, "", url);
+  renderDetailFromUrl();
+}
+
+function validShots(detail) {
+  if (!Array.isArray(detail.shots)) return [];
+  return detail.shots.filter(
+    (shot) => shot && typeof shot === "object" && !Array.isArray(shot),
+  );
+}
+
+function renderDetailFromUrl() {
+  if (!currentDetail) return;
+
+  const params = new URLSearchParams(window.location.search);
+  const requestedTab = params.get("tab");
+  const tab = detailTabs.some((entry) => entry.id === requestedTab) ? requestedTab : "overview";
+  const shots = validShots(currentDetail);
+  const totalPages = Math.max(1, Math.ceil(shots.length / pageSize));
+  let page = 1;
+  let shouldCanonicalize = requestedTab !== null && requestedTab !== tab;
+
+  if (requestedTab !== null && requestedTab !== tab) params.set("tab", tab);
+  if (tab === "shots") {
+    const requestedPage = params.get("page");
+    page = clampShotPage(requestedPage, totalPages);
+    if (requestedPage !== String(page)) {
+      params.set("page", String(page));
+      shouldCanonicalize = true;
+    }
+  } else if (params.has("page")) {
+    params.delete("page");
+    shouldCanonicalize = true;
+  }
+
+  if (shouldCanonicalize) {
+    const url = new URL(window.location.href);
+    url.search = params.toString();
+    history.replaceState({ tab, page }, "", url);
+  }
+
+  for (const entry of detailTabs) {
+    const selected = entry.id === tab;
+    const button = detailTabButtons.get(entry.id);
+    const panel = detailPanels.get(entry.id);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  }
+
+  const activePanel = detailPanels.get(tab);
+  if (tab === "overview") {
+    renderOverview(currentDetail, activePanel);
+  } else if (tab === "shots") {
+    renderShots(currentDetail, activePanel, page, totalPages);
+  } else {
+    const messages = {
+      prompts: "视频提示词将在后续任务中提供。",
+      results: "生成结果将在后续任务中提供。",
+      calls: "Agent 调用记录将在后续任务中提供。",
+    };
+    activePanel.replaceChildren(
+      makeElement("div", "detail-placeholder", messages[tab]),
+    );
+  }
+}
+
+function makeOverviewSection(title) {
+  const section = makeElement("section", "overview-section");
+  section.append(makeElement("h3", "detail-section-title", title));
+  return section;
+}
+
+function listText(value) {
+  const entries = Array.isArray(value) ? value : [value];
+  return entries
+    .map((entry) => {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        return asText(entry.name ?? entry.text ?? entry.id, "");
+      }
+      return asText(entry, "");
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function formatDuration(value) {
+  const duration = finiteNumber(value);
+  return duration === null ? asText(value) : `${duration} 秒`;
+}
+
+function renderCharacterCards(container, characters) {
+  if (characters.length === 0) {
+    container.append(makeElement("p", "detail-empty", "暂无角色信息。"));
+    return;
+  }
+  const grid = makeElement("div", "character-grid");
+  characters.forEach((character, index) => {
+    const card = makeElement("article", "character-card");
+    if (typeof character === "string") {
+      card.append(makeElement("h4", "", character));
+    } else {
+      const name = asText(character.name ?? character.id, `角色 ${index + 1}`);
+      card.append(makeElement("h4", "", name));
+      const fields = [
+        ["ID", character.id],
+        ["性别", character.gender],
+        ["外貌", character.appearance],
+        ["描述", character.description],
+      ];
+      for (const [label, value] of fields) {
+        const text = asText(value, "");
+        if (text) card.append(makeElement("p", "character-detail", `${label}：${text}`));
+      }
+    }
+    grid.append(card);
+  });
+  container.append(grid);
+}
+
+function renderSceneCards(container, scenes) {
+  if (scenes.length === 0) {
+    container.append(makeElement("p", "detail-empty", "暂无场景信息。"));
+    return;
+  }
+  const grid = makeElement("div", "scene-grid");
+  scenes.forEach((scene, index) => {
+    const card = makeElement("article", "scene-card");
+    if (typeof scene === "string") {
+      card.append(makeElement("h4", "", scene));
+    } else {
+      const heading = asText(scene.heading ?? scene.title, `场景 ${index + 1}`);
+      card.append(makeElement("h4", "", heading));
+      const location = asText(scene.location, "");
+      if (location) card.append(makeElement("p", "scene-location", location));
+      if (Array.isArray(scene.shots)) {
+        card.append(makeElement("p", "scene-shot-count", `${scene.shots.length} 个镜头`));
+      }
+    }
+    grid.append(card);
+  });
+  container.append(grid);
+}
+
+function renderMaster(container, master, title) {
+  const record = master && typeof master === "object" && !Array.isArray(master) ? master : null;
+  if (!record) {
+    container.append(makeElement("p", "detail-empty", "暂无成片。"));
+    return;
+  }
+
+  const card = makeElement("div", "master-card");
+  const primaryUrl = sameOriginMediaUrl(record.url);
+  const posterUrl = sameOriginMediaUrl(record.poster_url);
+  const sources = Array.isArray(record.sources) ? record.sources : [];
+  const sourceElements = [];
+  for (const source of sources) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+    const sourceUrl = sameOriginMediaUrl(source.url);
+    if (!sourceUrl) continue;
+    const sourceElement = makeElement("source");
+    sourceElement.src = sourceUrl;
+    sourceElements.push(sourceElement);
+  }
+
+  if (primaryUrl || sourceElements.length > 0) {
+    const video = makeElement("video", "master-video");
+    video.controls = true;
+    video.preload = "metadata";
+    video.playsInline = true;
+    video.setAttribute("aria-label", `${title} 成片`);
+    if (posterUrl) video.poster = posterUrl;
+    if (sourceElements.length > 0) {
+      video.append(...sourceElements);
+    } else {
+      video.src = primaryUrl;
+    }
+    card.append(video);
+  } else if (posterUrl) {
+    const image = makeElement("img", "master-poster");
+    image.src = posterUrl;
+    image.alt = `${title} 成片封面`;
+    card.append(image);
+  } else {
+    card.append(makeElement("p", "detail-empty", "暂无可播放的成片媒体。"));
+  }
+
+  const facts = [];
+  if (finiteNumber(record.duration_s) !== null) {
+    facts.push(`时长：${formatDuration(record.duration_s)}`);
+  }
+  if (typeof record.passed === "boolean") facts.push(record.passed ? "检查通过" : "检查未通过");
+  if (facts.length > 0) card.append(makeElement("p", "master-facts", facts.join(" · ")));
+  const statusNote = asText(record.status_note, "");
+  if (statusNote) card.append(makeElement("p", "master-note", statusNote));
+  container.append(card);
+}
+
+function renderOverview(detail, panel) {
+  const fragment = document.createDocumentFragment();
+  const status = asText(detail.status, "unknown");
+  if (status !== "complete") {
+    fragment.append(
+      makeElement(
+        "div",
+        "detail-warning",
+        `任务状态为 ${status}，剧本、镜头与成片可能尚未完成。`,
+      ),
+    );
+  }
+
+  const shots = validShots(detail);
+  const scenePlan = detail.scene_plan && typeof detail.scene_plan === "object" && !Array.isArray(detail.scene_plan)
+    ? detail.scene_plan
+    : {};
+  const characters = Array.isArray(scenePlan.characters) ? scenePlan.characters : [];
+  const scenes = Array.isArray(scenePlan.scenes) ? scenePlan.scenes : [];
+  const accepted = shots.filter(
+    (shot) => shot.accepted === true || shot.status === "accepted",
+  ).length;
+
+  const runStats = makeOverviewSection("运行概况");
+  const stats = makeElement("dl", "overview-stats");
+  stats.append(
+    makeStat("镜头总数", String(shots.length)),
+    makeStat("已接受镜头", String(accepted)),
+    makeStat("场景数", String(scenes.length)),
+    makeStat("成片时长", detail.master ? formatDuration(detail.master.duration_s) : "—"),
+  );
+  runStats.append(stats);
+  fragment.append(runStats);
+
+  const scriptSection = makeOverviewSection("完整剧本");
+  scriptSection.append(makeElement("pre", "script-panel", asText(detail.script, "暂无剧本。")));
+  fragment.append(scriptSection);
+
+  const characterSection = makeOverviewSection("角色");
+  renderCharacterCards(characterSection, characters);
+  fragment.append(characterSection);
+
+  const sceneSection = makeOverviewSection("场景");
+  const logline = asText(scenePlan.logline, "");
+  if (logline) sceneSection.append(makeElement("p", "scene-plan-logline", logline));
+  renderSceneCards(sceneSection, scenes);
+  fragment.append(sceneSection);
+
+  const masterSection = makeOverviewSection("成片预览");
+  renderMaster(masterSection, detail.master, asText(detail.title, currentDetailId));
+  fragment.append(masterSection);
+  panel.replaceChildren(fragment);
+}
+
+function makeShotFact(label, value) {
+  const item = makeElement("div", "shot-fact");
+  item.append(makeElement("dt", "", label), makeElement("dd", "", value));
+  return item;
+}
+
+function makeShotTextSection(label, value) {
+  const section = makeElement("section", "shot-text-section");
+  section.append(
+    makeElement("h4", "", label),
+    makeElement("p", "shot-text", asText(value, "—")),
+  );
+  return section;
+}
+
+function createShotCard(shot, absoluteIndex) {
+  const card = makeElement("article", "shot-card");
+  const headingId = `shot-heading-${absoluteIndex + 1}`;
+  card.setAttribute("aria-labelledby", headingId);
+  const shotId = asText(shot.shot_id, `镜头 ${asText(shot.index, String(absoluteIndex + 1))}`);
+  const status = asText(shot.status, "unknown");
+  const heading = makeElement("h3", "", shotId);
+  heading.id = headingId;
+  const header = makeElement("header", "shot-card-header");
+  header.append(
+    heading,
+    makeElement("span", `status-badge ${statusTone(status)}`, status),
+  );
+  card.append(header);
+
+  const sceneHeading = asText(shot.scene_heading, "未命名场景");
+  const sceneIndex = asText(shot.scene_index, "");
+  card.append(
+    makeElement(
+      "p",
+      "shot-scene",
+      sceneIndex ? `场景 ${sceneIndex} · ${sceneHeading}` : sceneHeading,
+    ),
+  );
+
+  const facts = makeElement("dl", "shot-facts");
+  facts.append(
+    makeShotFact("时长", formatDuration(shot.duration ?? shot.plan?.duration)),
+    makeShotFact("连续性", asText(shot.continuity)),
+    makeShotFact("承接镜头", asText(shot.from_shot)),
+    makeShotFact("角色", listText(shot.characters) || "—"),
+  );
+  card.append(facts);
+
+  const designGrid = makeElement("div", "shot-detail-grid");
+  designGrid.append(
+    makeShotTextSection("节拍", shot.beat),
+    makeShotTextSection("镜头设计", shot.shot_design),
+    makeShotTextSection("提示词摘要", shot.prompt_brief),
+    makeShotTextSection("对白", listText(shot.dialogue)),
+    makeShotTextSection("屏幕文字", listText(shot.screen_text)),
+  );
+  card.append(designGrid);
+
+  const storyboard = makeElement("details", "shot-storyboard");
+  storyboard.append(
+    makeElement("summary", "", "分镜提示词"),
+    makeElement("pre", "", asText(shot.storyboard_prompt, "暂无分镜提示词。")),
+  );
+  card.append(storyboard);
+  return card;
+}
+
+function makePageButton(label, targetPage, disabled) {
+  const button = makeElement("button", "page-button", label);
+  button.type = "button";
+  button.disabled = disabled;
+  button.addEventListener("click", () => navigateDetail("shots", targetPage));
+  return button;
+}
+
+function renderShots(detail, panel, page, totalPages) {
+  const shots = validShots(detail);
+  const fragment = document.createDocumentFragment();
+  const toolbar = makeElement("div", "shots-toolbar");
+  const count = makeElement("p", "shot-count", `共 ${shots.length} 个镜头`);
+  const pageSizeControl = makeElement("div", "page-size-control");
+  const label = makeElement("label", "", "每页");
+  label.htmlFor = "shot-page-size";
+  const select = makeElement("select");
+  select.id = "shot-page-size";
+  select.setAttribute("aria-label", "每页镜头数");
+  for (const size of [3, 6]) {
+    const option = makeElement("option", "", String(size));
+    option.value = String(size);
+    select.append(option);
+  }
+  select.value = String(pageSize);
+  select.addEventListener("change", () => {
+    pageSize = Number(select.value) === 6 ? 6 : 3;
+    navigateDetail("shots", 1);
+  });
+  pageSizeControl.append(label, select, makeElement("span", "", "个镜头"));
+  toolbar.append(count, pageSizeControl);
+  fragment.append(toolbar);
+
+  const pageShots = shots.slice((page - 1) * pageSize, page * pageSize);
+  if (pageShots.length === 0) {
+    fragment.append(makeElement("p", "detail-empty", "暂无镜头设计。"));
+  } else {
+    const list = makeElement("div", "shot-list");
+    pageShots.forEach((shot, index) => {
+      list.append(createShotCard(shot, (page - 1) * pageSize + index));
+    });
+    fragment.append(list);
+  }
+
+  const pagination = makeElement("nav", "pagination");
+  pagination.setAttribute("aria-label", "镜头设计分页");
+  const empty = shots.length === 0;
+  pagination.append(
+    makePageButton("首页", 1, empty || page <= 1),
+    makePageButton("上一页", page - 1, empty || page <= 1),
+    makeElement("p", "page-label", `第 ${page} / ${totalPages} 页`),
+    makePageButton("下一页", page + 1, empty || page >= totalPages),
+    makePageButton("末页", totalPages, empty || page >= totalPages),
+  );
+  const pageLabel = pagination.querySelector(".page-label");
+  pageLabel.setAttribute("aria-live", "polite");
+  pageLabel.setAttribute("aria-atomic", "true");
+  fragment.append(pagination);
+  panel.replaceChildren(fragment);
+}
+
+function renderTaskDetail(detail) {
+  currentDetail = detail;
+  currentDetailId = asText(detail.id, currentDetailId);
+  const title = asText(detail.title, currentDetailId);
+  document.title = `${title} · Realizer`;
+
+  const section = makeElement("section", "task-center task-detail");
+  section.setAttribute("aria-labelledby", "task-detail-title");
+  const { tabs, panels } = renderDetailTabs();
+  section.append(renderDetailHeader(detail), tabs, panels);
+  app.replaceChildren(section);
+  renderDetailFromUrl();
+}
+
+async function initializeTaskDetail(taskId) {
+  currentDetail = null;
+  currentDetailId = taskId;
+  pageSize = 3;
+  document.title = "Realizer · 任务详情";
+  renderDetailMessage("正在加载任务详情…", `正在读取任务 ${taskId}。`, "loading");
+  window.addEventListener("popstate", renderDetailFromUrl);
+
+  try {
+    const detail = await fetchTaskDetail(taskId);
+    renderTaskDetail(detail);
+  } catch (error) {
+    const notFound = error instanceof Error && error.status === 404;
+    const message = error instanceof Error ? error.message : asText(error, "未知错误");
+    renderDetailMessage(
+      notFound ? "任务不存在" : "任务加载失败",
+      notFound ? `没有找到任务 ${taskId}。` : `${message} 请返回任务列表后重试。`,
+      "error",
+    );
+  }
+}
+
+const routeTaskId = detailTaskIdFromPath(window.location.pathname);
+if (routeTaskId === null) {
+  refreshButton.addEventListener("click", loadTasks);
+  void loadTasks();
+} else {
+  void initializeTaskDetail(routeTaskId);
+}
