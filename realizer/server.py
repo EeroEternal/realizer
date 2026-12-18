@@ -15,11 +15,22 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from . import taskboard
 from .config import Settings
 from .pricing import active_model, estimate_session_cost, usd_per_second
 from .session import Engine, EngineError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+TASK_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
 
 class NewSession(BaseModel):
@@ -168,6 +179,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if shot is None or not shot.last_frame_path or not Path(shot.last_frame_path).exists():
             raise HTTPException(status_code=404, detail="frame not ready")
         return FileResponse(shot.last_frame_path, media_type="image/jpeg")
+
+    repo_root = WEB_DIR.parent
+
+    def _task_http_error(exc: taskboard.TaskError) -> HTTPException:
+        # Task ids, reports, and media path errors are all client-side misses or
+        # invalid requests; never echo a resolved filesystem path.
+        return HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/tasks")
+    async def task_center() -> FileResponse:
+        return FileResponse(WEB_DIR / "tasks.html")
+
+    @app.get("/tasks/{task_id}")
+    async def task_center_detail(task_id: str) -> FileResponse:
+        return FileResponse(WEB_DIR / "tasks.html")
+
+    @app.get("/api/film-tasks")
+    async def film_tasks() -> dict:
+        try:
+            return taskboard.list_tasks(settings.data_dir, repo_root)
+        except taskboard.TaskError as exc:
+            raise _task_http_error(exc) from exc
+
+    @app.get("/api/film-tasks/{task_id}")
+    async def film_task(task_id: str) -> dict:
+        try:
+            return taskboard.load_task(settings.data_dir, repo_root, task_id)
+        except taskboard.TaskError as exc:
+            raise _task_http_error(exc) from exc
+
+    @app.get("/api/film-tasks/{task_id}/calls")
+    async def film_task_calls(task_id: str) -> dict:
+        try:
+            return taskboard.list_calls(settings.data_dir, repo_root, task_id)
+        except taskboard.TaskError as exc:
+            raise _task_http_error(exc) from exc
+
+    @app.get("/api/film-tasks/{task_id}/calls/{index}")
+    async def film_task_call(task_id: str, index: int) -> dict:
+        try:
+            call = taskboard.get_call(settings.data_dir, repo_root, task_id, index)
+        except taskboard.TaskError as exc:
+            raise _task_http_error(exc) from exc
+        if call is None:
+            raise HTTPException(status_code=404, detail="call not found")
+        return call
+
+    @app.get("/api/film-tasks/{task_id}/media/{path:path}")
+    async def film_task_media(task_id: str, path: str) -> FileResponse:
+        try:
+            media = taskboard.resolve_media(
+                settings.data_dir, repo_root, task_id, path
+            )
+        except taskboard.TaskError as exc:
+            raise _task_http_error(exc) from exc
+        return FileResponse(
+            media,
+            media_type=TASK_MEDIA_TYPES.get(
+                media.suffix.lower(), "application/octet-stream"
+            ),
+        )
 
     return app
 
