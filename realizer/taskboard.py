@@ -1,9 +1,9 @@
 """Read-only task-center view of Agent Film run directories.
 
 This module discovers runs under ``<data root>/agent-film/<run>`` and turns
-their ``report.json`` into list summaries.  It deliberately has no FastAPI
-dependency: the server layer maps these helpers onto routes, while the media
-paths stay relative and are always resolved inside a task's run directory.
+their ``report.json`` into list summaries and detail read models.  It has no
+FastAPI dependency: the server layer maps these helpers onto routes, while
+media paths stay relative and are always resolved inside a task's run directory.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from urllib.parse import quote
 log = logging.getLogger(__name__)
 
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MEDIA_SUFFIXES = {".mp4", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 class TaskError(RuntimeError):
@@ -26,6 +27,10 @@ class TaskError(RuntimeError):
 
 class TaskNotFound(TaskError):
     """The requested task directory or report does not exist."""
+
+
+class MediaError(TaskError):
+    """A requested media path is invalid, missing, or outside its run."""
 
 
 def data_root(data_dir: str | Path, repo_root: Path) -> Path:
@@ -112,6 +117,22 @@ def resolve_asset(
     return None
 
 
+def compat_paths(primary: Path) -> list[Path]:
+    """Return existing conventional playback alternatives next to ``primary``."""
+    primary = Path(primary)
+    if primary.suffix.lower() not in {".mp4", ".webm"}:
+        return []
+    candidates = [
+        primary.with_name(f"{primary.stem}-compat.mp4"),
+        primary.with_suffix(".webm"),
+    ]
+    return [
+        candidate
+        for candidate in candidates
+        if candidate != primary and candidate.is_file()
+    ]
+
+
 def _asset_url(
     run_dir: Path,
     task_id: str,
@@ -119,13 +140,42 @@ def _asset_url(
     repo_root: Path,
 ) -> str | None:
     resolved = resolve_asset(run_dir, recorded, repo_root)
-    if resolved is None:
+    if resolved is None or resolved.suffix.lower() not in MEDIA_SUFFIXES:
         return None
     try:
         relative = resolved.relative_to(run_dir.resolve())
     except ValueError:
         return None
     return media_url(task_id, relative.as_posix())
+
+
+def _sources(
+    run_dir: Path,
+    task_id: str,
+    recorded: str | Path | None,
+    repo_root: Path,
+) -> list[dict[str, str]]:
+    """Serialize an original media source followed by existing compat files."""
+    primary = resolve_asset(run_dir, recorded, repo_root)
+    if primary is None or primary.suffix.lower() not in MEDIA_SUFFIXES:
+        return []
+
+    sources: list[dict[str, str]] = []
+    for path in [primary, *compat_paths(primary)]:
+        resolved = resolve_asset(run_dir, path, repo_root)
+        if resolved is None or resolved.suffix.lower() not in MEDIA_SUFFIXES:
+            continue
+        try:
+            relative = resolved.relative_to(run_dir.resolve()).as_posix()
+        except ValueError:
+            continue
+        sources.append(
+            {
+                "label": "原版" if not sources else "兼容版",
+                "url": media_url(task_id, relative),
+            }
+        )
+    return sources
 
 
 def _shots(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -194,17 +244,38 @@ def _selected_asset(shot: dict[str, Any], key: str) -> str | Path | None:
     return None
 
 
-def _script_text(run_dir: Path, report: dict[str, Any]) -> str:
-    script = report.get("script")
-    if isinstance(script, str) and script.strip():
-        return script
+def _script(run_dir: Path, report: dict[str, Any]) -> tuple[str, str]:
+    """Read the optional script file, falling back to the canonical report."""
     script_path = run_dir / "script.txt"
     if script_path.is_file():
         try:
-            return script_path.read_text(encoding="utf-8")
-        except OSError:
+            return script_path.read_text(encoding="utf-8"), "script.txt"
+        except (OSError, UnicodeError):
             log.warning("failed to read script for task %s", run_dir.name)
-    return ""
+    script = report.get("script")
+    return (script if isinstance(script, str) else ""), "report"
+
+
+def _scene_plan(run_dir: Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Read an optional scene-plan file with report and empty fallbacks."""
+    raw: Any = None
+    plan_path = run_dir / "scene_plan.json"
+    if plan_path.is_file():
+        try:
+            raw = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            log.warning("failed to read scene plan for task %s", run_dir.name)
+    if not isinstance(raw, dict):
+        raw = report.get("scene_plan")
+    plan: dict[str, Any] = {
+        "title": "",
+        "logline": "",
+        "characters": [],
+        "scenes": [],
+    }
+    if isinstance(raw, dict):
+        plan.update(raw)
+    return plan
 
 
 def _score(review: dict[str, Any] | None) -> float | None:
@@ -241,7 +312,10 @@ def _summary(
 
     master = report.get("master")
     master = master if isinstance(master, dict) else {}
-    master_url = _asset_url(run_dir, task_id, master.get("clip_path"), repo_root)
+    master_sources = _sources(
+        run_dir, task_id, master.get("clip_path"), repo_root
+    )
+    master_url = master_sources[0]["url"] if master_sources else None
     cover_url = _asset_url(
         run_dir, task_id, master.get("contact_sheet_path"), repo_root
     )
@@ -252,7 +326,7 @@ def _summary(
             if cover_url is not None:
                 break
 
-    script = _script_text(run_dir, report)
+    script, _script_source = _script(run_dir, report)
     return {
         "id": task_id,
         "title": report.get("title") or task_id,
@@ -265,6 +339,7 @@ def _summary(
         "rejected_count": rejected,
         "average_score": average_score,
         "master_url": master_url,
+        "master_sources": master_sources,
         "cover_url": cover_url,
         "script_excerpt": script.strip()[:180],
     }
@@ -303,3 +378,309 @@ def list_tasks(data_dir: str | Path, repo_root: Path) -> dict[str, Any]:
 
     tasks.sort(key=lambda task: (task["created_at"], task["id"]), reverse=True)
     return {"tasks": tasks, "errors": errors}
+
+
+def _require_run(
+    data_dir: str | Path, repo_root: Path, task_id: str
+) -> Path:
+    try:
+        validate_task_id(task_id)
+    except TaskError as exc:
+        raise TaskNotFound(f"task not found: {task_id!r}") from exc
+    root = task_root(data_dir, repo_root).resolve()
+    run_dir = (root / task_id).resolve()
+    report_path = run_dir / "report.json"
+    if (
+        not _inside(run_dir, root)
+        or not run_dir.is_dir()
+        or not report_path.is_file()
+        or not _inside(report_path.resolve(), run_dir)
+    ):
+        raise TaskNotFound(f"task not found: {task_id}")
+    return run_dir
+
+
+def _read_report(run_dir: Path) -> dict[str, Any]:
+    try:
+        report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TaskError(f"could not read report for task {run_dir.name}") from exc
+    if not isinstance(report, dict):
+        raise TaskError(f"report.json must contain an object for task {run_dir.name}")
+    return report
+
+
+def _prompt_translations(run_dir: Path) -> dict[str, str]:
+    path = run_dir / "video_model_prompts.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        log.warning("failed to read video model prompts for task %s", run_dir.name)
+        return {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("shots"), list):
+        return {}
+    translations: dict[str, str] = {}
+    for shot in payload["shots"]:
+        if not isinstance(shot, dict):
+            continue
+        shot_id = shot.get("shot_id")
+        prompt = shot.get("h3_prompt_zh")
+        if isinstance(shot_id, str) and isinstance(prompt, str) and prompt:
+            translations[shot_id] = prompt
+    return translations
+
+
+def _matching_selected_attempt(shot: dict[str, Any]) -> dict[str, Any] | None:
+    attempts = _attempts(shot)
+    selected = shot.get("selected")
+    selected_number = shot.get("selected_attempt")
+    if selected_number is None and isinstance(selected, dict):
+        selected_number = selected.get("attempt")
+    if selected_number is not None:
+        for attempt in attempts:
+            if attempt.get("attempt") == selected_number:
+                return attempt
+        return None
+    for attempt in attempts:
+        if attempt.get("accepted"):
+            return attempt
+    return None
+
+
+def _shot_review_6frame(shot: dict[str, Any]) -> dict[str, Any] | None:
+    review = shot.get("review_6frame")
+    if isinstance(review, dict):
+        return review
+    selected = shot.get("selected")
+    if isinstance(selected, dict) and isinstance(selected.get("review_6frame"), dict):
+        return selected["review_6frame"]
+    attempt = _matching_selected_attempt(shot)
+    if attempt is not None and isinstance(attempt.get("review_6frame"), dict):
+        return attempt["review_6frame"]
+    return None
+
+
+def _attempt_detail(
+    run_dir: Path,
+    task_id: str,
+    attempt: dict[str, Any],
+    repo_root: Path,
+) -> dict[str, Any]:
+    technical = attempt.get("technical")
+    technical = technical if isinstance(technical, dict) else None
+    review = attempt.get("review")
+    old_review = attempt.get("review_6frame")
+    technical_pass = attempt.get("technical_pass")
+    if technical_pass is None and technical is not None:
+        technical_pass = technical.get("passed")
+    return {
+        "attempt": attempt.get("attempt"),
+        "seed": attempt.get("seed"),
+        "task": attempt.get("task"),
+        "clip_url": _asset_url(run_dir, task_id, attempt.get("clip"), repo_root),
+        "contact_sheet_url": _asset_url(
+            run_dir, task_id, attempt.get("contact_sheet"), repo_root
+        ),
+        "last_frame_url": _asset_url(
+            run_dir, task_id, attempt.get("last_frame"), repo_root
+        ),
+        "sources": _sources(run_dir, task_id, attempt.get("clip"), repo_root),
+        "technical": technical,
+        "technical_pass": technical_pass,
+        "review": review if isinstance(review, dict) else None,
+        "review_6frame": old_review if isinstance(old_review, dict) else None,
+        "accepted": attempt.get("accepted"),
+        "error": attempt.get("error"),
+    }
+
+
+def _selected_detail(
+    run_dir: Path,
+    task_id: str,
+    shot: dict[str, Any],
+    repo_root: Path,
+) -> dict[str, Any] | None:
+    selected = shot.get("selected")
+    selected = selected if isinstance(selected, dict) else {}
+    attempt = _matching_selected_attempt(shot)
+    if not selected and attempt is None:
+        return None
+    merged = dict(attempt or {})
+    merged.update(selected)
+    if not merged.get("last_frame"):
+        merged["last_frame"] = shot.get("last_frame")
+    detail = _attempt_detail(run_dir, task_id, merged, repo_root)
+    detail["review"] = _shot_review(shot)
+    detail["review_6frame"] = _shot_review_6frame(shot)
+    return detail
+
+
+def _master_detail(
+    run_dir: Path, task_id: str, master: Any, repo_root: Path
+) -> dict[str, Any] | None:
+    if not isinstance(master, dict):
+        return None
+    sources = _sources(run_dir, task_id, master.get("clip_path"), repo_root)
+    if not sources:
+        return None
+    duration = master.get("video_duration_s")
+    if duration is None:
+        duration = master.get("duration_s")
+    return {
+        "url": sources[0]["url"],
+        "poster_url": _asset_url(
+            run_dir, task_id, master.get("contact_sheet_path"), repo_root
+        ),
+        "duration_s": duration,
+        "passed": master.get("passed"),
+        "status_note": master.get("status_note") or master.get("review_note"),
+        "sources": sources,
+    }
+
+
+def _plan_detail(
+    run_dir: Path, task_id: str, plan: Any, repo_root: Path
+) -> dict[str, Any]:
+    plan = plan if isinstance(plan, dict) else {}
+    detail = {
+        key: plan[key]
+        for key in (
+            "prompt",
+            "mode",
+            "duration",
+            "rationale",
+            "resolution",
+            "ratio",
+            "hard_cut",
+            "seed",
+        )
+        if key in plan
+    }
+    detail["first_frame"] = _asset_url(
+        run_dir, task_id, plan.get("first_frame"), repo_root
+    )
+    detail["last_frame"] = _asset_url(
+        run_dir, task_id, plan.get("last_frame"), repo_root
+    )
+    return detail
+
+
+def _shot_detail(
+    run_dir: Path,
+    task_id: str,
+    shot: dict[str, Any],
+    index: int,
+    repo_root: Path,
+    translations: dict[str, str],
+) -> dict[str, Any]:
+    plan = shot.get("plan")
+    plan = plan if isinstance(plan, dict) else {}
+    selected_raw = shot.get("selected")
+    selected_raw = selected_raw if isinstance(selected_raw, dict) else {}
+    selected_attempt = _matching_selected_attempt(shot)
+    first_frame = shot.get("first_frame") or plan.get("first_frame")
+    last_frame = (
+        shot.get("last_frame")
+        or selected_raw.get("last_frame")
+        or (selected_attempt or {}).get("last_frame")
+    )
+    duration = shot.get("duration")
+    if duration is None:
+        duration = plan.get("duration")
+    accepted = shot.get("accepted")
+    if not isinstance(accepted, bool):
+        accepted = shot.get("status") == "accepted"
+    prompt_zh = translations.get(shot.get("shot_id"))
+    return {
+        "shot_id": shot.get("shot_id"),
+        "index": index,
+        "scene_index": shot.get("scene_index"),
+        "scene_heading": shot.get("scene_heading"),
+        "beat": shot.get("beat"),
+        "duration": duration,
+        "continuity": shot.get("continuity"),
+        "from_shot": shot.get("from_shot"),
+        "characters": shot.get("characters") or [],
+        "dialogue": shot.get("dialogue") or [],
+        "screen_text": shot.get("screen_text") or [],
+        "shot_design": shot.get("shot_design"),
+        "prompt_brief": shot.get("prompt_brief"),
+        "status": shot.get("status"),
+        "plan": _plan_detail(run_dir, task_id, plan, repo_root),
+        "storyboard_prompt": shot.get("storyboard_prompt"),
+        "prompt_zh": prompt_zh,
+        "prompt_zh_label": "参考译文（未发送）" if prompt_zh else None,
+        "review": _shot_review(shot),
+        "review_6frame": _shot_review_6frame(shot),
+        "accepted": accepted,
+        "selected_attempt": shot.get("selected_attempt"),
+        "attempts": [
+            _attempt_detail(run_dir, task_id, attempt, repo_root)
+            for attempt in _attempts(shot)
+        ],
+        "first_frame_url": _asset_url(run_dir, task_id, first_frame, repo_root),
+        "last_frame_url": _asset_url(run_dir, task_id, last_frame, repo_root),
+        "selected": _selected_detail(run_dir, task_id, shot, repo_root),
+    }
+
+
+def load_task(
+    data_dir: str | Path, repo_root: Path, task_id: str
+) -> dict[str, Any]:
+    """Load one task's full read-only detail model from its canonical report."""
+    run_dir = _require_run(data_dir, repo_root, task_id)
+    report = _read_report(run_dir)
+    try:
+        script, script_source = _script(run_dir, report)
+        translations = _prompt_translations(run_dir)
+        shots = [
+            _shot_detail(run_dir, task_id, shot, index, Path(repo_root), translations)
+            for index, shot in enumerate(_shots(report), start=1)
+        ]
+        master = _master_detail(
+            run_dir, task_id, report.get("master"), Path(repo_root)
+        )
+        scene_plan = _scene_plan(run_dir, report)
+    except (TypeError, ValueError) as exc:
+        raise TaskError(f"invalid report for task {task_id}: {exc}") from exc
+    return {
+        "id": task_id,
+        "title": report.get("title") or task_id,
+        "status": report.get("status") or "unknown",
+        "created_at": _created_at(report),
+        "provider": report.get("provider"),
+        "review_method": report.get("review_method") or "legacy",
+        "script": script,
+        "script_source": script_source,
+        "scene_plan": scene_plan,
+        "master": master,
+        "shots": shots,
+        "prompt_translation_available": any(
+            shot["prompt_zh"] is not None for shot in shots
+        ),
+    }
+
+
+def resolve_media(
+    data_dir: str | Path, repo_root: Path, task_id: str, relative: str
+) -> Path:
+    """Resolve one existing media file strictly inside a task's run directory."""
+    run_dir = _require_run(data_dir, repo_root, task_id)
+    if not isinstance(relative, str) or not relative:
+        raise MediaError("invalid media path")
+    raw = Path(relative.replace("\\", "/"))
+    if raw.is_absolute() or ".." in raw.parts:
+        raise MediaError("media path must be relative and cannot traverse")
+    if raw.suffix.lower() not in MEDIA_SUFFIXES:
+        raise MediaError("media suffix is not allowed")
+    try:
+        resolved = (run_dir / raw).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MediaError("invalid media path") from exc
+    if not _inside(resolved, run_dir):
+        raise MediaError("media path escapes the task run")
+    if not resolved.is_file():
+        raise MediaError("media file does not exist")
+    return resolved

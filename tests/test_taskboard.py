@@ -6,11 +6,16 @@ from pathlib import Path
 import pytest
 
 from realizer.taskboard import (
+    MediaError,
     TaskError,
+    TaskNotFound,
+    compat_paths,
     data_root,
     list_tasks,
+    load_task,
     media_url,
     resolve_asset,
+    resolve_media,
     task_root,
     validate_task_id,
 )
@@ -49,6 +54,108 @@ def write_run(
         json.dumps(report, ensure_ascii=False), encoding="utf-8"
     )
     return run
+
+
+def write_detail_run(root: Path, run_id: str = "run-a") -> Path:
+    """Write one report-shaped shot with real media on disk."""
+    run = write_run(root, run_id)
+    shot_dir = run / "shot-001"
+    shot_dir.mkdir()
+    for name in (
+        "attempt-01.mp4",
+        "attempt-01.jpg",
+        "first.jpg",
+        "selected-last.jpg",
+    ):
+        (shot_dir / name).write_bytes(name.encode("ascii"))
+
+    prefix = f"data/agent-film/{run_id}/shot-001"
+    current_review = {
+        "accepted": True,
+        "score": 87.5,
+        "issues": ["current issue"],
+    }
+    old_review = {
+        "accepted": False,
+        "score": 41,
+        "issues": ["old issue"],
+    }
+    attempt = {
+        "attempt": 1,
+        "seed": 123,
+        "task": "video-task-1",
+        "clip": f"{prefix}/attempt-01.mp4",
+        "contact_sheet": f"{prefix}/attempt-01.jpg",
+        "technical": {"passed": True, "video_duration_s": 8.0},
+        "technical_pass": True,
+        "review": current_review,
+        "review_6frame": old_review,
+        "accepted": True,
+        "error": None,
+    }
+    shot = {
+        "shot_id": "shot_1",
+        "scene_index": 2,
+        "scene_heading": "出租屋·夜",
+        "beat": "A quiet beat",
+        "characters": ["wang_miao"],
+        "dialogue": ["王邈：好。"],
+        "screen_text": ["新工作"],
+        "shot_design": "medium-wide",
+        "prompt_brief": "establish the room",
+        "continuity": "hard_cut",
+        "from_shot": None,
+        "status": "accepted",
+        "plan": {
+            "prompt": "final English video prompt",
+            "mode": "t2v",
+            "duration": 8,
+            "first_frame": f"{prefix}/first.jpg",
+            "last_frame": None,
+            "rationale": "continuity",
+        },
+        "storyboard_prompt": "storyboard prompt",
+        "selected_attempt": 1,
+        "attempts": [attempt],
+        "selected": {
+            "attempt": 1,
+            "seed": 123,
+            "clip": f"{prefix}/attempt-01.mp4",
+            "last_frame": f"{prefix}/selected-last.jpg",
+        },
+        "last_frame": f"{prefix}/selected-last.jpg",
+    }
+
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["shots"] = [shot]
+    report["scene_plan"] = {
+        "title": "Report scene plan",
+        "logline": "report logline",
+        "characters": [{"id": "wang_miao"}],
+        "scenes": [{"heading": "出租屋·夜"}],
+    }
+    report["master"].update(
+        {
+            "video_duration_s": 8.25,
+            "passed": True,
+            "review_note": "master note",
+        }
+    )
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False), encoding="utf-8"
+    )
+    return run
+
+
+def update_report(run: Path, **updates) -> dict:
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report.update(updates)
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False), encoding="utf-8"
+    )
+    return report
 
 
 def test_list_tasks_finds_runs_sorted_newest_first(tmp_path):
@@ -313,3 +420,376 @@ def test_resolve_asset_requires_an_existing_file(tmp_path):
 
     assert resolve_asset(run_dir, "missing.mp4", tmp_path) is None
     assert resolve_asset(run_dir, "sub", tmp_path) is None
+
+
+def test_load_task_serializes_detail_and_selected_assets(tmp_path):
+    write_detail_run(tmp_path)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert {
+        "id",
+        "title",
+        "status",
+        "created_at",
+        "script",
+        "script_source",
+        "scene_plan",
+        "master",
+        "shots",
+        "review_method",
+    } <= detail.keys()
+    assert detail["id"] == "run-a"
+    assert detail["title"] == "Run"
+    assert detail["status"] == "complete"
+    assert detail["created_at"] == 1.0
+    assert detail["provider"] == "omni"
+    assert detail["review_method"] == "video_path"
+    assert detail["script"] == "第一场 夜。"
+    assert detail["script_source"] == "report"
+    assert detail["scene_plan"]["title"] == "Report scene plan"
+
+    master = detail["master"]
+    assert master["url"] == "/api/film-tasks/run-a/media/master.mp4"
+    assert master["poster_url"] == "/api/film-tasks/run-a/media/master.jpg"
+    assert master["duration_s"] == 8.25
+    assert master["passed"] is True
+    assert master["status_note"] == "master note"
+    assert master["sources"] == [
+        {"label": "原版", "url": "/api/film-tasks/run-a/media/master.mp4"}
+    ]
+
+    assert len(detail["shots"]) == 1
+    shot = detail["shots"][0]
+    assert shot["shot_id"] == "shot_1"
+    assert shot["index"] == 1
+    assert shot["scene_index"] == 2
+    assert shot["scene_heading"] == "出租屋·夜"
+    assert shot["duration"] == 8
+    assert shot["plan"]["prompt"] == "final English video prompt"
+    assert shot["plan"]["first_frame"] == (
+        "/api/film-tasks/run-a/media/shot-001/first.jpg"
+    )
+    assert shot["plan"]["last_frame"] is None
+    assert shot["storyboard_prompt"] == "storyboard prompt"
+    assert shot["review"] == {
+        "accepted": True,
+        "score": 87.5,
+        "issues": ["current issue"],
+    }
+    assert shot["review_6frame"] == {
+        "accepted": False,
+        "score": 41,
+        "issues": ["old issue"],
+    }
+    assert shot["accepted"] is True
+    assert shot["selected_attempt"] == 1
+    assert shot["first_frame_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/first.jpg"
+    )
+    assert shot["last_frame_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/selected-last.jpg"
+    )
+
+    selected = shot["selected"]
+    assert selected["clip_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/attempt-01.mp4"
+    )
+    assert selected["contact_sheet_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/attempt-01.jpg"
+    )
+    assert selected["last_frame_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/selected-last.jpg"
+    )
+    assert selected["review"]["issues"] == ["current issue"]
+    assert selected["sources"] == [
+        {
+            "label": "原版",
+            "url": "/api/film-tasks/run-a/media/shot-001/attempt-01.mp4",
+        }
+    ]
+
+    attempt = shot["attempts"][0]
+    assert attempt["attempt"] == 1
+    assert attempt["seed"] == 123
+    assert attempt["task"] == "video-task-1"
+    assert attempt["clip_url"] == selected["clip_url"]
+    assert attempt["contact_sheet_url"] == selected["contact_sheet_url"]
+    assert attempt["technical"] == {"passed": True, "video_duration_s": 8.0}
+    assert attempt["technical_pass"] is True
+    assert attempt["review"]["score"] == 87.5
+    assert attempt["review_6frame"]["score"] == 41
+    assert attempt["accepted"] is True
+    assert attempt["error"] is None
+    assert attempt["sources"] == selected["sources"]
+
+
+def test_load_task_prefers_script_and_scene_plan_files(tmp_path):
+    run = write_detail_run(tmp_path)
+    (run / "script.txt").write_text("script.txt contents", encoding="utf-8")
+    file_scene_plan = {
+        "title": "File scene plan",
+        "logline": "file logline",
+        "characters": [],
+        "scenes": [],
+    }
+    (run / "scene_plan.json").write_text(
+        json.dumps(file_scene_plan), encoding="utf-8"
+    )
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["script"] == "script.txt contents"
+    assert detail["script_source"] == "script.txt"
+    assert detail["scene_plan"] == file_scene_plan
+
+
+def test_load_task_optional_files_fall_back_to_report(tmp_path):
+    write_run(tmp_path, "run-a", master=False)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["script"] == "第一场 夜。"
+    assert detail["script_source"] == "report"
+    assert detail["scene_plan"] == {
+        "title": "",
+        "logline": "",
+        "characters": [],
+        "scenes": [],
+    }
+    assert detail["master"] is None
+
+
+def test_load_task_missing_script_and_scene_plan_have_empty_defaults(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report.pop("script")
+    report["scene_plan"] = {
+        "title": "Report scene plan",
+        "logline": "report logline",
+        "characters": [{"id": "report-character"}],
+        "scenes": [{"heading": "report scene"}],
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    fallback = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert fallback["script"] == ""
+    assert fallback["scene_plan"]["title"] == "Report scene plan"
+
+    report.pop("scene_plan")
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    empty = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert empty["script"] == ""
+    assert empty["scene_plan"] == {
+        "title": "",
+        "logline": "",
+        "characters": [],
+        "scenes": [],
+    }
+
+
+def test_load_task_legacy_review_is_current_and_ignores_sidecars(tmp_path):
+    run = write_detail_run(tmp_path)
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report.pop("review_method")
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    sidecar_review = {"accepted": False, "score": 1, "issues": ["sidecar issue"]}
+    (run / "video_path_reviews.json").write_text(
+        json.dumps({"shot_1": sidecar_review}), encoding="utf-8"
+    )
+    (run / "report_6frame.json").write_text(
+        json.dumps({"shots": [{"review": sidecar_review}]}), encoding="utf-8"
+    )
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["review_method"] == "legacy"
+    shot = detail["shots"][0]
+    assert shot["review"] == {
+        "accepted": True,
+        "score": 87.5,
+        "issues": ["current issue"],
+    }
+    assert shot["selected"]["review"] == shot["review"]
+    assert shot["attempts"][0]["review"] == shot["review"]
+    assert shot["review_6frame"]["issues"] == ["old issue"]
+
+
+def test_load_task_resolves_copied_stale_paths_without_using_cwd(
+    tmp_path, monkeypatch
+):
+    run = write_detail_run(tmp_path, "new-run")
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["master"]["clip_path"] = (
+        "/home/buildhost/realizer/data/agent-film/old-run/master.mp4"
+    )
+    attempt = report["shots"][0]["attempts"][0]
+    attempt["clip"] = "data/agent-film/old-run/shot-001/attempt-01.mp4"
+    attempt["contact_sheet"] = (
+        "/home/buildhost/realizer/data/agent-film/old-run/shot-001/attempt-01.jpg"
+    )
+    report["shots"][0]["selected"]["clip"] = attempt["clip"]
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"outside")
+    report["shots"][0]["selected"]["last_frame"] = str(outside)
+    report["shots"][0]["last_frame"] = str(outside)
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    detail = load_task("data", tmp_path, "new-run")
+
+    assert detail["master"]["url"] == "/api/film-tasks/new-run/media/master.mp4"
+    shot = detail["shots"][0]
+    assert shot["attempts"][0]["clip_url"] == (
+        "/api/film-tasks/new-run/media/shot-001/attempt-01.mp4"
+    )
+    assert shot["selected"]["contact_sheet_url"] == (
+        "/api/film-tasks/new-run/media/shot-001/attempt-01.jpg"
+    )
+    assert shot["selected"]["last_frame_url"] is None
+    assert shot["last_frame_url"] is None
+
+
+def test_compat_paths_and_sources_keep_original_first(tmp_path):
+    run = write_detail_run(tmp_path)
+    clip = run / "shot-001" / "attempt-01.mp4"
+    compat = run / "shot-001" / "attempt-01-compat.mp4"
+    webm = run / "shot-001" / "attempt-01.webm"
+    master_compat = run / "master-compat.mp4"
+    for path in (compat, webm, master_compat):
+        path.write_bytes(b"compat")
+
+    assert compat_paths(clip) == [compat, webm]
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+    assert detail["master"]["sources"] == [
+        {"label": "原版", "url": "/api/film-tasks/run-a/media/master.mp4"},
+        {
+            "label": "兼容版",
+            "url": "/api/film-tasks/run-a/media/master-compat.mp4",
+        },
+    ]
+    expected_shot_sources = [
+        {
+            "label": "原版",
+            "url": "/api/film-tasks/run-a/media/shot-001/attempt-01.mp4",
+        },
+        {
+            "label": "兼容版",
+            "url": "/api/film-tasks/run-a/media/shot-001/attempt-01-compat.mp4",
+        },
+        {
+            "label": "兼容版",
+            "url": "/api/film-tasks/run-a/media/shot-001/attempt-01.webm",
+        },
+    ]
+    assert detail["shots"][0]["selected"]["sources"] == expected_shot_sources
+    assert detail["shots"][0]["attempts"][0]["sources"] == expected_shot_sources
+
+
+def test_list_tasks_master_sources_include_compat_after_original(tmp_path):
+    run = write_run(tmp_path, "run-a")
+    (run / "master-compat.mp4").write_bytes(b"compat")
+
+    task = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+
+    assert task["master_sources"] == [
+        {"label": "原版", "url": "/api/film-tasks/run-a/media/master.mp4"},
+        {
+            "label": "兼容版",
+            "url": "/api/film-tasks/run-a/media/master-compat.mp4",
+        },
+    ]
+
+
+def test_load_task_maps_reference_only_chinese_prompt(tmp_path):
+    run = write_detail_run(tmp_path)
+    (run / "video_model_prompts.json").write_text(
+        json.dumps(
+            {"shots": [{"shot_id": "shot_1", "h3_prompt_zh": "中文参考提示词"}]}
+        ),
+        encoding="utf-8",
+    )
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["shots"][0]["prompt_zh"] == "中文参考提示词"
+    assert detail["shots"][0]["prompt_zh_label"] == "参考译文（未发送）"
+    assert detail["prompt_translation_available"] is True
+
+
+def test_load_task_missing_chinese_prompt_file_leaves_reference_none(tmp_path):
+    write_detail_run(tmp_path)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["shots"][0]["prompt_zh"] is None
+    assert detail["shots"][0]["prompt_zh_label"] is None
+    assert detail["prompt_translation_available"] is False
+
+
+@pytest.mark.parametrize("task_id", ["missing", ".", "../outside", "bad name"])
+def test_load_task_invalid_or_missing_id_raises_task_not_found(tmp_path, task_id):
+    with pytest.raises(TaskNotFound):
+        load_task(tmp_path / "data", tmp_path, task_id)
+
+
+def test_load_task_malformed_report_raises_task_error(tmp_path):
+    run = write_run(tmp_path, "run-a")
+    (run / "report.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(TaskError):
+        load_task(tmp_path / "data", tmp_path, "run-a")
+
+
+@pytest.mark.parametrize(
+    "suffix", [".mp4", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".gif"]
+)
+def test_resolve_media_serves_allowed_file_suffixes(tmp_path, suffix):
+    run = write_run(tmp_path, "run-a")
+    media = run / f"asset{suffix}"
+    media.write_bytes(b"media")
+
+    resolved = resolve_media(tmp_path / "data", tmp_path, "run-a", media.name)
+
+    assert resolved == media.resolve()
+    assert resolved.read_bytes() == b"media"
+
+
+@pytest.mark.parametrize("relative", ["../outside.mp4", "report.json", "missing.mp4"])
+def test_resolve_media_rejects_traversal_disallowed_suffix_and_missing_file(
+    tmp_path, relative
+):
+    write_run(tmp_path, "run-a")
+
+    with pytest.raises(MediaError):
+        resolve_media(tmp_path / "data", tmp_path, "run-a", relative)
+
+
+def test_resolve_media_rejects_absolute_path(tmp_path):
+    write_run(tmp_path, "run-a")
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+
+    with pytest.raises(MediaError):
+        resolve_media(tmp_path / "data", tmp_path, "run-a", str(outside))
+
+
+def test_resolve_media_rejects_symlink_outside_run(tmp_path):
+    run = write_run(tmp_path, "run-a")
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+    (run / "escape.mp4").symlink_to(outside)
+
+    with pytest.raises(MediaError):
+        resolve_media(tmp_path / "data", tmp_path, "run-a", "escape.mp4")
+
+
+def test_resolve_media_missing_task_raises_task_not_found(tmp_path):
+    with pytest.raises(TaskNotFound):
+        resolve_media(tmp_path / "data", tmp_path, "missing", "master.mp4")
