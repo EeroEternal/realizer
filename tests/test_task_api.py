@@ -153,6 +153,16 @@ def test_task_pages_serve_the_task_center_shell(client: TestClient, tmp_path: Pa
         assert 'id="app"' in response.text
 
 
+def test_task_center_static_assets_are_served(client: TestClient):
+    for path, content_type in (
+        ("/tasks.css", "text/css"),
+        ("/tasks.js", "text/javascript"),
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers["content-type"].startswith(content_type)
+
+
 def test_list_endpoint_returns_the_run_summary(client: TestClient, tmp_path: Path):
     write_run(tmp_path)
 

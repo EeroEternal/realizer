@@ -191,6 +191,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def task_center() -> FileResponse:
         return FileResponse(WEB_DIR / "tasks.html")
 
+    @app.get("/tasks.css")
+    async def task_center_css() -> FileResponse:
+        return FileResponse(WEB_DIR / "tasks.css", media_type="text/css")
+
+    @app.get("/tasks.js")
+    async def task_center_js() -> FileResponse:
+        return FileResponse(WEB_DIR / "tasks.js", media_type="text/javascript")
+
     @app.get("/tasks/{task_id}")
     async def task_center_detail(task_id: str) -> FileResponse:
         return FileResponse(WEB_DIR / "tasks.html")
