@@ -128,6 +128,34 @@ def _asset_url(
     return media_url(task_id, relative.as_posix())
 
 
+def _shots(report: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = report.get("shots")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("report.json shots must be a list")
+    shots = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("report.json shots[] must be objects")
+        shots.append(item)
+    return shots
+
+
+def _attempts(shot: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = shot.get("attempts")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("shot attempts must be a list")
+    attempts = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("shot attempts[] must be objects")
+        attempts.append(item)
+    return attempts
+
+
 def _shot_review(shot: dict[str, Any]) -> dict[str, Any] | None:
     review = shot.get("review")
     if isinstance(review, dict):
@@ -135,13 +163,14 @@ def _shot_review(shot: dict[str, Any]) -> dict[str, Any] | None:
     selected = shot.get("selected")
     if isinstance(selected, dict) and isinstance(selected.get("review"), dict):
         return selected["review"]
-    attempts = [item for item in shot.get("attempts") or [] if isinstance(item, dict)]
+    attempts = _attempts(shot)
     selected_attempt = shot.get("selected_attempt")
     if selected_attempt is not None:
         for attempt in attempts:
             if attempt.get("attempt") == selected_attempt:
-                if isinstance(attempt.get("review"), dict):
-                    return attempt["review"]
+                review = attempt.get("review")
+                return review if isinstance(review, dict) else None
+        return None
     for attempt in reversed(attempts):
         if isinstance(attempt.get("review"), dict):
             return attempt["review"]
@@ -152,12 +181,13 @@ def _selected_asset(shot: dict[str, Any], key: str) -> str | Path | None:
     selected = shot.get("selected")
     if isinstance(selected, dict) and selected.get(key):
         return selected[key]
-    attempts = [item for item in shot.get("attempts") or [] if isinstance(item, dict)]
+    attempts = _attempts(shot)
     selected_attempt = shot.get("selected_attempt")
     if selected_attempt is not None:
         for attempt in attempts:
-            if attempt.get("attempt") == selected_attempt and attempt.get(key):
-                return attempt[key]
+            if attempt.get("attempt") == selected_attempt:
+                return attempt.get(key) or None
+        return None
     for attempt in attempts:
         if attempt.get("accepted") and attempt.get(key):
             return attempt[key]
@@ -199,12 +229,7 @@ def _created_at(report: dict[str, Any]) -> float:
 def _summary(
     run_dir: Path, task_id: str, report: dict[str, Any], repo_root: Path
 ) -> dict[str, Any]:
-    raw_shots = report.get("shots")
-    shots = (
-        [item for item in raw_shots if isinstance(item, dict)]
-        if isinstance(raw_shots, list)
-        else []
-    )
+    shots = _shots(report)
     accepted = sum(1 for shot in shots if shot.get("status") == "accepted")
     rejected = sum(1 for shot in shots if shot.get("status") in {"rejected", "failed"})
     scores = [
@@ -212,7 +237,7 @@ def _summary(
         for score in (_score(_shot_review(shot)) for shot in shots)
         if score is not None
     ]
-    average_score = round(sum(scores) / len(scores), 1) if scores else None
+    average_score = sum(scores) / len(scores) if scores else None
 
     master = report.get("master")
     master = master if isinstance(master, dict) else {}
@@ -235,7 +260,7 @@ def _summary(
         "created_at": _created_at(report),
         "provider": report.get("provider"),
         "review_method": report.get("review_method") or "legacy",
-        "shot_count": len(raw_shots) if isinstance(raw_shots, list) else 0,
+        "shot_count": len(shots),
         "accepted_count": accepted,
         "rejected_count": rejected,
         "average_score": average_score,
@@ -267,11 +292,14 @@ def list_tasks(data_dir: str | Path, repo_root: Path) -> dict[str, Any]:
             report = json.loads(report_path.read_text(encoding="utf-8"))
             if not isinstance(report, dict):
                 raise ValueError("report.json must contain a JSON object")
-        except (OSError, ValueError) as exc:
-            log.warning("skipping task %s: %s", task_id, exc)
+            summary = _summary(run_dir, task_id, report, repo)
+        except Exception as exc:
+            log.warning(
+                "skipping task %s: %s: %s", task_id, type(exc).__name__, exc
+            )
             errors.append({"id": task_id, "error": f"{type(exc).__name__}: {exc}"})
             continue
-        tasks.append(_summary(run_dir, task_id, report, repo))
+        tasks.append(summary)
 
     tasks.sort(key=lambda task: (task["created_at"], task["id"]), reverse=True)
     return {"tasks": tasks, "errors": errors}

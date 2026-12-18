@@ -90,6 +90,20 @@ def test_list_tasks_counts_shots_and_averages_review_scores(tmp_path):
     assert task["average_score"] == 70.0
 
 
+def test_list_tasks_average_score_is_unrounded_arithmetic_mean(tmp_path):
+    shots = [
+        {"shot_id": "shot_1", "status": "accepted", "review": {"score": 1}},
+        {"shot_id": "shot_2", "status": "accepted", "review": {"score": 2}},
+        {"shot_id": "shot_3", "status": "accepted", "review": {"score": 2}},
+        {"shot_id": "shot_4", "status": "accepted", "review": {"score": 2}},
+    ]
+    write_run(tmp_path, "run-a", shots=shots)
+
+    task = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+
+    assert task["average_score"] == 1.75
+
+
 def test_list_tasks_uses_selected_attempt_review_when_shot_has_none(tmp_path):
     shots = [
         {
@@ -107,6 +121,25 @@ def test_list_tasks_uses_selected_attempt_review_when_shot_has_none(tmp_path):
     task = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
 
     assert task["average_score"] == 90.0
+
+
+def test_list_tasks_does_not_borrow_review_from_unselected_attempt(tmp_path):
+    shots = [
+        {
+            "shot_id": "shot_1",
+            "status": "accepted",
+            "selected_attempt": 2,
+            "attempts": [
+                {"attempt": 1, "review": {"score": 95}},
+                {"attempt": 2, "review": None},
+            ],
+        }
+    ]
+    write_run(tmp_path, "run-a", shots=shots)
+
+    task = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+
+    assert task["average_score"] is None
 
 
 def test_list_tasks_missing_master_yields_null_urls(tmp_path):
@@ -161,6 +194,33 @@ def test_list_tasks_skips_missing_and_malformed_reports(tmp_path):
     assert [task["id"] for task in result["tasks"]] == ["valid"]
     assert result["errors"]
     assert result["errors"][0]["id"] == "broken"
+
+
+def test_list_tasks_records_invalid_task_id_and_keeps_valid_runs(tmp_path):
+    write_run(tmp_path, "valid", title="Valid")
+    write_run(tmp_path, "bad name", title="Bad")
+
+    result = list_tasks(tmp_path / "data", tmp_path)
+
+    assert [task["id"] for task in result["tasks"]] == ["valid"]
+    assert [error["id"] for error in result["errors"]] == ["bad name"]
+    assert "TaskError" in result["errors"][0]["error"]
+
+
+def test_list_tasks_records_malformed_shapes_and_keeps_valid_runs(tmp_path):
+    write_run(tmp_path, "valid", title="Valid")
+    write_run(
+        tmp_path,
+        "broken",
+        title="Broken",
+        shots=[{"shot_id": "shot_1", "status": "accepted", "attempts": 1}],
+    )
+
+    result = list_tasks(tmp_path / "data", tmp_path)
+
+    assert [task["id"] for task in result["tasks"]] == ["valid"]
+    assert [error["id"] for error in result["errors"]] == ["broken"]
+    assert "ValueError" in result["errors"][0]["error"]
 
 
 def test_list_tasks_resolves_relative_data_dir_against_repo_root(
