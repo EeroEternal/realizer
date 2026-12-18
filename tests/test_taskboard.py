@@ -793,3 +793,92 @@ def test_resolve_media_rejects_symlink_outside_run(tmp_path):
 def test_resolve_media_missing_task_raises_task_not_found(tmp_path):
     with pytest.raises(TaskNotFound):
         resolve_media(tmp_path / "data", tmp_path, "missing", "master.mp4")
+
+
+def test_resolve_media_rejects_allowed_symlink_to_disallowed_target(tmp_path):
+    run = write_run(tmp_path, "run-a")
+    (run / "alias.mp4").symlink_to(run / "report.json")
+
+    with pytest.raises(MediaError):
+        resolve_media(tmp_path / "data", tmp_path, "run-a", "alias.mp4")
+
+
+def test_load_task_master_metadata_survives_missing_clip(tmp_path):
+    run = write_detail_run(tmp_path)
+    report = update_report(run)
+    report["master"]["clip_path"] = "missing.mp4"
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    master = load_task(tmp_path / "data", tmp_path, "run-a")["master"]
+
+    assert master == {
+        "url": None,
+        "poster_url": "/api/film-tasks/run-a/media/master.jpg",
+        "duration_s": 8.25,
+        "passed": True,
+        "status_note": "master note",
+        "sources": [],
+    }
+
+
+def test_load_task_master_metadata_survives_outside_clip(tmp_path):
+    run = write_detail_run(tmp_path)
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+    report = update_report(run)
+    report["master"]["clip_path"] = str(outside)
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    master = load_task(tmp_path / "data", tmp_path, "run-a")["master"]
+
+    assert master["url"] is None
+    assert master["sources"] == []
+    assert master["poster_url"] == "/api/film-tasks/run-a/media/master.jpg"
+    assert master["duration_s"] == 8.25
+    assert master["passed"] is True
+    assert master["status_note"] == "master note"
+
+
+def test_load_task_selected_attempt_field_aligns_assets_and_reviews(tmp_path):
+    run = write_detail_run(tmp_path)
+    shot_dir = run / "shot-001"
+    (shot_dir / "attempt-02.mp4").write_bytes(b"mp4-2")
+    (shot_dir / "attempt-02.jpg").write_bytes(b"jpg-2")
+    report = update_report(run)
+    shot = report["shots"][0]
+    shot.pop("selected_attempt")
+    assert shot["selected"]["attempt"] == 1
+    shot["attempts"].append(
+        {
+            "attempt": 2,
+            "seed": 456,
+            "task": "video-task-2",
+            "clip": "data/agent-film/run-a/shot-001/attempt-02.mp4",
+            "contact_sheet": "data/agent-film/run-a/shot-001/attempt-02.jpg",
+            "review": {
+                "accepted": False,
+                "score": 12,
+                "issues": ["unselected attempt review"],
+            },
+            "accepted": False,
+        }
+    )
+    (run / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    selected_shot = detail["shots"][0]
+    assert selected_shot["selected"]["clip_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/attempt-01.mp4"
+    )
+    assert selected_shot["selected"]["contact_sheet_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/attempt-01.jpg"
+    )
+    assert selected_shot["review"] == {
+        "accepted": True,
+        "score": 87.5,
+        "issues": ["current issue"],
+    }
+    assert selected_shot["selected"]["review"] == selected_shot["review"]
+    summary = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+    assert summary["average_score"] == 87.5

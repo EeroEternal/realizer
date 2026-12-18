@@ -214,12 +214,14 @@ def _shot_review(shot: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(selected, dict) and isinstance(selected.get("review"), dict):
         return selected["review"]
     attempts = _attempts(shot)
-    selected_attempt = shot.get("selected_attempt")
-    if selected_attempt is not None:
-        for attempt in attempts:
-            if attempt.get("attempt") == selected_attempt:
-                review = attempt.get("review")
-                return review if isinstance(review, dict) else None
+    has_selected_attempt = shot.get("selected_attempt") is not None or (
+        isinstance(selected, dict) and selected.get("attempt") is not None
+    )
+    attempt = _matching_selected_attempt(shot)
+    if attempt is not None:
+        review = attempt.get("review")
+        return review if isinstance(review, dict) else None
+    if has_selected_attempt:
         return None
     for attempt in reversed(attempts):
         if isinstance(attempt.get("review"), dict):
@@ -520,16 +522,14 @@ def _selected_detail(
 def _master_detail(
     run_dir: Path, task_id: str, master: Any, repo_root: Path
 ) -> dict[str, Any] | None:
-    if not isinstance(master, dict):
+    if not isinstance(master, dict) or not master:
         return None
     sources = _sources(run_dir, task_id, master.get("clip_path"), repo_root)
-    if not sources:
-        return None
     duration = master.get("video_duration_s")
     if duration is None:
         duration = master.get("duration_s")
     return {
-        "url": sources[0]["url"],
+        "url": sources[0]["url"] if sources else None,
         "poster_url": _asset_url(
             run_dir, task_id, master.get("contact_sheet_path"), repo_root
         ),
@@ -681,6 +681,8 @@ def resolve_media(
         raise MediaError("invalid media path") from exc
     if not _inside(resolved, run_dir):
         raise MediaError("media path escapes the task run")
+    if resolved.suffix.lower() not in MEDIA_SUFFIXES:
+        raise MediaError("resolved media suffix is not allowed")
     if not resolved.is_file():
         raise MediaError("media file does not exist")
     return resolved
