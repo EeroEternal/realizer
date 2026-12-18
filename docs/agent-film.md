@@ -113,6 +113,8 @@ cd /home/dlb/realizer
 
 Web 服务的 `/tasks` 以只读方式列出 Agent Film 运行。任务详情展示完整剧本、分页镜头设计、视频提示词、生成结果和 Agent 调用记录；浏览已有运行无需启动 H3。
 
+Agent 调用仅来自运行目录中可选的 `agent_transcript.json`，不会自动补录。该记录可能早于后续 `video_path` 复核并缺少后续复核调用；当前评审以 `report.json` 和“生成结果”页为准。
+
 ## 限制
 
 - Agent 直接拿到视频路径，不再通过 `--file` 附件传视频；它可以用 shell/ffmpeg 自行抽取任意密度的帧检查完整视频。它仍不能听音频，对白内容需要 ASR；屏幕小字需要后期文字 overlay；这两项尚未纳入自动验收。

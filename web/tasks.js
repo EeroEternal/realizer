@@ -21,6 +21,7 @@ let currentDetail = null;
 let currentDetailId = "";
 let pageSize = 3;
 let loading = false;
+let callsRequestGeneration = 0;
 
 function makeElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -137,7 +138,7 @@ function createTaskCard(task) {
   const rejected = countValue(task.rejected_count);
   const total = countValue(task.shot_count);
   let shots = `${accepted} / ${total} 已接受`;
-  if (rejected > 0) shots += ` · ${rejected} 个未通过`;
+  if (rejected > 0) shots += ` · ${rejected} 个未通过/失败`;
 
   const stats = makeElement("dl", "task-stats");
   stats.append(
@@ -397,11 +398,13 @@ function navigateDetail(tab, page) {
   params.set("tab", tab);
   if (tab === "shots") {
     params.set("page", String(page));
+    params.set("page_size", String(pageSize));
   } else {
     params.delete("page");
+    params.delete("page_size");
   }
   url.search = params.toString();
-  history.pushState({ tab, page }, "", url);
+  history.pushState({ tab, page, pageSize }, "", url);
   renderDetailFromUrl();
 }
 
@@ -419,27 +422,35 @@ function renderDetailFromUrl() {
   const requestedTab = params.get("tab");
   const tab = detailTabs.some((entry) => entry.id === requestedTab) ? requestedTab : "overview";
   const shots = validShots(currentDetail);
-  const totalPages = Math.max(1, Math.ceil(shots.length / pageSize));
+  let totalPages = 1;
   let page = 1;
   let shouldCanonicalize = requestedTab !== null && requestedTab !== tab;
 
   if (requestedTab !== null && requestedTab !== tab) params.set("tab", tab);
   if (tab === "shots") {
+    const requestedPageSize = params.get("page_size");
+    pageSize = requestedPageSize === "6" ? 6 : 3;
+    if (requestedPageSize !== String(pageSize)) {
+      params.set("page_size", String(pageSize));
+      shouldCanonicalize = true;
+    }
+    totalPages = Math.max(1, Math.ceil(shots.length / pageSize));
     const requestedPage = params.get("page");
     page = clampShotPage(requestedPage, totalPages);
     if (requestedPage !== String(page)) {
       params.set("page", String(page));
       shouldCanonicalize = true;
     }
-  } else if (params.has("page")) {
+  } else if (params.has("page") || params.has("page_size")) {
     params.delete("page");
+    params.delete("page_size");
     shouldCanonicalize = true;
   }
 
   if (shouldCanonicalize) {
     const url = new URL(window.location.href);
     url.search = params.toString();
-    history.replaceState({ tab, page }, "", url);
+    history.replaceState({ tab, page, pageSize }, "", url);
   }
 
   for (const entry of detailTabs) {
@@ -452,6 +463,7 @@ function renderDetailFromUrl() {
   }
 
   const activePanel = detailPanels.get(tab);
+  if (tab !== "calls") callsRequestGeneration += 1;
   if (tab === "overview") {
     renderOverview(currentDetail, activePanel);
   } else if (tab === "shots") {
@@ -489,7 +501,14 @@ function formatDuration(value) {
   return duration === null ? asText(value) : `${duration} 秒`;
 }
 
+function metadataEntries(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry) => typeof entry === "string"
+    || (entry && typeof entry === "object" && !Array.isArray(entry)));
+}
+
 function renderCharacterCards(container, characters) {
+  characters = metadataEntries(characters);
   if (characters.length === 0) {
     container.append(makeElement("p", "detail-empty", "暂无角色信息。"));
     return;
@@ -519,6 +538,7 @@ function renderCharacterCards(container, characters) {
 }
 
 function renderSceneCards(container, scenes) {
+  scenes = metadataEntries(scenes);
   if (scenes.length === 0) {
     container.append(makeElement("p", "detail-empty", "暂无场景信息。"));
     return;
@@ -955,9 +975,19 @@ function reviewIssues(review) {
   }).filter(Boolean);
 }
 
-function createIssuesBlock(title, review, emptyMessage) {
+function createIssuesBlock(title, review, emptyMessage, badgeText = "") {
   const block = makeElement("section", "review-block");
-  block.append(makeElement("h4", "", title));
+  const heading = makeElement("h4", "", title);
+  if (badgeText) {
+    const headingRow = makeElement("div", "review-block-heading");
+    headingRow.append(
+      heading,
+      makeElement("span", "status-badge legacy-review-badge", badgeText),
+    );
+    block.append(headingRow);
+  } else {
+    block.append(heading);
+  }
   const issues = reviewIssues(review);
   if (issues.length === 0) {
     block.append(makeElement("p", "review-empty", emptyMessage));
@@ -1027,22 +1057,32 @@ function createAttemptRow(attempt, index, selectedAttempt) {
   return row;
 }
 
-function createShotResultCard(shot, index) {
+function createShotResultCard(shot, index, reviewMethod = "") {
   const shotId = asText(shot.shot_id, `镜头 ${index + 1}`);
   const status = asText(shot.status, "unknown");
-  const rejected = shot.status === "rejected" || shot.accepted === false;
-  const card = makeElement("article", `shot-result-card${rejected ? " is-rejected" : ""}`);
+  const failed = status === "failed";
+  const rejected = !failed && (status === "rejected" || shot.accepted === false);
+  const hasAttempts = Array.isArray(shot.attempts) && shot.attempts.some(
+    (attempt) => reviewRecord(attempt),
+  );
+  const pending = !failed && !rejected && shot.accepted !== true
+    && (["planning", "running"].includes(status) || !hasAttempts);
+  const stateClass = rejected ? " is-rejected" : (failed ? " is-failed" : "");
+  const card = makeElement("article", `shot-result-card${stateClass}`);
   const headingId = `result-shot-heading-${index + 1}`;
   card.setAttribute("aria-labelledby", headingId);
   const heading = makeElement("h3", "", shotId);
   heading.id = headingId;
-  const badgeText = rejected && !status.includes("未通过") ? `${status} · 未通过` : status;
+  let badgeText = status;
+  if (rejected && !status.includes("未通过")) badgeText = `${status} · 未通过`;
+  if (failed && !status.includes("失败")) badgeText = `${status} · 生成失败`;
+  if (pending) badgeText = `${status} · 待评审`;
   const header = makeElement("header", "shot-card-header");
   header.append(
     heading,
     makeElement(
       "span",
-      `status-badge ${rejected ? "is-danger" : statusTone(status)}`,
+      `status-badge ${rejected || failed ? "is-danger" : statusTone(status)}`,
       badgeText,
     ),
   );
@@ -1055,6 +1095,18 @@ function createShotResultCard(shot, index) {
       "div",
       "shot-rejected-warning",
       "该镜头未通过当前评审，所选结果可能需要重新生成。",
+    ));
+  } else if (failed) {
+    card.append(makeElement(
+      "div",
+      "shot-failed-warning",
+      "该镜头生成或技术检查失败；这不代表当前评审未通过。",
+    ));
+  } else if (pending) {
+    card.append(makeElement(
+      "div",
+      "shot-pending-warning",
+      "该镜头仍在规划、生成或尚无生成尝试，尚无当前评审结论。",
     ));
   }
 
@@ -1106,6 +1158,7 @@ function createShotResultCard(shot, index) {
     "当前评审问题",
     currentReview,
     currentReview ? "当前评审未记录问题。" : "暂无当前评审。",
+    currentReview && reviewMethod === "legacy" ? "legacy · 未标记评审方法" : "",
   ));
 
   const oldReview = reviewRecord(shot.review_6frame);
@@ -1154,6 +1207,15 @@ function renderResults(detail, panel) {
     ));
   }
 
+  const master = reviewRecord(detail.master);
+  if (master?.passed === false) {
+    fragment.append(makeElement(
+      "div",
+      "detail-warning master-result-warning master-check-warning",
+      "成片检查未通过；请结合成片状态说明与镜头结果检查交付内容。",
+    ));
+  }
+
   const masterSection = makeElement("section", "results-master-section");
   masterSection.append(makeElement("h3", "detail-section-title", "成片结果"));
   renderMaster(masterSection, detail.master, asText(detail.title, currentDetailId));
@@ -1164,7 +1226,10 @@ function renderResults(detail, panel) {
     fragment.append(makeElement("p", "detail-empty", "暂无镜头生成结果。"));
   } else {
     const list = makeElement("div", "shot-result-list");
-    shots.forEach((shot, index) => list.append(createShotResultCard(shot, index)));
+    const reviewMethod = asText(detail.review_method, "legacy");
+    shots.forEach((shot, index) => list.append(
+      createShotResultCard(shot, index, reviewMethod),
+    ));
     fragment.append(list);
   }
   panel.replaceChildren(fragment);
@@ -1248,7 +1313,7 @@ function renderCallDetail(body, call) {
 function createCallRow(summary, taskId) {
   if (!summary || typeof summary !== "object" || Array.isArray(summary)
       || !Number.isInteger(summary.index) || summary.index <= 0) {
-    throw new Error("调用摘要格式不正确。");
+    return null;
   }
   const index = summary.index;
   const row = makeElement("details", "prompt-shot call-row");
@@ -1311,6 +1376,7 @@ function createCallRow(summary, taskId) {
 
 async function renderCalls(detail, panel) {
   const taskId = currentDetailId;
+  const requestGeneration = ++callsRequestGeneration;
   panel.setAttribute("aria-busy", "true");
   const loadingState = makeElement("div", "state state--loading");
   loadingState.setAttribute("role", "status");
@@ -1322,7 +1388,8 @@ async function renderCalls(detail, panel) {
 
   try {
     const payload = await fetchCallJson(`/api/film-tasks/${encodeURIComponent(taskId)}/calls`);
-    if (currentDetail !== detail || currentDetailId !== taskId) return;
+    if (requestGeneration !== callsRequestGeneration
+        || currentDetail !== detail || currentDetailId !== taskId) return;
     if (typeof payload.available !== "boolean"
         || (payload.available && !Array.isArray(payload.calls))) {
       throw new Error("调用记录接口返回格式不正确。");
@@ -1344,17 +1411,26 @@ async function renderCalls(detail, panel) {
     }
 
     const calls = payload.calls;
-    fragment.append(makeElement("p", "shot-count", `共 ${calls.length} 次原始 Agent 调用`));
-    if (calls.length === 0) {
-      fragment.append(makeElement("p", "detail-empty", "暂无 Agent 调用记录。"));
+    const rows = calls.map((summary) => createCallRow(summary, taskId)).filter(Boolean);
+    if (rows.length < calls.length) {
+      fragment.append(makeElement(
+        "div",
+        "detail-warning",
+        `${calls.length - rows.length} 条格式不正确的调用记录已跳过。`,
+      ));
+    }
+    fragment.append(makeElement("p", "shot-count", `共 ${rows.length} 次原始 Agent 调用`));
+    if (rows.length === 0) {
+      fragment.append(makeElement("p", "detail-empty", "暂无有效 Agent 调用记录。"));
     } else {
       const list = makeElement("div", "prompt-list call-list");
-      calls.forEach((summary) => list.append(createCallRow(summary, taskId)));
+      rows.forEach((row) => list.append(row));
       fragment.append(list);
     }
     panel.replaceChildren(fragment);
   } catch (error) {
-    if (currentDetail !== detail || currentDetailId !== taskId) return;
+    if (requestGeneration !== callsRequestGeneration
+        || currentDetail !== detail || currentDetailId !== taskId) return;
     const message = error instanceof Error ? error.message : asText(error, "未知错误");
     const alert = makeElement("div", "state state--error");
     alert.setAttribute("role", "alert");
@@ -1367,7 +1443,9 @@ async function renderCalls(detail, panel) {
     retry.addEventListener("click", () => { void renderCalls(detail, panel); });
     panel.replaceChildren(alert, retry);
   } finally {
-    panel.setAttribute("aria-busy", "false");
+    if (requestGeneration === callsRequestGeneration) {
+      panel.setAttribute("aria-busy", "false");
+    }
   }
 }
 

@@ -275,12 +275,12 @@ summary:focus-visible,
   place-content: center;
   gap: 3px;
   background: linear-gradient(145deg, #151a21, #0e1115);
-  color: #596573;
+  color: #a6b2c0;
   text-align: center;
 }
 
 .cover-placeholder strong {
-  color: #6e7b8a;
+  color: #c0c9d4;
   font-size: 15px;
   letter-spacing: 0.08em;
 }
@@ -1058,19 +1058,29 @@ summary:focus-visible,
   background: #14171c;
 }
 
-.shot-result-card.is-rejected {
+.shot-result-card.is-rejected,
+.shot-result-card.is-failed {
   border-color: #6b2b2d;
   background: #181416;
 }
 
-.shot-rejected-warning {
+.shot-rejected-warning,
+.shot-failed-warning,
+.shot-pending-warning {
   margin: 16px 0 0;
   padding: 10px 13px;
-  border: 1px solid #6b2b2d;
+  border: 1px solid #31567e;
   border-radius: 7px;
+  background: #111d2a;
+  color: #a9c7f5;
+  font-size: 12px;
+}
+
+.shot-rejected-warning,
+.shot-failed-warning {
+  border-color: #6b2b2d;
   background: #241416;
   color: #f49a9c;
-  font-size: 12px;
 }
 
 .result-media-section {
@@ -1157,6 +1167,24 @@ summary:focus-visible,
   border: 1px solid #28303a;
   border-radius: 8px;
   background: #111419;
+}
+
+.review-block-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+
+.review-block-heading h4 {
+  margin-bottom: 0;
+}
+
+.legacy-review-badge {
+  border-color: #665027;
+  background: #211b11;
+  color: #e3c36a;
 }
 
 .review-empty {

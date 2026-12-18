@@ -144,7 +144,10 @@ Register routes in `realizer/server.py`.
     "errors": []
   }
   ```
-- `accepted_count`/`rejected_count` use each shot's current `status`.
+- `accepted_count`/`rejected_count` use each shot's current `status`. For the
+  existing compact list contract, `rejected_count` includes both `rejected` and
+  `failed`; the UI labels this as a combined “未通过/失败” count, while detail
+  distinguishes review rejection from generation/technical failure.
 - `average_score` averages the selected/current attempt review score; `null`
   if none.
 - `cover_url` prefers `master.jpg`, otherwise the first selected contact

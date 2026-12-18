@@ -672,7 +672,7 @@ def test_compat_paths_and_sources_keep_original_first(tmp_path):
     assert detail["master"]["sources"] == [
         {"label": "原版", "url": "/api/film-tasks/run-a/media/master.mp4"},
         {
-            "label": "兼容版",
+            "label": "兼容版 · MP4 · master-compat.mp4",
             "url": "/api/film-tasks/run-a/media/master-compat.mp4",
         },
     ]
@@ -682,11 +682,11 @@ def test_compat_paths_and_sources_keep_original_first(tmp_path):
             "url": "/api/film-tasks/run-a/media/shot-001/attempt-01.mp4",
         },
         {
-            "label": "兼容版",
+            "label": "兼容版 · MP4 · attempt-01-compat.mp4",
             "url": "/api/film-tasks/run-a/media/shot-001/attempt-01-compat.mp4",
         },
         {
-            "label": "兼容版",
+            "label": "兼容版 · WEBM · attempt-01.webm",
             "url": "/api/film-tasks/run-a/media/shot-001/attempt-01.webm",
         },
     ]
@@ -703,7 +703,7 @@ def test_list_tasks_master_sources_include_compat_after_original(tmp_path):
     assert task["master_sources"] == [
         {"label": "原版", "url": "/api/film-tasks/run-a/media/master.mp4"},
         {
-            "label": "兼容版",
+            "label": "兼容版 · MP4 · master-compat.mp4",
             "url": "/api/film-tasks/run-a/media/master-compat.mp4",
         },
     ]
@@ -1136,3 +1136,220 @@ def test_get_call_cannot_return_zero_or_negative_transcript_indices(tmp_path):
 def test_list_calls_missing_task_raises_task_not_found(tmp_path):
     with pytest.raises(TaskNotFound):
         list_calls(tmp_path / "data", tmp_path, "missing")
+
+
+def test_load_task_preserves_review_accepted_tri_state(tmp_path):
+    shots = [
+        {"shot_id": "planning", "status": "planning"},
+        {"shot_id": "running", "status": "running"},
+        {"shot_id": "failed", "status": "failed"},
+        {"shot_id": "rejected", "status": "rejected"},
+        {"shot_id": "explicit", "status": "needs_retake", "accepted": False},
+        {"shot_id": "accepted", "status": "accepted", "accepted": True},
+    ]
+    write_run(tmp_path, "run-a", shots=shots, master=False)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert [shot["accepted"] for shot in detail["shots"]] == [
+        None,
+        None,
+        None,
+        False,
+        False,
+        True,
+    ]
+    assert all(shot["attempts"] == [] for shot in detail["shots"][:4])
+
+
+def test_optional_script_symlink_outside_run_falls_back_to_report(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    outside = tmp_path / "outside.env"
+    outside.write_text("SECRET=must-not-leak", encoding="utf-8")
+    (run / "script.txt").symlink_to(outside)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+    summary = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+
+    assert detail["script"] == "第一场 夜。"
+    assert detail["script_source"] == "report"
+    assert summary["script_excerpt"] == "第一场 夜。"
+    assert "must-not-leak" not in json.dumps(detail)
+    assert "must-not-leak" not in json.dumps(summary)
+
+
+def test_optional_json_symlinks_outside_run_use_safe_fallbacks(tmp_path):
+    run = write_detail_run(tmp_path)
+    outside_plan = tmp_path / "outside-plan.json"
+    outside_plan.write_text(
+        json.dumps({"title": "outside", "characters": [], "scenes": []}),
+        encoding="utf-8",
+    )
+    outside_prompts = tmp_path / "outside-prompts.json"
+    outside_prompts.write_text(
+        json.dumps({"shots": [{"shot_id": "shot_1", "h3_prompt_zh": "outside"}]}),
+        encoding="utf-8",
+    )
+    (run / "scene_plan.json").symlink_to(outside_plan)
+    (run / "video_model_prompts.json").symlink_to(outside_prompts)
+
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert detail["scene_plan"]["title"] == "Report scene plan"
+    assert detail["shots"][0]["prompt_zh"] is None
+
+
+def test_transcript_symlink_outside_run_is_unavailable(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    outside = tmp_path / "outside-transcript.json"
+    outside.write_text(
+        json.dumps({"calls": [{"index": 1, "final_text": "must-not-leak"}]}),
+        encoding="utf-8",
+    )
+    (run / "agent_transcript.json").symlink_to(outside)
+
+    listed = list_calls(tmp_path / "data", tmp_path, "run-a")
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert listed["available"] is False
+    assert listed["calls"] == []
+    assert detail["calls"]["available"] is False
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+    assert "must-not-leak" not in json.dumps(listed)
+    assert "must-not-leak" not in json.dumps(detail)
+
+
+def test_list_discovery_rejects_run_and_report_symlinks_outside_root(tmp_path):
+    write_run(tmp_path, "valid", master=False)
+    root = tmp_path / "data" / "agent-film"
+    outside_run = tmp_path / "outside-run"
+    outside_run.mkdir()
+    (outside_run / "report.json").write_text(
+        json.dumps({"title": "outside run", "shots": []}), encoding="utf-8"
+    )
+    (root / "escape-run").symlink_to(outside_run, target_is_directory=True)
+    report_link_run = write_run(tmp_path, "report-link", master=False)
+    (report_link_run / "report.json").unlink()
+    (report_link_run / "report.json").symlink_to(outside_run / "report.json")
+
+    result = list_tasks(tmp_path / "data", tmp_path)
+
+    assert [task["id"] for task in result["tasks"]] == ["valid"]
+    assert {error["id"] for error in result["errors"]} == {
+        "escape-run",
+        "report-link",
+    }
+
+
+@pytest.mark.parametrize("invalid_index", [None, 0, -1, True, 1.0, "1", 1])
+def test_invalid_or_duplicate_transcript_own_index_is_unavailable(
+    tmp_path, invalid_index
+):
+    run = write_run(tmp_path, "run-a", master=False)
+    write_transcript(
+        run,
+        [
+            {"index": 1, "kind": "valid", "final_text": "valid"},
+            {"index": invalid_index, "kind": "invalid", "final_text": "invalid"},
+        ],
+    )
+
+    listed = list_calls(tmp_path / "data", tmp_path, "run-a")
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert listed["available"] is False
+    assert listed["count"] == 0
+    assert listed["calls"] == []
+    assert listed["note"]
+    assert detail["calls"]["available"] is False
+    assert detail["calls"]["count"] == 0
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None
+
+
+def test_resolve_asset_contains_symlink_loops_and_malformed_paths(tmp_path):
+    run = write_run(tmp_path, "run-a")
+    (run / "loop-a.mp4").symlink_to("loop-b.mp4")
+    (run / "loop-b.mp4").symlink_to("loop-a.mp4")
+
+    assert resolve_asset(run, "loop-a.mp4", tmp_path) is None
+    assert resolve_asset(run, "bad\0path.mp4", tmp_path) is None
+
+
+def test_list_cover_uses_selected_attempt_from_selected_record(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    shot_dir = run / "shot-001"
+    shot_dir.mkdir()
+    (shot_dir / "attempt-01.jpg").write_bytes(b"first")
+    (shot_dir / "attempt-02.jpg").write_bytes(b"second")
+    shots = [
+        {
+            "shot_id": "shot_1",
+            "status": "accepted",
+            "selected": {"attempt": 2},
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "accepted": True,
+                    "contact_sheet": "shot-001/attempt-01.jpg",
+                },
+                {
+                    "attempt": 2,
+                    "accepted": True,
+                    "contact_sheet": "shot-001/attempt-02.jpg",
+                },
+            ],
+        }
+    ]
+    update_report(run, shots=shots)
+
+    task = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+
+    assert task["cover_url"] == (
+        "/api/film-tasks/run-a/media/shot-001/attempt-02.jpg"
+    )
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_non_finite_report_numbers_are_isolated_from_valid_tasks(tmp_path, number):
+    write_run(tmp_path, "valid", master=False)
+    broken = write_run(tmp_path, "broken", master=False)
+    report_path = broken / "report.json"
+    original = report_path.read_text(encoding="utf-8")
+    marker = '"created_at": 1.0'
+    assert marker in original
+    report_path.write_text(original.replace(marker, f'"created_at": {number}'))
+
+    result = list_tasks(tmp_path / "data", tmp_path)
+
+    assert [task["id"] for task in result["tasks"]] == ["valid"]
+    assert [error["id"] for error in result["errors"]] == ["broken"]
+    with pytest.raises(TaskError):
+        load_task(tmp_path / "data", tmp_path, "broken")
+
+
+def test_non_finite_numeric_strings_and_overflowed_scores_are_normalized(tmp_path):
+    shots = [
+        {"shot_id": "shot_1", "status": "accepted", "review": {"score": 10**400}}
+    ]
+    run = write_run(tmp_path, "run-a", shots=shots, master=False)
+    update_report(run, created_at="1e999")
+
+    summary = list_tasks(tmp_path / "data", tmp_path)["tasks"][0]
+    detail = load_task(tmp_path / "data", tmp_path, "run-a")
+
+    assert summary["created_at"] == 0.0
+    assert summary["average_score"] is None
+    assert detail["created_at"] == 0.0
+
+
+def test_non_finite_transcript_numbers_are_unavailable(tmp_path):
+    run = write_run(tmp_path, "run-a", master=False)
+    (run / "agent_transcript.json").write_text(
+        '{"calls": [{"index": 1, "time_created": NaN}]}', encoding="utf-8"
+    )
+
+    listed = list_calls(tmp_path / "data", tmp_path, "run-a")
+
+    assert listed["available"] is False
+    assert listed["calls"] == []
+    assert get_call(tmp_path / "data", tmp_path, "run-a", 1) is None

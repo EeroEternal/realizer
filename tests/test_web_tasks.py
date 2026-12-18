@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -110,6 +111,43 @@ def test_existing_index_links_to_the_task_center():
     assert "任务中心" in html
 
 
+def test_no_javascript_shows_the_error_without_a_permanent_loading_state():
+    html = read_web("tasks.html")
+
+    assert re.search(r'<div id="task-state"[^>]*\bhidden\b', html)
+    assert "<noscript>" in html
+    assert "请启用 JavaScript" in html
+
+
+def _relative_luminance(hex_color: str) -> float:
+    channels = [int(hex_color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+    linear = [
+        channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+        for channel in channels
+    ]
+    return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def _contrast_ratio(first: str, second: str) -> float:
+    light, dark = sorted((_relative_luminance(first), _relative_luminance(second)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def test_cover_placeholder_text_has_aa_contrast_across_its_gradient():
+    css = read_web("tasks.css")
+    placeholder = css.split(".cover-placeholder {", 1)[1].split("}", 1)[0]
+    strong = css.split(".cover-placeholder strong {", 1)[1].split("}", 1)[0]
+    background = placeholder.split("background:", 1)[1].split(";", 1)[0]
+    backgrounds = re.findall(r"#[0-9a-fA-F]{6}", background)
+    text = re.search(r"color:\s*(#[0-9a-fA-F]{6})", placeholder).group(1)
+    strong_text = re.search(r"color:\s*(#[0-9a-fA-F]{6})", strong).group(1)
+
+    assert len(backgrounds) == 2
+    for background in backgrounds:
+        assert _contrast_ratio(text, background) >= 4.5
+        assert _contrast_ratio(strong_text, background) >= 4.5
+
+
 def test_tasks_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:
@@ -123,3 +161,18 @@ def test_tasks_javascript_has_valid_syntax():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_tasks_javascript_behavioral_regressions():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available")
+
+    result = subprocess.run(
+        [node, "--test", str(ROOT / "tests" / "web_tasks_behavior.test.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr

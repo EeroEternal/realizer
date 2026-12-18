@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,30 @@ class TaskNotFound(TaskError):
 
 class MediaError(TaskError):
     """A requested media path is invalid, missing, or outside its run."""
+
+
+def _json_float(raw: str) -> float:
+    """Parse only finite JSON floats, including overflowed exponent forms."""
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid JSON number: {raw}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {raw}")
+    return value
+
+
+def _reject_json_constant(raw: str) -> None:
+    """Reject Python's non-standard NaN/Infinity JSON extensions."""
+    raise ValueError(f"non-finite JSON number: {raw}")
+
+
+def _json_loads(text: str) -> Any:
+    return json.loads(
+        text,
+        parse_float=_json_float,
+        parse_constant=_reject_json_constant,
+    )
 
 
 def data_root(data_dir: str | Path, repo_root: Path) -> Path:
@@ -73,6 +98,21 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def _read_optional_text(run_dir: Path, name: str) -> str | None:
+    """Read a named optional file only when its resolved target stays in-run."""
+    try:
+        root = Path(run_dir).resolve()
+        path = (root / name).resolve()
+        if not _inside(path, root) or not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8")
+    except (OSError, RuntimeError, ValueError, UnicodeError):
+        log.warning(
+            "failed to safely read optional file %s for task %s", name, run_dir.name
+        )
+        return None
+
+
 def _suffix_after(parts: tuple[str, ...], marker: str) -> tuple[str, ...] | None:
     """Return the path parts after the last occurrence of ``marker``."""
     for index in range(len(parts) - 1, -1, -1):
@@ -96,31 +136,34 @@ def resolve_asset(
     """
     if recorded is None or str(recorded).strip() == "":
         return None
-    run_dir = Path(run_dir).resolve()
-    data_root_dir = run_dir.parent.parent
-    raw = Path(str(recorded))
-    parts = raw.parts
-    candidates: list[Path] = []
+    try:
+        run_dir = Path(run_dir).resolve()
+        data_root_dir = run_dir.parent.parent
+        raw = Path(str(recorded))
+        parts = raw.parts
+        candidates: list[Path] = []
 
-    suffix = _suffix_after(parts, run_dir.name)
-    if suffix is not None:
-        candidates.append(run_dir.joinpath(*suffix))
-    suffix = _suffix_after(parts, "agent-film")
-    if suffix is not None and suffix:
-        candidates.append(run_dir.joinpath(*suffix[1:]))
+        suffix = _suffix_after(parts, run_dir.name)
+        if suffix is not None:
+            candidates.append(run_dir.joinpath(*suffix))
+        suffix = _suffix_after(parts, "agent-film")
+        if suffix is not None and suffix:
+            candidates.append(run_dir.joinpath(*suffix[1:]))
 
-    candidates.append(run_dir / raw)
-    candidates.append(data_root_dir / raw)
-    if repo_root is not None:
-        candidates.append(Path(repo_root).resolve() / raw)
+        candidates.append(run_dir / raw)
+        candidates.append(data_root_dir / raw)
+        if repo_root is not None:
+            candidates.append(Path(repo_root).resolve() / raw)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
-        except OSError:
+            if resolved.is_file() and _inside(resolved, run_dir):
+                return resolved
+        except (OSError, RuntimeError, ValueError):
             continue
-        if resolved.is_file() and _inside(resolved, run_dir):
-            return resolved
     return None
 
 
@@ -176,12 +219,11 @@ def _sources(
             relative = resolved.relative_to(run_dir.resolve()).as_posix()
         except ValueError:
             continue
-        sources.append(
-            {
-                "label": "原版" if not sources else "兼容版",
-                "url": media_url(task_id, relative),
-            }
-        )
+        label = "原版"
+        if sources:
+            media_format = resolved.suffix.lstrip(".").upper()
+            label = f"兼容版 · {media_format} · {resolved.name}"
+        sources.append({"label": label, "url": media_url(task_id, relative)})
     return sources
 
 
@@ -240,27 +282,17 @@ def _selected_asset(shot: dict[str, Any], key: str) -> str | Path | None:
     selected = shot.get("selected")
     if isinstance(selected, dict) and selected.get(key):
         return selected[key]
-    attempts = _attempts(shot)
-    selected_attempt = shot.get("selected_attempt")
-    if selected_attempt is not None:
-        for attempt in attempts:
-            if attempt.get("attempt") == selected_attempt:
-                return attempt.get(key) or None
+    attempt = _matching_selected_attempt(shot)
+    if attempt is None:
         return None
-    for attempt in attempts:
-        if attempt.get("accepted") and attempt.get(key):
-            return attempt[key]
-    return None
+    return attempt.get(key) or None
 
 
 def _script(run_dir: Path, report: dict[str, Any]) -> tuple[str, str]:
     """Read the optional script file, falling back to the canonical report."""
-    script_path = run_dir / "script.txt"
-    if script_path.is_file():
-        try:
-            return script_path.read_text(encoding="utf-8"), "script.txt"
-        except (OSError, UnicodeError):
-            log.warning("failed to read script for task %s", run_dir.name)
+    script_text = _read_optional_text(run_dir, "script.txt")
+    if script_text is not None:
+        return script_text, "script.txt"
     script = report.get("script")
     return (script if isinstance(script, str) else ""), "report"
 
@@ -268,12 +300,12 @@ def _script(run_dir: Path, report: dict[str, Any]) -> tuple[str, str]:
 def _scene_plan(run_dir: Path, report: dict[str, Any]) -> dict[str, Any]:
     """Read an optional scene-plan file with report and empty fallbacks."""
     raw: Any = None
-    plan_path = run_dir / "scene_plan.json"
-    if plan_path.is_file():
+    plan_text = _read_optional_text(run_dir, "scene_plan.json")
+    if plan_text is not None:
         try:
-            raw = json.loads(plan_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            log.warning("failed to read scene plan for task %s", run_dir.name)
+            raw = _json_loads(plan_text)
+        except ValueError:
+            log.warning("failed to parse scene plan for task %s", run_dir.name)
     if not isinstance(raw, dict):
         raw = report.get("scene_plan")
     plan: dict[str, Any] = {
@@ -293,7 +325,11 @@ def _score(review: dict[str, Any] | None) -> float | None:
     score = review.get("score")
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         return None
-    return float(score)
+    try:
+        value = float(score)
+    except (OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _created_at(report: dict[str, Any]) -> float:
@@ -301,9 +337,10 @@ def _created_at(report: dict[str, Any]) -> float:
     if isinstance(value, bool):
         return 0.0
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return number if math.isfinite(number) else 0.0
 
 
 def _summary(
@@ -311,13 +348,24 @@ def _summary(
 ) -> dict[str, Any]:
     shots = _shots(report)
     accepted = sum(1 for shot in shots if shot.get("status") == "accepted")
-    rejected = sum(1 for shot in shots if shot.get("status") in {"rejected", "failed"})
+    # Preserve the compact list contract; the UI calls this "未通过/失败" and
+    # detail presentation separates review rejection from generation failure.
+    rejected = sum(
+        1 for shot in shots if shot.get("status") in {"rejected", "failed"}
+    )
     scores = [
         score
         for score in (_score(_shot_review(shot)) for shot in shots)
         if score is not None
     ]
-    average_score = sum(scores) / len(scores) if scores else None
+    try:
+        average_score = (
+            math.fsum(score / len(scores) for score in scores) if scores else None
+        )
+    except OverflowError:
+        average_score = None
+    if average_score is not None and not math.isfinite(average_score):
+        average_score = None
 
     master = report.get("master")
     master = master if isinstance(master, dict) else {}
@@ -361,21 +409,28 @@ def list_tasks(data_dir: str | Path, repo_root: Path) -> dict[str, Any]:
     tasks: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
 
+    try:
+        root = root.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise TaskError("could not resolve task root") from exc
     if not root.is_dir():
         return {"tasks": tasks, "errors": errors}
 
-    for run_dir in sorted(root.iterdir(), key=lambda item: item.name):
-        if not run_dir.is_dir():
-            continue
-        task_id = run_dir.name
-        report_path = run_dir / "report.json"
-        if not report_path.is_file():
-            continue
+    for candidate in sorted(root.iterdir(), key=lambda item: item.name):
+        task_id = candidate.name
         try:
             validate_task_id(task_id)
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            if not isinstance(report, dict):
-                raise ValueError("report.json must contain a JSON object")
+            run_dir = candidate.resolve()
+            if not _inside(run_dir, root):
+                raise TaskError("task run resolves outside the task root")
+            if not run_dir.is_dir():
+                continue
+            report_path = (run_dir / "report.json").resolve()
+            if not _inside(report_path, run_dir):
+                raise TaskError("task report resolves outside the run")
+            if not report_path.is_file():
+                continue
+            report = _read_report(run_dir)
             summary = _summary(run_dir, task_id, report, repo)
         except Exception as exc:
             log.warning(
@@ -411,8 +466,8 @@ def _require_run(
 
 def _read_report(run_dir: Path) -> dict[str, Any]:
     try:
-        report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        report = _json_loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
         raise TaskError(f"could not read report for task {run_dir.name}") from exc
     if not isinstance(report, dict):
         raise TaskError(f"report.json must contain an object for task {run_dir.name}")
@@ -438,24 +493,32 @@ def _read_transcript(
 
     The transcript is optional.  Missing, unreadable, or structurally invalid
     files must never fail task detail, so this helper reports unavailability
-    instead of raising.  A non-object ``calls[]`` entry makes the whole
-    transcript malformed; it is not skipped.
+    instead of raising.  Non-object entries and non-positive, non-integer, or
+    duplicate own indices make the whole transcript malformed.
     """
-    path = run_dir / TRANSCRIPT_NAME
-    if not path.is_file():
+    text = _read_optional_text(run_dir, TRANSCRIPT_NAME)
+    if text is None:
         return None, None, CALLS_MISSING_NOTE
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        payload = _json_loads(text)
+    except ValueError:
         log.warning("failed to parse agent transcript for task %s", run_dir.name)
         return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
     if not isinstance(payload, dict) or not isinstance(payload.get("calls"), list):
         log.warning("malformed agent transcript for task %s", run_dir.name)
         return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
     raw_calls = payload["calls"]
-    if any(not isinstance(call, dict) for call in raw_calls):
-        log.warning("malformed calls in agent transcript for task %s", run_dir.name)
-        return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
+    seen_indices: set[int] = set()
+    for call in raw_calls:
+        index = (
+            _positive_int_index(call.get("index")) if isinstance(call, dict) else None
+        )
+        if index is None or index in seen_indices:
+            log.warning(
+                "malformed calls in agent transcript for task %s", run_dir.name
+            )
+            return None, TRANSCRIPT_NAME, CALLS_MALFORMED_NOTE
+        seen_indices.add(index)
     return list(raw_calls), TRANSCRIPT_NAME, None
 
 
@@ -503,13 +566,13 @@ def _call_summary(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def _prompt_translations(run_dir: Path) -> dict[str, str]:
-    path = run_dir / "video_model_prompts.json"
-    if not path.is_file():
+    text = _read_optional_text(run_dir, "video_model_prompts.json")
+    if text is None:
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        log.warning("failed to read video model prompts for task %s", run_dir.name)
+        payload = _json_loads(text)
+    except ValueError:
+        log.warning("failed to parse video model prompts for task %s", run_dir.name)
         return {}
     if not isinstance(payload, dict) or not isinstance(payload.get("shots"), list):
         return {}
@@ -681,7 +744,12 @@ def _shot_detail(
         duration = plan.get("duration")
     accepted = shot.get("accepted")
     if not isinstance(accepted, bool):
-        accepted = shot.get("status") == "accepted"
+        if shot.get("status") == "accepted":
+            accepted = True
+        elif shot.get("status") == "rejected":
+            accepted = False
+        else:
+            accepted = None
     prompt_zh = translations.get(shot.get("shot_id"))
     return {
         "shot_id": shot.get("shot_id"),
@@ -734,7 +802,7 @@ def load_task(
         )
         scene_plan = _scene_plan(run_dir, report)
         calls_block, _calls = _calls_state(run_dir, report)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise TaskError(f"invalid report for task {task_id}: {exc}") from exc
     return {
         "id": task_id,

@@ -266,7 +266,13 @@ def test_media_rejects_non_media_suffixes_traversal_and_symlink_escape(
     outside.write_bytes(b"outside")
     (run / "escape.mp4").symlink_to(outside)
 
-    for relative in ("report.json", "script.txt", "escape.mp4", "..%5Coutside.mp4"):
+    for relative in (
+        "report.json",
+        "script.txt",
+        "escape.mp4",
+        "..%5Coutside.mp4",
+        "..%2Foutside.mp4",
+    ):
         response = client.get(
             f"/api/film-tasks/{RUN_ID}/media/{relative}"
         )
@@ -328,3 +334,117 @@ def test_existing_health_and_index_routes_still_work(client: TestClient):
     index = client.get("/")
     assert index.status_code == 200
     assert index.headers["content-type"].startswith("text/html")
+
+
+def test_detail_contains_symlink_loop_asset_instead_of_returning_500(
+    client: TestClient, tmp_path: Path
+):
+    run = write_run(tmp_path)
+    (run / "loop-a.mp4").symlink_to("loop-b.mp4")
+    (run / "loop-b.mp4").symlink_to("loop-a.mp4")
+    report_path = run / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["master"]["clip_path"] = "loop-a.mp4"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    client.raise_server_exceptions = False
+
+    detail = client.get(f"/api/film-tasks/{RUN_ID}")
+    listed = client.get("/api/film-tasks")
+
+    assert detail.status_code == 200
+    assert detail.json()["master"]["url"] is None
+    assert detail.json()["master"]["sources"] == []
+    assert detail.json()["master"]["poster_url"] == (
+        f"/api/film-tasks/{RUN_ID}/media/master.jpg"
+    )
+    assert listed.status_code == 200
+    assert listed.json()["errors"] == []
+    assert listed.json()["tasks"][0]["master_url"] is None
+
+
+def test_invalid_transcript_own_index_returns_documented_unavailable_state(
+    client: TestClient, tmp_path: Path
+):
+    write_run(
+        tmp_path,
+        transcript=[
+            {"index": 1, "kind": "valid", "tool_calls": []},
+            {"index": None, "kind": "invalid", "tool_calls": []},
+        ],
+    )
+
+    listed = client.get(f"/api/film-tasks/{RUN_ID}/calls")
+    detail = client.get(f"/api/film-tasks/{RUN_ID}")
+    missing = client.get(f"/api/film-tasks/{RUN_ID}/calls/1")
+
+    assert listed.status_code == 200
+    assert listed.json()["available"] is False
+    assert listed.json()["count"] == 0
+    assert listed.json()["calls"] == []
+    assert listed.json()["note"]
+    assert detail.status_code == 200
+    assert detail.json()["calls"]["available"] is False
+    assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("payload", [b"{not json", b"\xff\xfe invalid utf-8"])
+def test_malformed_and_invalid_utf8_transcript_routes_stay_available(
+    client: TestClient, tmp_path: Path, payload: bytes
+):
+    run = write_run(tmp_path)
+    (run / "agent_transcript.json").write_bytes(payload)
+
+    listed = client.get(f"/api/film-tasks/{RUN_ID}/calls")
+    detail = client.get(f"/api/film-tasks/{RUN_ID}")
+
+    assert listed.status_code == 200
+    assert listed.json()["available"] is False
+    assert listed.json()["calls"] == []
+    assert listed.json()["note"]
+    assert detail.status_code == 200
+    assert detail.json()["calls"]["available"] is False
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_non_finite_report_numbers_never_escape_as_serialization_500s(
+    client: TestClient, tmp_path: Path, number: str
+):
+    write_run(tmp_path, "valid")
+    broken = write_run(tmp_path, "broken")
+    report_path = broken / "report.json"
+    original = report_path.read_text(encoding="utf-8")
+    marker = '"created_at": 1797566832.133'
+    assert marker in original
+    report_path.write_text(original.replace(marker, f'"created_at": {number}'))
+    client.raise_server_exceptions = False
+
+    listed = client.get("/api/film-tasks")
+    detail = client.get("/api/film-tasks/broken")
+
+    assert listed.status_code == 200
+    assert [task["id"] for task in listed.json()["tasks"]] == ["valid"]
+    assert [error["id"] for error in listed.json()["errors"]] == ["broken"]
+    assert detail.status_code == 404
+    assert "Traceback" not in detail.text
+
+
+def test_non_finite_transcript_number_is_unavailable_not_a_500(
+    client: TestClient, tmp_path: Path
+):
+    run = write_run(tmp_path)
+    (run / "agent_transcript.json").write_text(
+        '{"calls": [{"index": 1, "time_created": NaN, "tool_calls": []}]}',
+        encoding="utf-8",
+    )
+    client.raise_server_exceptions = False
+
+    listed = client.get(f"/api/film-tasks/{RUN_ID}/calls")
+    call = client.get(f"/api/film-tasks/{RUN_ID}/calls/1")
+    detail = client.get(f"/api/film-tasks/{RUN_ID}")
+
+    assert listed.status_code == 200
+    assert listed.json()["available"] is False
+    assert listed.json()["calls"] == []
+    assert call.status_code == 404
+    assert detail.status_code == 200
+    assert detail.json()["calls"]["available"] is False
