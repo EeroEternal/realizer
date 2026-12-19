@@ -1,8 +1,9 @@
 """Pydantic models for frontend-controlled Studio projects.
 
-This module defines the persisted project document and its bounded edit schema.
-Change application, storage, jobs, and service orchestration are implemented
-separately; generated media state is intentionally absent from change models.
+This module defines the persisted project document, its bounded edit schema, and
+pure validated change application. Storage, jobs, and service orchestration are
+implemented separately; generated media state is intentionally absent from change
+models.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .scene import ContinuityMode, PlanCharacter
 from .world import ShotMode
@@ -252,3 +253,343 @@ class ProjectChanges(BaseModel):
     add_shots: list[NewShot] = Field(default_factory=list)
     remove_shots: list[str] = Field(default_factory=list)
     shot_order: list[str] | None = None
+
+
+_PROJECT_EDIT_FIELDS = ("title", "script")
+_SCENE_PLAN_EDIT_FIELDS = ("title", "logline", "characters", "scenes")
+_SHOT_DESIGN_EDIT_FIELDS = (
+    "scene_index",
+    "beat",
+    "characters",
+    "duration",
+    "dialogue",
+    "screen_text",
+    "shot_design",
+    "prompt_brief",
+    "continuity",
+    "from_shot",
+    "allow_static",
+)
+_SHOT_PROMPT_EDIT_FIELDS = (
+    "prompt",
+    "mode",
+    "duration",
+    "ratio",
+    "resolution",
+    "hard_cut",
+    "rationale",
+)
+_SHOT_EDIT_FIELDS = _SHOT_DESIGN_EDIT_FIELDS + ("plan", "storyboard_prompt")
+
+
+def _editable_shot_dump(shot: ProjectShot) -> dict[str, Any]:
+    return shot.model_dump(mode="json", include=set(_SHOT_EDIT_FIELDS))
+
+
+def _editable_project_snapshot(project: Project) -> dict[str, Any]:
+    return {
+        "title": project.title,
+        "script": project.script,
+        "scene_plan": (
+            project.scene_plan.model_dump(mode="json")
+            if project.scene_plan is not None
+            else None
+        ),
+        "shots": [
+            (shot.id, _editable_shot_dump(shot)) for shot in project.shots
+        ],
+    }
+
+
+def _materialize_prompt_plan(
+    changes: ShotPromptChanges, shot: ProjectShot
+) -> ShotPromptPlan:
+    """Build persisted prompt state without trusting client-derived frame state."""
+    effective_continuity: ContinuityMode = "hard_cut"
+    first_frame_source = None
+    if shot.continuity == "from_shot":
+        # Unlike continue_previous, from_shot has no safe hard-cut fallback. Keeping
+        # its source with no accepted attempt makes generation require a fresh plan.
+        effective_continuity = "from_shot"
+        first_frame_source = shot.from_shot
+
+    return ShotPromptPlan(
+        **changes.model_dump(exclude_unset=True),
+        effective_continuity=effective_continuity,
+        first_frame_source=first_frame_source,
+        first_frame_attempt=None,
+    )
+
+
+def _apply_change_fields(project: Project, changes: ProjectChanges) -> None:
+    for field in _PROJECT_EDIT_FIELDS:
+        if field in changes.model_fields_set:
+            setattr(project, field, getattr(changes, field))
+
+    if changes.scene_plan is not None and changes.scene_plan.model_fields_set:
+        if project.scene_plan is None:
+            raise ProjectValidationError(
+                "cannot apply scene_plan changes without an existing scene plan"
+            )
+        for field in changes.scene_plan.model_fields_set:
+            setattr(
+                project.scene_plan,
+                field,
+                getattr(changes.scene_plan, field),
+            )
+
+    shots_by_id = {shot.id: shot for shot in project.shots}
+    for shot_id, shot_changes in changes.shots.items():
+        shot = shots_by_id.get(shot_id)
+        if shot is None:
+            raise ProjectValidationError(f"unknown shot: {shot_id}")
+        for field in _SHOT_DESIGN_EDIT_FIELDS + ("storyboard_prompt",):
+            if field in shot_changes.model_fields_set:
+                setattr(shot, field, getattr(shot_changes, field))
+
+        if "plan" in shot_changes.model_fields_set:
+            if shot_changes.plan is None:
+                shot.plan = None
+            elif shot.plan is None:
+                shot.plan = _materialize_prompt_plan(shot_changes.plan, shot)
+            else:
+                for field in shot_changes.plan.model_fields_set:
+                    setattr(shot.plan, field, getattr(shot_changes.plan, field))
+
+    known_ids = set(shots_by_id)
+    removed_ids = set(changes.remove_shots)
+    unknown_removed = removed_ids - known_ids
+    if unknown_removed:
+        raise ProjectValidationError(
+            f"remove_shots contains unknown shots: {sorted(unknown_removed)}"
+        )
+
+    current_ids = {shot.id for shot in project.shots}
+    for new_shot in changes.add_shots:
+        if new_shot.id in current_ids:
+            raise ProjectValidationError(f"duplicate shot id: {new_shot.id}")
+        shot = ProjectShot(**new_shot.model_dump(exclude={"plan"}))
+        if new_shot.plan is not None:
+            shot.plan = _materialize_prompt_plan(new_shot.plan, shot)
+        project.shots.append(shot)
+        current_ids.add(shot.id)
+
+    if removed_ids:
+        remaining_shots = [
+            shot for shot in project.shots if shot.id not in removed_ids
+        ]
+        for shot in remaining_shots:
+            if shot.from_shot in removed_ids:
+                raise ProjectValidationError(
+                    f"shot {shot.id} references removed shot {shot.from_shot}"
+                )
+        project.shots = remaining_shots
+
+    if changes.shot_order is not None:
+        current_ids = [shot.id for shot in project.shots]
+        requested_order = changes.shot_order
+        if (
+            len(requested_order) != len(current_ids)
+            or len(set(requested_order)) != len(requested_order)
+            or set(requested_order) != set(current_ids)
+        ):
+            raise ProjectValidationError(
+                "shot_order must contain every current shot id exactly once"
+            )
+        shots_by_id = {shot.id: shot for shot in project.shots}
+        project.shots = [shots_by_id[shot_id] for shot_id in requested_order]
+
+
+def _frame_dependencies(shots: list[ProjectShot]) -> dict[str, str | None]:
+    dependencies: dict[str, str | None] = {}
+    predecessor = None
+    for shot in shots:
+        if shot.continuity == "continue_previous":
+            dependencies[shot.id] = predecessor
+        elif shot.continuity == "from_shot":
+            dependencies[shot.id] = shot.from_shot
+        else:
+            dependencies[shot.id] = None
+        predecessor = shot.id
+    return dependencies
+
+
+def _changed_character_ids(
+    before: ProjectScenePlan | None, after: ProjectScenePlan | None
+) -> set[str]:
+    if before is None or after is None:
+        return set()
+    old_characters = {character.id: character for character in before.characters}
+    new_characters = {character.id: character for character in after.characters}
+    return {
+        character_id
+        for character_id in old_characters.keys() | new_characters.keys()
+        if old_characters.get(character_id) != new_characters.get(character_id)
+    }
+
+
+def _changed_scene_indexes(
+    before: ProjectScenePlan | None, after: ProjectScenePlan | None
+) -> set[int]:
+    if before is None or after is None:
+        return set()
+    changed: set[int] = set()
+    for index in range(max(len(before.scenes), len(after.scenes))):
+        old_scene = before.scenes[index] if index < len(before.scenes) else None
+        new_scene = after.scenes[index] if index < len(after.scenes) else None
+        if old_scene != new_scene:
+            changed.add(index)
+    return changed
+
+
+def _invalidate_changed_shots(before: Project, after: Project) -> None:
+    old_shots = {shot.id: shot for shot in before.shots}
+    old_dependencies = _frame_dependencies(before.shots)
+    new_dependencies = _frame_dependencies(after.shots)
+    changed_characters = _changed_character_ids(before.scene_plan, after.scene_plan)
+    changed_scenes = _changed_scene_indexes(before.scene_plan, after.scene_plan)
+
+    invalidated: set[str] = set()
+    plan_invalidated: set[str] = set()
+    for shot in after.shots:
+        old_shot = old_shots.get(shot.id)
+        if old_shot is None:
+            continue
+
+        design_changed = any(
+            getattr(old_shot, field) != getattr(shot, field)
+            for field in _SHOT_DESIGN_EDIT_FIELDS
+        )
+        prompt_changed = (
+            old_shot.plan != shot.plan
+            or old_shot.storyboard_prompt != shot.storyboard_prompt
+        )
+        dependency_changed = old_dependencies.get(shot.id) != new_dependencies.get(
+            shot.id
+        )
+        character_context_changed = bool(
+            changed_characters.intersection(shot.characters)
+        )
+        scene_context_changed = shot.scene_index in changed_scenes
+
+        if design_changed or prompt_changed or dependency_changed:
+            invalidated.add(shot.id)
+        if character_context_changed or scene_context_changed:
+            invalidated.add(shot.id)
+        if (
+            design_changed
+            or dependency_changed
+            or character_context_changed
+            or scene_context_changed
+        ):
+            plan_invalidated.add(shot.id)
+
+    for shot in after.shots:
+        if shot.id not in invalidated:
+            continue
+        shot.state_revision += 1
+        shot.selected_attempt = None
+        shot.stale = True
+        if shot.id in plan_invalidated:
+            shot.plan_stale = True
+
+
+def apply_changes(project: Project, changes: ProjectChanges) -> Project:
+    """Return a validated, changed copy without mutating ``project`` or files."""
+    candidate = project.model_copy(deep=True)
+    try:
+        _apply_change_fields(candidate, changes)
+        editable_changed = _editable_project_snapshot(
+            project
+        ) != _editable_project_snapshot(candidate)
+        _invalidate_changed_shots(project, candidate)
+
+        if editable_changed:
+            candidate.revision += 1
+            if candidate.scene_plan is not None and any(
+                getattr(project, field) != getattr(candidate, field)
+                for field in _PROJECT_EDIT_FIELDS
+            ):
+                candidate.scene_plan_stale = True
+            if candidate.status == "complete":
+                candidate.status = "scene_ready"
+
+        # Dumping forces a fresh validation pass; model_validate(instance) alone
+        # would trust the already-created instance under Pydantic's default config.
+        return Project.model_validate(candidate.model_dump(mode="python"))
+    except ValidationError as exc:
+        raise ProjectValidationError(f"invalid project changes: {exc}") from exc
+
+
+def _append_diff(
+    entries: list[dict[str, Any]], path: str, before: Any, after: Any
+) -> None:
+    if before != after:
+        entries.append({"path": path, "before": before, "after": after})
+
+
+def diff_changes(
+    project: Project, changes: ProjectChanges
+) -> list[dict[str, Any]]:
+    """Validate changes and return JSON-ready editable-field preview entries."""
+    candidate = apply_changes(project, changes)
+    entries: list[dict[str, Any]] = []
+
+    for field in _PROJECT_EDIT_FIELDS:
+        _append_diff(
+            entries, field, getattr(project, field), getattr(candidate, field)
+        )
+
+    before_scene = (
+        project.scene_plan.model_dump(mode="json")
+        if project.scene_plan is not None
+        else None
+    )
+    after_scene = (
+        candidate.scene_plan.model_dump(mode="json")
+        if candidate.scene_plan is not None
+        else None
+    )
+    if before_scene is not None and after_scene is not None:
+        for field in _SCENE_PLAN_EDIT_FIELDS:
+            _append_diff(
+                entries,
+                f"scene_plan.{field}",
+                before_scene[field],
+                after_scene[field],
+            )
+
+    old_shots = {shot.id: _editable_shot_dump(shot) for shot in project.shots}
+    new_shots = {shot.id: _editable_shot_dump(shot) for shot in candidate.shots}
+    old_order = [shot.id for shot in project.shots]
+    new_order = [shot.id for shot in candidate.shots]
+    shot_ids = new_order + [shot_id for shot_id in old_order if shot_id not in new_shots]
+
+    for shot_id in shot_ids:
+        old_shot = old_shots.get(shot_id)
+        new_shot = new_shots.get(shot_id)
+        path = f"shots.{shot_id}"
+        if old_shot is None or new_shot is None:
+            _append_diff(entries, path, old_shot, new_shot)
+            continue
+
+        for field in _SHOT_DESIGN_EDIT_FIELDS + ("storyboard_prompt",):
+            _append_diff(
+                entries, f"{path}.{field}", old_shot[field], new_shot[field]
+            )
+        old_plan = old_shot["plan"]
+        new_plan = new_shot["plan"]
+        if old_plan is None or new_plan is None:
+            _append_diff(entries, f"{path}.plan", old_plan, new_plan)
+        else:
+            for field in _SHOT_PROMPT_EDIT_FIELDS:
+                _append_diff(
+                    entries,
+                    f"{path}.plan.{field}",
+                    old_plan[field],
+                    new_plan[field],
+                )
+
+    if changes.shot_order is not None:
+        _append_diff(entries, "shot_order", old_order, new_order)
+    return entries

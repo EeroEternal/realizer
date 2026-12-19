@@ -10,8 +10,11 @@ from realizer.projects import (
     ProjectChanges,
     ProjectJob,
     ProjectShot,
+    ProjectValidationError,
     ShotChanges,
     ShotPromptPlan,
+    apply_changes,
+    diff_changes,
 )
 
 
@@ -315,3 +318,463 @@ def test_new_shot_accepts_optional_design_plan_and_storyboard_fields():
     assert shot.plan is not None
     assert shot.plan.duration is None
     assert shot.storyboard_prompt == "Storyboard drawing"
+
+
+def _production_project() -> Project:
+    project = Project(**_project_payload())
+    for shot in project.shots:
+        shot.plan = ShotPromptPlan(
+            prompt=f"{shot.id} original prompt",
+            effective_continuity=shot.continuity,
+            first_frame_source=shot.from_shot,
+            first_frame_attempt=1 if shot.from_shot is not None else None,
+        )
+        shot.attempts = [
+            ProjectAttempt(
+                attempt=1,
+                seed=1101,
+                clip=f"shots/{shot.id}/attempt-01.mp4",
+                state_revision=shot.state_revision,
+                technical_pass=True,
+                accepted=True,
+                created_at=0.0,
+            )
+        ]
+        shot.selected_attempt = 1
+        shot.status = "accepted"
+    return project
+
+
+def _three_shot_project() -> Project:
+    payload = _project_payload()
+    payload["shots"].append(
+        {
+            "id": "shot_3",
+            "scene_index": 0,
+            "beat": "Wang considers his answer.",
+            "characters": ["wang_miao"],
+            "continuity": "continue_previous",
+        }
+    )
+    return Project(**payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("title", "Retitled project"), ("script", "A rewritten screenplay.")],
+)
+def test_apply_title_or_script_edit_marks_existing_scene_plan_stale(
+    field: str, value: str
+):
+    project = _production_project()
+
+    result = apply_changes(project, ProjectChanges(**{field: value}))
+
+    assert getattr(result, field) == value
+    assert result.scene_plan_stale is True
+    assert [shot.state_revision for shot in result.shots] == [0, 0]
+    assert project.scene_plan_stale is False
+
+
+def test_apply_prompt_only_edit_invalidates_attempt_without_requiring_replan():
+    project = _production_project()
+    original_attempts = project.shots[0].attempts
+
+    result = apply_changes(
+        project,
+        ProjectChanges(shots={"shot_1": {"plan": {"prompt": "A revised prompt"}}}),
+    )
+
+    edited = result.shots[0]
+    assert edited.plan is not None
+    assert edited.plan.prompt == "A revised prompt"
+    assert edited.state_revision == 1
+    assert edited.stale is True
+    assert edited.selected_attempt is None
+    assert edited.plan_stale is False
+    assert edited.attempts == original_attempts
+    assert edited.attempts[0].state_revision == 0
+    assert result.shots[1] == project.shots[1]
+    assert result.revision == project.revision + 1
+
+    assert project.shots[0].selected_attempt == 1
+    assert project.shots[0].state_revision == 0
+    assert project.shots[0].plan is not None
+    assert project.shots[0].plan.prompt == "shot_1 original prompt"
+    assert project.revision == 0
+
+
+def test_apply_storyboard_edit_is_prompt_only_invalidation():
+    project = _production_project()
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={"shot_1": {"storyboard_prompt": "A revised storyboard"}}
+        ),
+    )
+
+    assert result.shots[0].storyboard_prompt == "A revised storyboard"
+    assert result.shots[0].state_revision == 1
+    assert result.shots[0].stale is True
+    assert result.shots[0].plan_stale is False
+
+
+def test_apply_shot_design_edit_sets_plan_stale_and_invalidates_shot():
+    project = _production_project()
+
+    result = apply_changes(
+        project,
+        ProjectChanges(shots={"shot_1": {"shot_design": "An overhead close-up"}}),
+    )
+
+    assert result.shots[0].shot_design == "An overhead close-up"
+    assert result.shots[0].state_revision == 1
+    assert result.shots[0].selected_attempt is None
+    assert result.shots[0].stale is True
+    assert result.shots[0].plan_stale is True
+    assert result.shots[0].attempts == project.shots[0].attempts
+    assert result.shots[1] == project.shots[1]
+
+
+def test_apply_continuity_edit_can_clear_source_without_rewriting_recorded_plan():
+    project = _production_project()
+    original_plan = project.shots[1].plan
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={"shot_2": {"continuity": "hard_cut", "from_shot": None}}
+        ),
+    )
+
+    edited = result.shots[1]
+    assert edited.continuity == "hard_cut"
+    assert edited.from_shot is None
+    assert edited.state_revision == 1
+    assert edited.stale is True
+    assert edited.plan_stale is True
+    assert edited.plan == original_plan
+    assert edited.plan is not None
+    assert edited.plan.effective_continuity == "from_shot"
+    assert edited.plan.first_frame_source == "shot_1"
+
+
+def test_apply_character_edit_invalidates_only_referencing_shots():
+    project = _production_project()
+    project.shots[1].characters = []
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            scene_plan={
+                "characters": [{"id": "wang_miao", "name": "Older Wang Miao"}]
+            }
+        ),
+    )
+
+    assert result.scene_plan is not None
+    assert result.scene_plan.characters[0].name == "Older Wang Miao"
+    assert result.shots[0].state_revision == 1
+    assert result.shots[0].stale is True
+    assert result.shots[0].plan_stale is True
+    assert result.shots[1] == project.shots[1]
+
+
+def test_apply_scene_metadata_edit_invalidates_only_shots_in_that_scene():
+    payload = _project_payload()
+    payload["scene_plan"]["scenes"].append(
+        {
+            "heading": "Street - Dawn",
+            "location": "Street",
+            "time_of_day": "dawn",
+        }
+    )
+    payload["shots"][1]["scene_index"] = 1
+    project = Project(**payload)
+    scenes = project.scene_plan.model_dump()["scenes"]
+    scenes[0]["location"] = "Courtyard"
+
+    result = apply_changes(project, ProjectChanges(scene_plan={"scenes": scenes}))
+
+    assert result.scene_plan is not None
+    assert result.scene_plan.scenes[0].location == "Courtyard"
+    assert result.scene_plan.scenes[1].location == "Street"
+    assert result.shots[0].state_revision == 1
+    assert result.shots[0].stale is True
+    assert result.shots[0].plan_stale is True
+    assert result.shots[1] == project.shots[1]
+
+
+def test_apply_reorder_invalidates_only_changed_frame_dependencies():
+    project = _three_shot_project()
+
+    result = apply_changes(
+        project, ProjectChanges(shot_order=["shot_1", "shot_3", "shot_2"])
+    )
+
+    assert [shot.id for shot in result.shots] == ["shot_1", "shot_3", "shot_2"]
+    shots = {shot.id: shot for shot in result.shots}
+    assert shots["shot_3"].state_revision == 1
+    assert shots["shot_3"].stale is True
+    assert shots["shot_3"].plan_stale is True
+    assert shots["shot_2"].state_revision == 0
+    assert shots["shot_2"].stale is False
+    assert shots["shot_2"].plan_stale is False
+    assert shots["shot_1"].state_revision == 0
+
+
+def test_apply_remove_invalidates_shot_whose_predecessor_changed():
+    project = _three_shot_project()
+
+    result = apply_changes(project, ProjectChanges(remove_shots=["shot_2"]))
+
+    assert [shot.id for shot in result.shots] == ["shot_1", "shot_3"]
+    assert result.shots[0].state_revision == 0
+    assert result.shots[1].state_revision == 1
+    assert result.shots[1].stale is True
+    assert result.shots[1].plan_stale is True
+
+
+def test_apply_rejects_removing_a_referenced_shot_without_mutating_input():
+    project = _production_project()
+    before = project.model_dump()
+
+    with pytest.raises(ProjectValidationError, match="removed shot"):
+        apply_changes(project, ProjectChanges(remove_shots=["shot_1"]))
+
+    assert project.model_dump() == before
+
+
+@pytest.mark.parametrize(
+    "shot_order",
+    [
+        ["shot_1"],
+        ["shot_1", "shot_1"],
+        ["shot_1", "missing_shot"],
+        ["shot_1", "shot_2", "shot_3"],
+    ],
+)
+def test_apply_shot_order_requires_every_current_id_exactly_once(shot_order: list[str]):
+    project = _production_project()
+    before = project.model_dump()
+
+    with pytest.raises(ProjectValidationError, match="shot_order"):
+        apply_changes(project, ProjectChanges(shot_order=shot_order))
+
+    assert project.model_dump() == before
+
+
+def test_apply_add_shot_appends_and_materializes_safe_persisted_plan():
+    project = _production_project()
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            add_shots=[
+                {
+                    "id": "shot_3",
+                    "scene_index": 0,
+                    "beat": "A new beat",
+                    "characters": ["wang_miao"],
+                    "duration": 8,
+                    "continuity": "hard_cut",
+                    "plan": {"prompt": "Hold still", "duration": 8},
+                }
+            ]
+        ),
+    )
+
+    assert [shot.id for shot in result.shots] == ["shot_1", "shot_2", "shot_3"]
+    added = result.shots[2]
+    assert isinstance(added.plan, ShotPromptPlan)
+    assert added.plan.prompt == "Hold still"
+    assert added.plan.duration == 8
+    assert added.plan.effective_continuity == "hard_cut"
+    assert added.plan.first_frame_source is None
+    assert added.plan.first_frame_attempt is None
+    assert added.state_revision == 0
+    assert added.plan_stale is False
+    assert added.stale is False
+    assert [shot.id for shot in project.shots] == ["shot_1", "shot_2"]
+
+
+def test_apply_added_continue_previous_plan_uses_safe_hard_cut_fallback():
+    project = Project(**_project_payload())
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            add_shots=[
+                {
+                    "id": "shot_3",
+                    "scene_index": 0,
+                    "beat": "Continue the action",
+                    "duration": 6,
+                    "continuity": "continue_previous",
+                    "plan": {"prompt": "Continue the camera move"},
+                }
+            ]
+        ),
+    )
+
+    plan = result.shots[-1].plan
+    assert isinstance(plan, ShotPromptPlan)
+    assert plan.effective_continuity == "hard_cut"
+    assert plan.first_frame_source is None
+    assert plan.first_frame_attempt is None
+
+
+def test_apply_added_from_shot_plan_preserves_source_but_not_client_attempt():
+    project = _production_project()
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            add_shots=[
+                {
+                    "id": "shot_3",
+                    "scene_index": 0,
+                    "beat": "Reuse the first frame",
+                    "duration": 6,
+                    "continuity": "from_shot",
+                    "from_shot": "shot_1",
+                    "plan": {"prompt": "Start from the source frame"},
+                }
+            ]
+        ),
+    )
+
+    plan = result.shots[-1].plan
+    assert isinstance(plan, ShotPromptPlan)
+    assert plan.effective_continuity == "from_shot"
+    assert plan.first_frame_source == "shot_1"
+    assert plan.first_frame_attempt is None
+
+
+@pytest.mark.parametrize(
+    ("new_shot", "message"),
+    [
+        (
+            {
+                "id": "shot_1",
+                "scene_index": 0,
+                "beat": "Duplicate id",
+                "duration": 6,
+                "continuity": "hard_cut",
+            },
+            "duplicate shot id",
+        ),
+        (
+            {
+                "id": "shot_3",
+                "scene_index": 1,
+                "beat": "Invalid scene",
+                "duration": 6,
+                "continuity": "hard_cut",
+            },
+            "scene_index",
+        ),
+        (
+            {
+                "id": "shot_3",
+                "scene_index": 0,
+                "beat": "Invalid continuity",
+                "duration": 6,
+                "continuity": "from_shot",
+                "from_shot": "shot_3",
+            },
+            "earlier shot",
+        ),
+    ],
+)
+def test_apply_add_shot_validates_id_scene_index_and_continuity(
+    new_shot: dict, message: str
+):
+    project = _production_project()
+    before = project.model_dump()
+
+    with pytest.raises(ProjectValidationError, match=message):
+        apply_changes(project, ProjectChanges(add_shots=[new_shot]))
+
+    assert project.model_dump() == before
+
+
+def test_apply_add_shots_rejects_duplicate_new_ids():
+    project = Project(**_project_payload())
+    new_shot = {
+        "id": "shot_3",
+        "scene_index": 0,
+        "beat": "A new beat",
+        "duration": 6,
+        "continuity": "hard_cut",
+    }
+    before = project.model_dump()
+
+    with pytest.raises(ProjectValidationError, match="duplicate shot id"):
+        apply_changes(project, ProjectChanges(add_shots=[new_shot, new_shot]))
+
+    assert project.model_dump() == before
+
+
+def test_apply_invalid_shot_change_leaves_input_project_unchanged():
+    project = _production_project()
+    before = project.model_dump()
+
+    with pytest.raises(ProjectValidationError, match="unknown shot"):
+        apply_changes(
+            project, ProjectChanges(shots={"missing_shot": {"beat": "Invalid"}})
+        )
+
+    assert project.model_dump() == before
+
+
+def test_apply_completed_project_edit_leaves_complete_status():
+    project = _production_project()
+    project.status = "complete"
+
+    result = apply_changes(project, ProjectChanges(title="A new edit"))
+
+    assert result.status == "scene_ready"
+    assert project.status == "complete"
+
+
+def test_apply_noop_changes_return_deep_copy_without_revision_or_invalidation():
+    project = _production_project()
+
+    changes = ProjectChanges(
+        title=project.title,
+        shots={"shot_1": {"plan": {"prompt": "shot_1 original prompt"}}},
+        shot_order=["shot_1", "shot_2"],
+    )
+    result = apply_changes(project, changes)
+
+    assert result is not project
+    assert result.shots[0] is not project.shots[0]
+    assert result.model_dump() == project.model_dump()
+    assert diff_changes(project, changes) == []
+
+
+def test_diff_changes_returns_only_editable_path_before_after_entries():
+    project = _production_project()
+
+    diff = diff_changes(
+        project,
+        ProjectChanges(
+            title="Preview title",
+            shots={"shot_1": {"plan": {"prompt": "Preview prompt"}}},
+        ),
+    )
+
+    assert diff == [
+        {"path": "title", "before": "Test project", "after": "Preview title"},
+        {
+            "path": "shots.shot_1.plan.prompt",
+            "before": "shot_1 original prompt",
+            "after": "Preview prompt",
+        },
+    ]
+    assert all(set(entry) == {"path", "before", "after"} for entry in diff)
+    assert project.title == "Test project"
+    assert project.shots[0].plan is not None
+    assert project.shots[0].plan.prompt == "shot_1 original prompt"
