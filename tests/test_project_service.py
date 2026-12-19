@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import realizer.project_service as project_service_module
+from realizer import taskboard
 from realizer.config import Settings
 from realizer.h3 import TaskInfo
 from realizer.project_service import ProjectService
@@ -1392,5 +1393,212 @@ def test_direct_generate_review_failure_bumps_revision_and_retains_attempt(tmp_p
         assert attempt.technical_pass is True
         assert attempt.technical["passed"] is True
         assert "review offline" in attempt.error
+
+
+async def make_mix_ready_project(tmp_path: Path):
+    service, store, director, _ = make_generation_service(tmp_path)
+    director.plan = ScriptPlan(
+        title="Mix film",
+        scenes=[
+            PlanScene(
+                heading="ROOM - NIGHT",
+                shots=[
+                    PlanShot(
+                        id="shot_1",
+                        beat="Wang reads",
+                        duration=6,
+                        continuity="hard_cut",
+                        prompt_brief="mix this shot",
+                    )
+                ],
+            )
+        ],
+    )
+    project = service.create_project("Mix film", "Screenplay")
+    await service.plan_scene(project.id)
+    planned = await service.plan_shot(project.id, "shot_1")
+    accept_shot(planned, "shot_1")
+    attempt = planned.shots[0].attempts[0]
+    attempt.review = {"accepted": True, "score": 91}
+    write_attempt_media(store, planned, attempt)
+    store.save(planned)
+
+    mix_calls = []
+
+    def fake_mix(film, picks, out):
+        mix_calls.append(
+            {
+                "title": film.title,
+                "prompt": film.shots[0].prompt,
+                "duration": film.shots[0].duration,
+                "clips": [pick.clip_path for pick in picks],
+            }
+        )
+        out = Path(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(f"mixed master {len(mix_calls)}".encode())
+        return {"fps": 24, "frames": 144, "cuts": [], "tracks": []}
+
+    service.mixer = fake_mix
+    return service, store, planned, mix_calls
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["no_shots", "missing", "unaccepted", "stale", "flagged_stale", "plan_stale"],
+)
+def test_mix_refuses_unready_shots_without_changing_project(tmp_path, problem):
+    async def scenario():
+        service, store, planned, mix_calls = await make_mix_ready_project(tmp_path)
+        if problem == "no_shots":
+            planned.shots = []
+        else:
+            shot = planned.shots[0]
+            if problem == "missing":
+                shot.selected_attempt = None
+            elif problem == "unaccepted":
+                shot.attempts[0].accepted = False
+            elif problem == "stale":
+                shot.attempts[0].state_revision = shot.state_revision - 1
+            elif problem == "flagged_stale":
+                shot.stale = True
+            elif problem == "plan_stale":
+                shot.plan_stale = True
+        store.save(planned)
+        before = store.load(planned.id).model_dump()
+
+        with pytest.raises(ProjectConflict, match="mix|accepted|current|stale|plan"):
+            await service.mix(planned.id)
+        assert store.load(planned.id).model_dump() == before
+
+        with pytest.raises(ProjectConflict, match="mix|accepted|current|stale|plan"):
+            service.start_mix(planned.id)
+        assert store.load(planned.id).model_dump() == before
+        assert mix_calls == []
+
+    asyncio.run(scenario())
+
+
+def test_start_mix_writes_complete_master_report_and_task_center_entry(tmp_path):
+    async def scenario():
+        service, store, planned, mix_calls = await make_mix_ready_project(tmp_path)
+
+        started = service.start_mix(planned.id)
+        finished = await service.wait_for_job(planned.id, timeout=1)
+
+        assert started.kind == "mix"
+        assert started.shot_id is None
+        assert finished.status == "succeeded"
+        assert finished.error is None
+        result = store.load(planned.id)
+        assert result.active_job is None
+        assert result.last_job == finished
+        assert result.status == "complete"
+        assert result.revision == planned.revision + 1
+        assert result.master is not None
+        assert result.master.clip == "master.mp4"
+        assert result.master.contact_sheet == "master.jpg"
+        assert result.master.technical["passed"] is True
+
+        directory = store.project_dir(planned.id)
+        assert (directory / "master.mp4").read_bytes() == b"mixed master 1"
+        assert (directory / "master.jpg").read_bytes() == b"fake contact sheet"
+        assert len(mix_calls) == 1
+        assert mix_calls[0]["title"] == "Mix film"
+        assert mix_calls[0]["prompt"] == "prompt: mix this shot"
+        assert mix_calls[0]["duration"] == 6
+        assert mix_calls[0]["clips"] == [
+            str(directory / "shots" / "shot_1" / "attempt-01.mp4")
+        ]
+
+        report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        assert report["status"] == "complete"
+        assert report["review_method"] == "video_path"
+        assert report["master"]["clip_path"] == "master.mp4"
+        assert report["master"]["contact_sheet_path"] == "master.jpg"
+        assert report["master"]["passed"] is True
+        report_shot = report["shots"][0]
+        project_shot = result.shots[0]
+        project_attempt = project_shot.attempts[0]
+        expected_attempt = {
+            "attempt": 1,
+            "seed": 123,
+            "clip": "shots/shot_1/attempt-01.mp4",
+            "contact_sheet": "shots/shot_1/attempt-01.jpg",
+            "state_revision": project_shot.state_revision,
+            "technical": {},
+            "technical_pass": True,
+            "review": {"accepted": True, "score": 91},
+            "accepted": True,
+            "error": None,
+            "created_at": project_attempt.created_at,
+        }
+        assert report_shot["shot_id"] == project_shot.id
+        assert report_shot["beat"] == project_shot.beat
+        assert report_shot["plan"]["prompt"] == project_shot.plan.prompt
+        assert report_shot["selected_attempt"] == 1
+        assert report_shot["attempts"] == [expected_attempt]
+        assert report_shot["selected"] == expected_attempt
+        assert report_shot["accepted"] is True
+
+        listing = taskboard.list_tasks(store.data_dir, tmp_path)
+        assert listing["errors"] == []
+        assert [task["id"] for task in listing["tasks"]] == [planned.id]
+        task = listing["tasks"][0]
+        assert task["status"] == "complete"
+        assert task["shot_count"] == 1
+        assert task["accepted_count"] == 1
+        assert task["master_url"] == (
+            f"/api/film-tasks/{planned.id}/media/master.mp4"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_completed_edit_archives_snapshot_and_direct_remix_reuses_project_id(tmp_path):
+    async def scenario():
+        service, store, planned, mix_calls = await make_mix_ready_project(tmp_path)
+        directory = store.project_dir(planned.id)
+        first = await service.mix(planned.id)
+        old_project_json = (directory / "project.json").read_bytes()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"][0]["id"] == first.id
+
+        changed = service.apply_changes(
+            planned.id, ProjectChanges(title="New cut"), first.revision
+        )
+
+        assert changed.id == first.id
+        assert changed.status == "scene_ready"
+        assert changed.master is None
+        assert not (directory / "report.json").exists()
+        assert not (directory / "master.mp4").exists()
+        assert not (directory / "master.jpg").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+        archives = list((directory / "archive").iterdir())
+        assert len(archives) == 1
+        archived = archives[0]
+        assert (archived / "project.json").read_bytes() == old_project_json
+        assert (archived / "master.mp4").read_bytes() == b"mixed master 1"
+        assert (archived / "master.jpg").read_bytes() == b"fake contact sheet"
+        old_report = json.loads((archived / "report.json").read_text(encoding="utf-8"))
+        assert old_report["title"] == "Mix film"
+        assert old_report["status"] == "complete"
+
+        second = await service.mix(planned.id)
+
+        assert second.id == first.id
+        assert second.title == "New cut"
+        assert second.status == "complete"
+        assert second.master is not None
+        assert (directory / "master.mp4").read_bytes() == b"mixed master 2"
+        assert (directory / "master.jpg").is_file()
+        new_report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        assert new_report["title"] == "New cut"
+        assert new_report["status"] == "complete"
+        listing = taskboard.list_tasks(store.data_dir, tmp_path)
+        assert listing["errors"] == []
+        assert [task["id"] for task in listing["tasks"]] == [planned.id]
+        assert len(mix_calls) == 2
+        assert len(list((directory / "archive").iterdir())) == 1
 
     asyncio.run(scenario())

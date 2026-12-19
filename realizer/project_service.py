@@ -1,8 +1,8 @@
-"""Studio project orchestration, persistent jobs, planning, and generation.
+"""Studio project orchestration, persistent jobs, production, and mixing.
 
-Mixing, chat, and HTTP routes intentionally live outside this task's scope. The
-service keeps project edits synchronous and runs jobs as asyncio tasks while
-persisting their observable state in project.json.
+Chat and HTTP routes intentionally live outside this task's scope. The service
+keeps project edits synchronous and runs jobs as asyncio tasks while persisting
+their observable state in project.json.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import asyncio
 import logging
 import time
 import uuid
+from dataclasses import asdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,9 @@ from .agent_film import (
     _technical_payload,
 )
 from .config import Settings
+from .film_mix import mix as mix_film
+from .film_project import Project as FilmProject
+from .film_project import Shot as FilmShot
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import extract_last_frame
 from .project_store import ProjectStore
@@ -35,6 +39,7 @@ from .projects import (
     ProjectChanges,
     ProjectConflict,
     ProjectJob,
+    ProjectMaster,
     ProjectNotFound,
     ProjectScene,
     ProjectScenePlan,
@@ -44,7 +49,7 @@ from .projects import (
     apply_changes as apply_project_changes,
 )
 from .scene import PlanShot
-from .studio import inspect_clip
+from .studio import ShotQualityReport, inspect_clip
 from .world import ShotPlan, WorldState
 
 log = logging.getLogger(__name__)
@@ -64,6 +69,7 @@ class ProjectService:
         director: Any | None = None,
         h3_factory: Callable[[Settings], Any] | None = None,
         inspector: Callable[..., Any] | None = None,
+        mixer: Callable[..., Any] | None = None,
         score_threshold: float = 60.0,
     ) -> None:
         self.settings = settings
@@ -71,6 +77,7 @@ class ProjectService:
         self.director = director
         self.h3_factory = h3_factory or build_h3
         self.inspector = inspector or inspect_clip
+        self.mixer = mixer or mix_film
         self.score_threshold = float(score_threshold)
         self._h3: Any | None = None
         self._locks: dict[str, asyncio.Lock] = {}
@@ -151,6 +158,15 @@ class ProjectService:
             shot_id=shot_id,
             validate=lambda project: self._validate_generate(project, shot_id),
             operation=lambda project: self._generate(project, shot_id, seed=seed),
+        )
+
+    def start_mix(self, project_id: str) -> ProjectJob:
+        return self._start_job(
+            project_id,
+            kind="mix",
+            shot_id=None,
+            validate=self._validate_mix,
+            operation=self._mix,
         )
 
     async def wait_for_job(self, project_id: str, timeout: float = 300) -> ProjectJob:
@@ -694,6 +710,82 @@ class ProjectService:
         if self._h3 is None:
             self._h3 = self.h3_factory(self.settings)
         return self._h3
+
+    # -------------------------------------------------------------------- mix
+
+    async def mix(self, project_id: str) -> Project:
+        async with self._lock(project_id):
+            project = self.store.load(project_id)
+            self._ensure_no_active_job(project)
+            self._validate_mix(project)
+            result = await self._mix(project)
+            result.revision += 1
+            result.updated_at = time.time()
+            self.store.save(result)
+            return result
+
+    def _validate_mix(self, project: Project) -> None:
+        if not project.shots:
+            raise ProjectConflict("mix requires at least one shot")
+        for shot in project.shots:
+            if shot.plan_stale or shot.plan is None:
+                raise ProjectConflict(
+                    f"shot {shot.id} needs a current plan before mix"
+                )
+            if shot.stale:
+                raise ProjectConflict(
+                    f"shot {shot.id} is stale; accept a current attempt before mix"
+                )
+            if self._accepted_attempt(shot) is None:
+                raise ProjectConflict(
+                    f"shot {shot.id} needs a current accepted selected attempt before mix"
+                )
+
+    async def _mix(self, project: Project) -> Project:
+        self._validate_mix(project)
+        directory = self.store.project_dir(project.id)
+        selected_reports: list[ShotQualityReport] = []
+        selected_shots: list[FilmShot] = []
+        for shot in project.shots:
+            attempt = self._accepted_attempt(shot)
+            assert attempt is not None and shot.plan is not None
+            clip = self.store.media_path(project.id, attempt.clip)
+            report = await asyncio.to_thread(
+                self.inspector,
+                clip,
+                name=f"{shot.id}-attempt-{attempt.attempt:02}",
+                allow_silent=True,
+                allow_static=shot.allow_static,
+            )
+            selected_reports.append(report)
+            selected_shots.append(
+                FilmShot(
+                    prompt=shot.plan.prompt,
+                    duration=shot.plan.duration,
+                    original_db=0,
+                    allow_static=shot.allow_static,
+                )
+            )
+
+        film = FilmProject(title=project.title, shots=selected_shots)
+        master = directory / "master.mp4"
+        await asyncio.to_thread(self.mixer, film, selected_reports, master)
+        final = await asyncio.to_thread(
+            self.inspector,
+            master,
+            name="master",
+            contact_sheet_out=directory / "master.jpg",
+            allow_static=True,
+        )
+        project.master = ProjectMaster(
+            clip="master.mp4",
+            contact_sheet="master.jpg",
+            technical=asdict(final),
+        )
+        project.status = "complete"
+        project.updated_at = time.time()
+        self.store.write_report(project)
+        return project
 
     # ----------------------------------------------------------------- accept
 
