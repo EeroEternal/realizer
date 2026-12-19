@@ -8,10 +8,14 @@ state in project.json.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
+import shutil
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -32,13 +36,14 @@ from .film_project import Project as FilmProject
 from .film_project import Shot as FilmShot
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import extract_last_frame
-from .project_store import ProjectStore
+from .project_store import ProjectStore, _atomic_write_json
 from .projects import (
     ChatMessage,
     Project,
     ProjectAttempt,
     ProjectChanges,
     ProjectConflict,
+    ProjectError,
     ProjectJob,
     ProjectMaster,
     ProjectNotFound,
@@ -60,6 +65,16 @@ log = logging.getLogger(__name__)
 _CONTINUITY_WARNING = "No previous accepted frame; treated as a hard cut."
 _CHAT_HISTORY_LIMIT = 20
 _H3_GENERATION_LOCK = asyncio.Lock()
+
+
+@dataclass
+class _MixTransaction:
+    token: str
+    persisted: Project
+    archive: Path | None
+    stage_clip: Path
+    stage_sheet: Path
+    recovery_path: Path
 
 
 class ProjectService:
@@ -86,7 +101,11 @@ class ProjectService:
         self._h3: Any | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._pending_mix: dict[str, _MixTransaction] = {}
+        self._mix_archives: dict[str, Path | None] = {}
+        self._recover_mix_transactions()
         self._recover_interrupted_jobs()
+        self._recover_terminal_reports()
 
     # ------------------------------------------------------------- basic CRUD
 
@@ -131,6 +150,8 @@ class ProjectService:
         self._archive_completed(project, candidate, "edit completed project")
         candidate.updated_at = time.time()
         self.store.save(candidate)
+        if project.status == "complete":
+            self.store.withdraw_completed(project.id)
         return candidate
 
     async def chat(self, project_id: str, message: str) -> dict[str, Any]:
@@ -300,6 +321,13 @@ class ProjectService:
             raise ProjectConflict(f"project {project_id} has an active job")
         validate(project)
 
+        if kind == "mix" and project.status == "complete":
+            # Capture the completed project before queued/running job metadata can
+            # change project.json. Media/report stay active until commit or rollback.
+            self._mix_archives[project_id] = self.store.archive(
+                project_id, "re-mix completed project", withdraw=False
+            )
+
         job = ProjectJob(id=uuid.uuid4().hex, kind=kind, shot_id=shot_id)
         project.active_job = job
         project.updated_at = time.time()
@@ -330,6 +358,7 @@ class ProjectService:
             job.started_at = time.time()
             project.updated_at = job.started_at
             self.store.save(project)
+            persisted = project.model_copy(deep=True)
 
             try:
                 result = await operation(project)
@@ -347,9 +376,20 @@ class ProjectService:
                 result.last_job = finished
                 result.revision += 1
                 result.updated_at = finished.finished_at
-                self.store.save(result)
                 if finished.kind == "mix":
-                    self.store.write_report(result)
+                    self._commit_mix(result)
+                else:
+                    self.store.save(result)
+                    if persisted.status == "complete" and result.status != "complete":
+                        self.store.withdraw_completed(result.id)
+            except asyncio.CancelledError as exc:
+                transaction = self._pending_mix.pop(project_id, None)
+                if transaction is not None:
+                    shutil.rmtree(transaction.stage_clip.parent, ignore_errors=True)
+                    transaction.recovery_path.unlink(missing_ok=True)
+                self._mix_archives.pop(project_id, None)
+                self._record_job_failure(project_id, job_id, exc)
+                raise
             except Exception as exc:
                 # A terminal-success write can fail before os.replace. Reload the
                 # persisted running job and make one atomic failure-write attempt.
@@ -357,7 +397,7 @@ class ProjectService:
                 self._record_job_failure(project_id, job_id, exc)
 
     def _record_job_failure(
-        self, project_id: str, job_id: str, exc: Exception
+        self, project_id: str, job_id: str, exc: BaseException
     ) -> None:
         latest = self.store.load(project_id)
         running = latest.active_job
@@ -367,7 +407,11 @@ class ProjectService:
             update={
                 "status": "failed",
                 "finished_at": time.time(),
-                "error": redact_absolute_paths(str(exc)),
+                "error": (
+                    "job cancelled"
+                    if isinstance(exc, asyncio.CancelledError)
+                    else redact_absolute_paths(str(exc))
+                ),
             }
         )
         latest.active_job = None
@@ -375,6 +419,77 @@ class ProjectService:
         latest.revision += 1
         latest.updated_at = finished.finished_at
         self.store.save(latest)
+
+    def _recover_mix_transactions(self) -> None:
+        """Resolve any crash window between media/report and project publication."""
+        for summary in self.store.list_projects():
+            project = self.store.load(summary["id"])
+            directory = self.store.project_dir(project.id)
+            for recovery_path in directory.glob(".mix-*.json"):
+                try:
+                    payload = json.loads(recovery_path.read_text(encoding="utf-8"))
+                    archive_name = payload.get("archive")
+                    if archive_name is not None and Path(archive_name).name != archive_name:
+                        raise ProjectValidationError("invalid mix recovery archive")
+                    archive = (
+                        directory / "archive" / archive_name
+                        if archive_name is not None
+                        else None
+                    )
+                    committed = bool(
+                        project.status == "complete"
+                        and project.active_job is None
+                        and project.revision == payload.get("revision")
+                        and project.master is not None
+                        and project.master.created_at == payload.get("master_created_at")
+                    )
+                    if committed:
+                        if not self.store.report_matches(project):
+                            self.store.write_report(project)
+                    else:
+                        self._rollback_mix_media(directory, archive)
+                    stage_name = payload.get("stage")
+                    if isinstance(stage_name, str) and Path(stage_name).name == stage_name:
+                        shutil.rmtree(directory / ".staging" / stage_name, ignore_errors=True)
+                    recovery_path.unlink(missing_ok=True)
+                except (OSError, ValueError, TypeError, ProjectError) as exc:
+                    log.error(
+                        "could not recover mix transaction %s: %s", recovery_path, exc
+                    )
+
+    def _recover_terminal_reports(self) -> None:
+        """Repair durable reports for terminal mixes and withdraw stale ones."""
+        for summary in self.store.list_projects():
+            project = self.store.load(summary["id"])
+            if project.active_job is not None:
+                continue
+            directory = self.store.project_dir(project.id)
+            if project.status == "complete" and project.master is not None:
+                try:
+                    if not self.store.report_matches(project):
+                        self.store.write_report(project)
+                except Exception as exc:
+                    log.error("could not recover report for %s: %s", project.id, exc)
+                    project.status = "scene_ready"
+                    project.master = None
+                    if (
+                        project.last_job is not None
+                        and project.last_job.kind == "mix"
+                        and project.last_job.status == "succeeded"
+                    ):
+                        project.last_job = project.last_job.model_copy(
+                            update={
+                                "status": "failed",
+                                "finished_at": time.time(),
+                                "error": "completed report recovery failed",
+                            }
+                        )
+                    project.revision += 1
+                    project.updated_at = time.time()
+                    self.store.save(project)
+                    self.store.withdraw_completed(project.id)
+            elif project.status != "complete" and (directory / "report.json").exists():
+                self.store.withdraw_completed(project.id)
 
     def _recover_interrupted_jobs(self) -> None:
         """Fail persisted unfinished jobs left by a previous server process."""
@@ -409,7 +524,7 @@ class ProjectService:
         """Archive a complete snapshot before any validated replacement is saved."""
         if persisted.status != "complete":
             return
-        self.store.archive(persisted.id, reason)
+        self.store.archive(persisted.id, reason, withdraw=False)
         candidate.status = "scene_ready"
         candidate.master = None
 
@@ -427,10 +542,13 @@ class ProjectService:
         async with self._lock(project_id):
             project = self.store.load(project_id)
             self._ensure_no_active_job(project)
+            was_complete = project.status == "complete"
             result = await self._plan_scene(project, replace=replace)
             result.revision += 1
             result.updated_at = time.time()
             self.store.save(result)
+            if was_complete:
+                self.store.withdraw_completed(project.id)
             return result
 
     @staticmethod
@@ -458,7 +576,7 @@ class ProjectService:
         script_plan = await director.plan_scene(project.script, constraints=constraints)
 
         if replace and (project.scene_plan is not None or project.shots):
-            self.store.archive(project.id, "replan scene")
+            self.store.archive(project.id, "replan scene", withdraw=False)
 
         project.scene_plan = ProjectScenePlan(
             title=script_plan.title,
@@ -488,10 +606,13 @@ class ProjectService:
         async with self._lock(project_id):
             project = self.store.load(project_id)
             self._ensure_no_active_job(project)
+            was_complete = project.status == "complete"
             result = await self._plan_shot(project, shot_id)
             result.revision += 1
             result.updated_at = time.time()
             self.store.save(result)
+            if was_complete:
+                self.store.withdraw_completed(project.id)
             return result
 
     async def _plan_shot(self, project: Project, shot_id: str) -> Project:
@@ -508,15 +629,31 @@ class ProjectService:
         source_attempt: ProjectAttempt | None = None
         effective_continuity = shot.continuity
         continuity_note: str | None = None
+        first_frame: Path | None = None
         if shot.continuity == "continue_previous":
             predecessor = project.shots[shot_index - 1] if shot_index > 0 else None
             accepted = self._accepted_attempt(predecessor)
-            if predecessor is None or accepted is None:
+            candidate_frame = (
+                self._selected_frame_path(project.id, predecessor)
+                if predecessor is not None and accepted is not None
+                else None
+            )
+            if (
+                predecessor is None
+                or accepted is None
+                or candidate_frame is None
+                or not candidate_frame.is_file()
+            ):
                 effective_continuity = "hard_cut"
-                continuity_note = _CONTINUITY_WARNING
-                log.warning("shot %s: %s", shot.id, _CONTINUITY_WARNING)
+                continuity_note = (
+                    "Previous accepted last frame file is missing; treated as a hard cut."
+                    if accepted is not None
+                    else _CONTINUITY_WARNING
+                )
+                log.warning("shot %s: %s", shot.id, continuity_note)
             else:
                 source, source_attempt = predecessor, accepted
+                first_frame = candidate_frame
         elif shot.continuity == "from_shot":
             source = next(
                 (item for item in project.shots[:shot_index] if item.id == shot.from_shot),
@@ -528,18 +665,16 @@ class ProjectService:
                     f"shot {shot.id} cannot continue from {shot.from_shot!r}: "
                     "that shot has no accepted current attempt/last frame"
                 )
+            first_frame = self._selected_frame_path(project.id, source)
+            if first_frame is None or not first_frame.is_file():
+                raise ProjectValidationError(
+                    f"shot {shot.id} cannot continue from {shot.from_shot!r}: "
+                    "the accepted last frame file is missing"
+                )
 
-        first_frame: Path | None = None
         base_clip: Path | None = None
         if source is not None and source_attempt is not None:
-            directory = self.store.project_dir(project.id)
-            first_frame = directory / "shots" / source.id / "selected-last.jpg"
-            recorded_clip = Path(source_attempt.clip)
-            base_clip = (
-                recorded_clip
-                if recorded_clip.is_absolute()
-                else directory / recorded_clip
-            )
+            base_clip = self.store.media_path(project.id, source_attempt.clip)
 
         director = self._get_director()
         runner = AgentFilmRunner(
@@ -607,6 +742,7 @@ class ProjectService:
         shot.continuity_warning = continuity_note
         shot.state_revision += 1
         shot.selected_attempt = None
+        shot.selected_frame = None
         shot.stale = bool(shot.attempts)
         shot.plan_stale = False
         shot.status = "planned"
@@ -625,7 +761,7 @@ class ProjectService:
             self._validate_generate(project, shot_id)
             try:
                 result = await self._generate(project, shot_id, seed=seed)
-            except Exception:
+            except BaseException:
                 # _generate persists failed status and any partial attempt data.
                 failed = self.store.load(project_id)
                 failed.revision += 1
@@ -644,17 +780,33 @@ class ProjectService:
                 f"shot {shot_id} needs a current plan; re-plan this shot before generating"
             )
 
+    def _next_attempt_number(self, project: Project, shot: ProjectShot) -> int:
+        """Never reuse a number whose media survived shot removal or a crash."""
+        numbers = {item.attempt for item in shot.attempts}
+        shot_dir = self.store.project_dir(project.id) / "shots" / shot.id
+        if shot_dir.is_dir():
+            for path in shot_dir.iterdir():
+                match = re.match(r"^attempt-(\d+)(?:\.|-)", path.name)
+                if match:
+                    numbers.add(int(match.group(1)))
+        return max(numbers, default=0) + 1
+
     async def _generate(
         self, project: Project, shot_id: str, *, seed: int | None = None
     ) -> Project:
         shot_index, shot = self._find_shot(project, shot_id)
         self._validate_generate(project, shot_id)
         assert shot.plan is not None
+        was_complete = project.status == "complete"
         self._archive_completed(project, project, "generate after completion")
         shot.status = "generating"
         project.updated_at = time.time()
         self.store.save(project)
+        if was_complete:
+            self.store.withdraw_completed(project.id)
         attempt_record: ProjectAttempt | None = None
+        clip_path: Path | None = None
+        sheet_path: Path | None = None
         try:
             first_frame = self._recorded_first_frame(project, shot)
             plan = clamp_plan(
@@ -670,18 +822,16 @@ class ProjectService:
                 ),
                 self.settings,
             )
-            attempt_no = max(
-                (item.attempt for item in shot.attempts), default=0
-            ) + 1
+            attempt_no = self._next_attempt_number(project, shot)
             attempt_seed = (
                 int(seed)
                 if seed is not None
                 else 1101 + shot_index * 100 + attempt_no
             )
-            directory = self.store.project_dir(project.id)
-            shot_dir = directory / "shots" / shot.id
             clip_relative = f"shots/{shot.id}/attempt-{attempt_no:02}.mp4"
             sheet_relative = f"shots/{shot.id}/attempt-{attempt_no:02}.jpg"
+            clip_path = self.store.media_path(project.id, clip_relative)
+            sheet_path = self.store.media_path(project.id, sheet_relative)
 
             async with _H3_GENERATION_LOCK:
                 h3 = self._get_h3()
@@ -694,7 +844,7 @@ class ProjectService:
                 info = await h3.wait(task)
                 if info.status != "succeeded" or not info.url:
                     raise H3Error(info.error or f"task {task}: {info.status}")
-                clip = await h3.download(info.url, directory / clip_relative)
+                clip = await h3.download(info.url, clip_path)
 
             attempt_record = ProjectAttempt(
                 attempt=attempt_no,
@@ -710,7 +860,7 @@ class ProjectService:
                 self.inspector,
                 clip,
                 name=f"attempt-{attempt_no:02}",
-                contact_sheet_out=shot_dir / f"attempt-{attempt_no:02}.jpg",
+                contact_sheet_out=sheet_path,
                 anchor_first_frame=plan.first_frame,
                 min_seam_psnr=self.settings.seam_psnr_warn,
                 allow_silent=True,
@@ -744,7 +894,13 @@ class ProjectService:
             attempt_record.error = None
             shot.status = "reviewed"
             return project
-        except Exception as exc:
+        except BaseException as exc:
+            if attempt_record is None:
+                # A cancelled/failed download was never committed as an attempt.
+                if clip_path is not None:
+                    clip_path.unlink(missing_ok=True)
+                if sheet_path is not None:
+                    sheet_path.unlink(missing_ok=True)
             if attempt_record is not None:
                 attempt_record.error = redact_absolute_paths(str(exc))
             shot.status = "failed"
@@ -784,13 +940,8 @@ class ProjectService:
                 f"shot {shot.id}'s recorded first-frame source changed or is missing; "
                 "re-plan this shot"
             )
-        first_frame = (
-            self.store.project_dir(project.id)
-            / "shots"
-            / source.id
-            / "selected-last.jpg"
-        )
-        if not first_frame.is_file():
+        first_frame = self._selected_frame_path(project.id, source)
+        if first_frame is None or not first_frame.is_file():
             raise ProjectConflict(
                 f"shot {shot.id}'s recorded first frame is missing; re-plan this shot"
             )
@@ -835,8 +986,7 @@ class ProjectService:
             result = await self._mix(project)
             result.revision += 1
             result.updated_at = time.time()
-            self.store.save(result)
-            self.store.write_report(result)
+            self._commit_mix(result)
             return result
 
     def _validate_mix(self, project: Project) -> None:
@@ -856,9 +1006,23 @@ class ProjectService:
                     f"shot {shot.id} needs a current accepted selected attempt before mix"
                 )
 
+    @staticmethod
+    async def _blocking_stage_call(func: Callable[..., Any], *args, **kwargs) -> Any:
+        """Do not remove staging until a cancelled worker has actually stopped."""
+        task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await task
+            except BaseException:
+                pass
+            raise
+
     async def _mix(self, project: Project) -> Project:
         self._validate_mix(project)
         directory = self.store.project_dir(project.id)
+        persisted = project.model_copy(deep=True)
         selected_reports: list[ShotQualityReport] = []
         selected_shots: list[FilmShot] = []
         for shot in project.shots:
@@ -882,16 +1046,36 @@ class ProjectService:
                 )
             )
 
-        film = FilmProject(title=project.title, shots=selected_shots)
-        master = directory / "master.mp4"
-        await asyncio.to_thread(self.mixer, film, selected_reports, master)
-        final = await asyncio.to_thread(
-            self.inspector,
-            master,
-            name="master",
-            contact_sheet_out=directory / "master.jpg",
-            allow_static=True,
+        archive = self._mix_archives.pop(project.id, None)
+        if archive is None and project.status == "complete":
+            archive = self.store.archive(
+                project.id, "re-mix completed project", withdraw=False
+            )
+
+        token = uuid.uuid4().hex
+        stage_clip = self.store.media_path(
+            project.id, f".staging/mix-{token}/master.mp4"
         )
+        stage_sheet = self.store.media_path(
+            project.id, f".staging/mix-{token}/master.jpg"
+        )
+        stage_clip.parent.mkdir(parents=True, exist_ok=True)
+        film = FilmProject(title=project.title, shots=selected_shots)
+        try:
+            await self._blocking_stage_call(
+                self.mixer, film, selected_reports, stage_clip
+            )
+            final = await self._blocking_stage_call(
+                self.inspector,
+                stage_clip,
+                name="master",
+                contact_sheet_out=stage_sheet,
+                allow_static=True,
+            )
+        except BaseException:
+            shutil.rmtree(stage_clip.parent, ignore_errors=True)
+            raise
+
         project.master = ProjectMaster(
             clip="master.mp4",
             contact_sheet="master.jpg",
@@ -899,7 +1083,62 @@ class ProjectService:
         )
         project.status = "complete"
         project.updated_at = time.time()
+        self._pending_mix[project.id] = _MixTransaction(
+            token=token,
+            persisted=persisted,
+            archive=archive,
+            stage_clip=stage_clip,
+            stage_sheet=stage_sheet,
+            recovery_path=directory / f".mix-{token}.json",
+        )
         return project
+
+    def _commit_mix(self, project: Project) -> None:
+        """Publish report and media, then expose terminal success atomically."""
+        transaction = self._pending_mix[project.id]
+        directory = self.store.project_dir(project.id)
+        assert project.master is not None
+        payload = {
+            "token": transaction.token,
+            "job_id": project.last_job.id if project.last_job else None,
+            "revision": project.revision,
+            "master_created_at": project.master.created_at,
+            "archive": transaction.archive.name if transaction.archive else None,
+            "stage": transaction.stage_clip.parent.name,
+        }
+        try:
+            _atomic_write_json(transaction.recovery_path, payload)
+            os.replace(transaction.stage_clip, directory / "master.mp4")
+            os.replace(transaction.stage_sheet, directory / "master.jpg")
+            # No successful job/complete project is saved before this durable write.
+            self.store.write_report(project)
+            self.store.save(project)
+        except BaseException:
+            # If rollback itself fails, leave the journal and staging in place so
+            # startup recovery can retry instead of hiding the incomplete commit.
+            self._rollback_mix_media(directory, transaction.archive)
+            latest = self.store.load(project.id)
+            if (
+                latest.revision == project.revision
+                and latest.status == "complete"
+                and latest.master == project.master
+            ):
+                # Also handle a save wrapper that fails after os.replace.
+                self.store.save(transaction.persisted)
+            self._pending_mix.pop(project.id, None)
+            shutil.rmtree(transaction.stage_clip.parent, ignore_errors=True)
+            transaction.recovery_path.unlink(missing_ok=True)
+            raise
+        self._pending_mix.pop(project.id, None)
+        shutil.rmtree(transaction.stage_clip.parent, ignore_errors=True)
+        transaction.recovery_path.unlink(missing_ok=True)
+
+    def _rollback_mix_media(self, directory: Path, archive: Path | None) -> None:
+        if archive is not None:
+            self.store.restore_archive_media(archive)
+            return
+        for name in ("report.json", "master.mp4", "master.jpg"):
+            (directory / name).unlink(missing_ok=True)
 
     # ----------------------------------------------------------------- accept
 
@@ -952,43 +1191,46 @@ class ProjectService:
                     f"{self.score_threshold}; override_review=True is required"
                 )
 
-            directory = self.store.project_dir(project.id)
-            recorded_clip = Path(selected.clip)
-            clip = (
-                recorded_clip
-                if recorded_clip.is_absolute()
-                else directory / recorded_clip
-            )
-            shot_dir = directory / "shots" / shot.id
-            selected_last = shot_dir / "selected-last.jpg"
-            temporary_frame = shot_dir / f"selected-last-{uuid.uuid4().hex}.tmp.jpg"
-            persisted = project.model_copy(deep=True)
+            clip = self.store.media_path(project.id, selected.clip)
+            frame_relative = f"shots/{shot.id}/attempt-{attempt_no:02}-last.jpg"
+            previous_frame = shot.selected_frame
+            if (
+                previous_frame != frame_relative
+                and self.store.media_path(project.id, frame_relative).exists()
+            ):
+                # A crashed earlier acceptance may have left an unreferenced
+                # artifact. Never overwrite or trust it; make a fresh immutable one.
+                frame_relative = (
+                    f"shots/{shot.id}/attempt-{attempt_no:02}-last-"
+                    f"{uuid.uuid4().hex}.jpg"
+                )
+            frame_path = self.store.media_path(project.id, frame_relative)
             previous_attempt = shot.selected_attempt
+            was_complete = project.status == "complete"
+            committed = False
             try:
-                # Never let a partial decode touch the frame used by the
-                # current selection; ffmpeg runs outside the event loop.
-                await asyncio.to_thread(extract_last_frame, clip, temporary_frame)
+                if previous_frame != frame_relative:
+                    # The new artifact is not referenced until the single metadata
+                    # save below. A crash can leave an orphan, never mixed provenance.
+                    await asyncio.to_thread(extract_last_frame, clip, frame_path)
                 self._archive_completed(project, project, "accept after completion")
                 for item in shot.attempts:
                     item.accepted = item.attempt == selected.attempt
                 shot.selected_attempt = selected.attempt
+                shot.selected_frame = frame_relative
                 shot.status = "accepted"
                 shot.stale = False
                 if previous_attempt != selected.attempt:
                     self._invalidate_frame_dependents(project, {shot.id})
                 project.revision += 1
                 project.updated_at = time.time()
-                # Save first: a metadata failure leaves the previous frame untouched.
                 self.store.save(project)
-            except Exception:
-                temporary_frame.unlink(missing_ok=True)
-                raise
-            try:
-                temporary_frame.replace(selected_last)
-            except Exception:
-                # The old frame is still in place; restore its matching metadata too.
-                temporary_frame.unlink(missing_ok=True)
-                self.store.save(persisted)
+                committed = True
+                if was_complete:
+                    self.store.withdraw_completed(project.id)
+            except BaseException:
+                if not committed and previous_frame != frame_relative:
+                    frame_path.unlink(missing_ok=True)
                 raise
             return project
 
@@ -1006,6 +1248,7 @@ class ProjectService:
                     continue
                 dependent.state_revision += 1
                 dependent.selected_attempt = None
+                dependent.selected_frame = None
                 dependent.status = "needs_plan"
                 dependent.plan_stale = True
                 dependent.stale = True
@@ -1018,6 +1261,16 @@ class ProjectService:
             if shot.id == shot_id:
                 return index, shot
         raise ProjectNotFound(f"shot not found: {shot_id}")
+
+    def _selected_frame_path(
+        self, project_id: str, shot: ProjectShot | None
+    ) -> Path | None:
+        if shot is None:
+            return None
+        relative = getattr(shot, "selected_frame", None) or (
+            f"shots/{shot.id}/selected-last.jpg"
+        )
+        return self.store.media_path(project_id, relative)
 
     @staticmethod
     def _accepted_attempt(shot: ProjectShot | None) -> ProjectAttempt | None:

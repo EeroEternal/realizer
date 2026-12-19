@@ -129,3 +129,39 @@ def test_parse_script_plan_maps_character_names_to_ids():
     payload["scenes"][0]["shots"][0]["characters"] = ["王邈"]
     plan = parse_script_plan(json.dumps(payload, ensure_ascii=False))
     assert plan.scenes[0].shots[0].characters == ["wang_miao"]
+
+
+@pytest.mark.parametrize(
+    "shot_id",
+    [
+        "../../outside",
+        "/tmp/studio-escape",
+        r"..\..\outside",
+        "shot/1",
+        r"shot\1",
+        ".",
+        "..",
+        ".hidden",
+        "shot.1",
+        "_shot",
+        "-shot",
+        "shot 1",
+    ],
+)
+def test_plan_shot_rejects_unsafe_filesystem_ids(shot_id):
+    payload = _plan_payload()
+    payload["scenes"][0]["shots"][0]["id"] = shot_id
+
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        parse_script_plan(json.dumps(payload))
+
+
+def test_script_plan_rejects_case_folded_shot_aliases():
+    payload = _plan_payload()
+    payload["scenes"][0]["shots"][0]["id"] = "Shot_1"
+    payload["scenes"][0]["shots"][1]["id"] = "shot_1"
+    payload["scenes"][0]["shots"][1]["continuity"] = "hard_cut"
+    payload["scenes"][0]["shots"][1]["from_shot"] = None
+
+    with pytest.raises(ValidationError, match="duplicate shot id"):
+        parse_script_plan(json.dumps(payload))

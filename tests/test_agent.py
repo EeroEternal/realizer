@@ -474,7 +474,8 @@ def test_agent_edit_project_parses_bounded_changes_and_context():
     )
     director = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
-        runtime=runtime,
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
     )
     project = {
         "title": "Old title",
@@ -503,7 +504,8 @@ def test_agent_edit_project_returns_empty_changes_for_questions():
     )
     director = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
-        runtime=runtime,
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
     )
 
     result = asyncio.run(
@@ -522,7 +524,8 @@ def test_agent_edit_project_retries_malformed_output():
     )
     director = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
-        runtime=runtime,
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
     )
 
     result = asyncio.run(director.edit_project({}, "Replace the script", []))
@@ -543,7 +546,8 @@ def test_agent_edit_project_rejects_forbidden_changes_after_retry():
     runtime = ScriptedRuntime([json.dumps(forbidden), json.dumps(forbidden)])
     director = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
-        runtime=runtime,
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
     )
 
     with pytest.raises(AgentError, match="edit_project failed"):
@@ -630,3 +634,64 @@ def test_agent_edit_project_system_prompt_schema_matches_project_changes():
         "first_frame_attempt",
     ):
         assert forbidden in section
+
+
+def _profile_tool_effects(markdown: str, action: str) -> list[str]:
+    """Evaluate the ordered wildcard/action rules emitted for OpenCode."""
+    frontmatter = markdown.split("---", 2)[1]
+    entries = []
+    for block in frontmatter.split("  - action:")[1:]:
+        lines = block.strip().splitlines()
+        rule_action = lines[0].strip().strip('"')
+        effect = next(
+            line.split(":", 1)[1].strip()
+            for line in lines
+            if line.strip().startswith("effect:")
+        )
+        if rule_action in {"*", action}:
+            entries.append(effect)
+    return entries
+
+
+def test_editor_profile_denies_shell_write_edit_and_arbitrary_reads(tmp_path):
+    settings = Settings(agent_profile="director", h3_provider="mock")
+
+    editor_path = write_agent_definition(
+        tmp_path, settings, DEFAULT_SKILLS, editor=True
+    )
+    lazy_runtime_path = write_agent_definition(
+        tmp_path,
+        settings.model_copy(update={"agent_profile": "director-editor"}),
+        DEFAULT_SKILLS,
+        editor=True,
+    )
+    director_path = write_agent_definition(tmp_path, settings, DEFAULT_SKILLS)
+
+    assert lazy_runtime_path == editor_path
+    editor = editor_path.read_text(encoding="utf-8")
+    director = director_path.read_text(encoding="utf-8")
+    assert editor_path.name == "director-editor.md"
+    for action in ("shell", "bash", "write", "edit", "read", "glob", "grep"):
+        assert _profile_tool_effects(editor, action)[-1] == "deny"
+    assert _profile_tool_effects(editor, "skill")[-1] == "allow"
+    assert _profile_tool_effects(director, "shell")[-1] == "allow"
+
+
+def test_edit_project_uses_only_the_separate_editor_runtime():
+    main = ScriptedRuntime([])
+    editor = ScriptedRuntime(
+        [json.dumps({"reply": "Preview only", "changes": {"title": "New title"}})]
+    )
+    director = AgentDirector(
+        Settings(agent_profile="director", h3_provider="mock"),
+        runtime=main,
+        editor_runtime=editor,
+    )
+
+    result = asyncio.run(director.edit_project({"title": "Old"}, "Rename it", []))
+
+    assert result["changes"] == {"title": "New title"}
+    assert main.calls == []
+    assert len(editor.calls) == 1
+    assert editor.calls[0][1] == []
+    assert json.loads(editor.calls[0][0])["task"] == "edit_project"

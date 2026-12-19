@@ -507,6 +507,49 @@ def test_archive_rejects_escaping_symlink_sources(tmp_path):
     assert (directory / "master.jpg").is_file()
 
 
+def test_archive_rejects_symlinked_destination(tmp_path):
+    store = make_store(tmp_path)
+    project = make_project()
+    store.save(project)
+    write_project_media(store, project)
+    directory = store.project_dir(project.id)
+    (directory / "report.json").write_text(
+        json.dumps({"status": "complete"}), encoding="utf-8"
+    )
+    outside = tmp_path / "outside-archive"
+    outside.mkdir()
+    try:
+        (directory / "archive").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+
+    with pytest.raises(ProjectError, match="archive destination"):
+        store.archive(project.id, "unsafe destination")
+
+    assert list(outside.iterdir()) == []
+    assert (directory / "master.mp4").read_bytes() == b"master"
+    assert (directory / "report.json").is_file()
+
+
+def test_stale_acceptance_is_not_counted_and_report_keeps_continuity_warning(tmp_path):
+    store = make_store(tmp_path)
+    project = make_project()
+    project.shots[0].stale = True
+    project.shots[0].continuity_warning = "Previous frame missing; hard cut used."
+    store.save(project)
+    write_project_media(store, project)
+
+    summary = store.list_projects()[0]
+    report_path = store.write_report(project)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert summary["accepted_count"] == 0
+    assert report["shots"][0]["accepted"] is False
+    assert report["shots"][0]["continuity_warning"] == (
+        "Previous frame missing; hard cut used."
+    )
+
+
 def test_write_report_requires_existing_master_clip(tmp_path):
     store = make_store(tmp_path)
     project = make_project()

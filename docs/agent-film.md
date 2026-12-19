@@ -33,6 +33,26 @@ Studio **不自动接受、不自动重拍，也不会在失败后自动重试�
 
 完成项目仍可编辑。首次后续编辑会把旧项目、成片和报告归档，并撤回活动报告，避免 `/tasks` 展示过期完成版本；重新合成会更新同一项目 ID 的报告，旧版本保留在 `archive/`。
 
+### Studio 回归验证
+
+以下命令从仓库根目录运行，不会启动 H3、真实 Agent 或图形浏览器；H3/Agent 边界由测试替身提供。Node 行为测试必须实际执行，不能用静态检查或跳过代替：
+
+```bash
+env NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \
+  .venv/bin/pytest \
+  tests/test_agent.py tests/test_scene.py tests/test_projects.py \
+  tests/test_project_store.py tests/test_project_service.py \
+  tests/test_project_api.py tests/test_web_studio.py -q
+node --test tests/web_studio_behavior.test.js
+node --check web/studio.js
+
+# 全量 Python 回归
+env NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \
+  .venv/bin/pytest -q
+```
+
+缺少 `ffprobe` 的环境需在结果中单独列出依赖它的既有 CLI 集成测试；Studio focused suite 和 Node 行为测试仍须全部通过。真实 H3 与图形浏览器验收由后续控制器执行，不属于上述离线命令。
+
 ## CLI 流程
 
 ```text

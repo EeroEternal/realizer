@@ -116,6 +116,78 @@ def test_project_rejects_duplicate_shot_ids():
         Project(**payload)
 
 
+@pytest.mark.parametrize(
+    "shot_id",
+    [
+        "../../outside",
+        "/tmp/studio-escape",
+        r"..\..\outside",
+        "shot/1",
+        r"shot\1",
+        ".",
+        "..",
+        ".hidden",
+        "shot.1",
+        "_shot",
+        "-shot",
+        "shot 1",
+    ],
+)
+def test_project_models_reject_unsafe_shot_ids(shot_id):
+    payload = _project_payload()
+    payload["shots"][0]["id"] = shot_id
+    payload["shots"][1]["from_shot"] = "shot_1"
+
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        Project(**payload)
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        NewShot(
+            id=shot_id,
+            scene_index=0,
+            beat="New shot",
+            duration=6,
+            continuity="hard_cut",
+        )
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ProjectChanges(shots={shot_id: {"beat": "Changed"}})
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ProjectChanges(remove_shots=[shot_id])
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ProjectChanges(shot_order=[shot_id])
+
+
+def test_project_rejects_case_folded_shot_aliases():
+    payload = _project_payload()
+    payload["shots"][0]["id"] = "Shot_1"
+    payload["shots"][1]["id"] = "shot_1"
+    payload["shots"][1]["continuity"] = "hard_cut"
+    payload["shots"][1]["from_shot"] = None
+
+    with pytest.raises(ValidationError, match="duplicate shot id"):
+        Project(**payload)
+
+
+@pytest.mark.parametrize("shot_id", ["../escape", r"bad\alias", "."])
+def test_all_shot_reference_fields_use_the_safe_id_grammar(shot_id):
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ProjectShot(
+            id="shot_1",
+            scene_index=0,
+            beat="Dependent",
+            continuity="from_shot",
+            from_shot=shot_id,
+        )
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ShotPromptPlan(
+            prompt="Continuity",
+            effective_continuity="from_shot",
+            first_frame_source=shot_id,
+            first_frame_attempt=1,
+        )
+    with pytest.raises(ValidationError, match="shot id|String should match"):
+        ProjectJob(id="job-1", kind="generate", shot_id=shot_id)
+
+
 def test_project_rejects_unknown_character_references():
     payload = _project_payload()
     payload["shots"][0]["characters"] = ["unknown_character"]
@@ -146,6 +218,28 @@ def test_project_rejects_from_shot_that_is_not_an_earlier_shot(from_shot: str):
 def test_project_changes_rejects_extra_fields():
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         ProjectChanges(revision=4)
+
+
+@pytest.mark.parametrize("collection", ["characters", "scenes"])
+def test_nested_replacement_models_reject_unknown_fields(collection):
+    value = (
+        {"id": "wang", "name": "Wang", "unexpected": "state"}
+        if collection == "characters"
+        else {"heading": "Room", "unexpected": "state"}
+    )
+
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        ProjectChanges(scene_plan={collection: [value]})
+
+
+def test_project_rejects_duplicate_and_case_folded_character_ids():
+    payload = _project_payload()
+    payload["scene_plan"]["characters"].append(
+        {"id": "Wang_Miao", "name": "Duplicate Wang"}
+    )
+
+    with pytest.raises(ValidationError, match="character ids must be unique"):
+        Project(**payload)
 
 
 def test_project_changes_accepts_partial_shot_changes():
@@ -803,3 +897,20 @@ def test_redact_absolute_paths_leaves_urls_and_relative_fragments():
     message = "see https://example.com/api/v1, 1/2, 2026/12/19, and/or"
 
     assert redact_absolute_paths(message) == message
+
+
+def test_redact_absolute_paths_removes_unc_and_unquoted_whitespace_paths():
+    unc = r"\\server\media\secret clip.mp4"
+    windows = r"C:\Users\me\my clip.mp4"
+    unix = "/var/tmp/unquoted secret.jpg"
+    message = f"failed on {unc}; then {windows}; then {unix}; retry later"
+
+    redacted = redact_absolute_paths(message)
+
+    for path in (unc, windows, unix):
+        assert path not in redacted
+    assert "secret clip.mp4" not in redacted
+    assert "my clip.mp4" not in redacted
+    assert "unquoted secret.jpg" not in redacted
+    assert "retry later" in redacted
+    assert redacted.count("<path>") == 3

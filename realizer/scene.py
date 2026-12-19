@@ -10,13 +10,15 @@ explicit cut / return-to-shot continuity.
 from __future__ import annotations
 
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .director import loads_json_object
 
 ContinuityMode = Literal["hard_cut", "continue_previous", "from_shot"]
+SHOT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]*$"
+ShotId = Annotated[str, Field(pattern=SHOT_ID_PATTERN)]
 
 
 def extract_json_object(content: str) -> str:
@@ -41,6 +43,8 @@ def _slug(value: str) -> str:
 
 
 class PlanCharacter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(min_length=1)
     name: str = ""
     gender: str = ""
@@ -57,7 +61,7 @@ class PlanCharacter(BaseModel):
 
 
 class PlanShot(BaseModel):
-    id: str = Field(min_length=1)
+    id: ShotId
     beat: str = Field(min_length=1)
     characters: list[str] = Field(default_factory=list)
     duration: int = Field(default=6, ge=4, le=15)
@@ -66,7 +70,7 @@ class PlanShot(BaseModel):
     shot_design: str = ""
     prompt_brief: str = ""
     continuity: ContinuityMode
-    from_shot: str | None = None
+    from_shot: ShotId | None = None
     allow_static: bool = False
 
     @model_validator(mode="after")
@@ -108,12 +112,15 @@ class ScriptPlan(BaseModel):
             raise ValueError("character ids must be unique")
         known = set(char_ids)
         seen_shots: list[str] = []
+        seen_aliases: set[str] = set()
         for scene in self.scenes:
             for shot in scene.shots:
                 if not shot.id:
                     raise ValueError("shot id must not be empty")
-                if shot.id in seen_shots:
+                alias = shot.id.casefold()
+                if alias in seen_aliases:
                     raise ValueError(f"duplicate shot id: {shot.id}")
+                seen_aliases.add(alias)
                 unknown = [name for name in shot.characters if name not in known]
                 if unknown:
                     raise ValueError(
@@ -181,6 +188,7 @@ def _normalize_characters(data: dict[str, Any]) -> list[dict[str, Any]]:
             item["name"] = str(item["id"])
         if not item.get("appearance") and item.get("description"):
             item["appearance"] = str(item["description"])
+        item.pop("description", None)
         normalized.append(item)
     return normalized
 

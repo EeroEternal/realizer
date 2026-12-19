@@ -545,7 +545,12 @@ def build_agent_system_prompt(settings: Settings, skill_names: Sequence[str] | N
     return prompt
 
 
-def build_agent_markdown(settings: Settings, skill_names: Sequence[str] | None = None) -> str:
+def build_agent_markdown(
+    settings: Settings,
+    skill_names: Sequence[str] | None = None,
+    *,
+    editor: bool = False,
+) -> str:
     prompt = build_agent_system_prompt(settings, skill_names)
     description = (
         "Realizer Agent Director — plans the next shot from the world state and the last frame; "
@@ -557,30 +562,47 @@ def build_agent_markdown(settings: Settings, skill_names: Sequence[str] | None =
     model_line = ""
     if settings.agent_model.strip():
         model_line = f"model: {json.dumps(settings.agent_model.strip())}\n"
+    if editor:
+        # Preview edits need no filesystem or process access.  The wildcard deny
+        # is the security boundary; the prompt's preview-only wording is not.
+        permissions = (
+            "permissions:\n"
+            "  - action: \"*\"\n"
+            "    resource: \"*\"\n"
+            "    effect: deny\n"
+            "  - action: skill\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+        )
+    else:
+        # The Director still needs shell for ffmpeg during video review.
+        permissions = (
+            "permissions:\n"
+            "  - action: \"*\"\n"
+            "    resource: \"*\"\n"
+            "    effect: deny\n"
+            "  - action: skill\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+            "  - action: read\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+            "  - action: glob\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+            "  - action: grep\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+            "  - action: shell\n"
+            "    resource: \"*\"\n"
+            "    effect: allow\n"
+        )
     frontmatter = (
         "---\n"
         f"description: {json.dumps(description, ensure_ascii=False)}\n"
         "mode: primary\n"
         f"{model_line}"
-        "permissions:\n"
-        "  - action: \"*\"\n"
-        "    resource: \"*\"\n"
-        "    effect: deny\n"
-        "  - action: skill\n"
-        "    resource: \"*\"\n"
-        "    effect: allow\n"
-        "  - action: read\n"
-        "    resource: \"*\"\n"
-        "    effect: allow\n"
-        "  - action: glob\n"
-        "    resource: \"*\"\n"
-        "    effect: allow\n"
-        "  - action: grep\n"
-        "    resource: \"*\"\n"
-        "    effect: allow\n"
-        "  - action: shell\n"
-        "    resource: \"*\"\n"
-        "    effect: allow\n"
+        f"{permissions}"
         "steps: 24\n"
         "---\n\n"
     )
@@ -588,15 +610,25 @@ def build_agent_markdown(settings: Settings, skill_names: Sequence[str] | None =
 
 
 def write_agent_definition(
-    workdir: Path, settings: Settings, skill_names: Sequence[str] | None = None
+    workdir: Path,
+    settings: Settings,
+    skill_names: Sequence[str] | None = None,
+    *,
+    editor: bool = False,
 ) -> Path:
     profile = (settings.agent_profile or "director").strip()
+    if editor:
+        if not profile.endswith("-editor"):
+            profile = f"{profile}-editor"
+        settings = settings.model_copy(update={"agent_profile": profile})
     if not _PROFILE_RE.match(profile):
         raise AgentError(f"invalid agent profile name: {profile!r}")
     agents_dir = workdir / AGENT_SUBDIR
     agents_dir.mkdir(parents=True, exist_ok=True)
     agent_path = agents_dir / f"{profile}.md"
-    agent_path.write_text(build_agent_markdown(settings, skill_names), encoding="utf-8")
+    agent_path.write_text(
+        build_agent_markdown(settings, skill_names, editor=editor), encoding="utf-8"
+    )
     # A plain-text copy for generic CLI runtimes that prefer a system-prompt
     # file. It lives outside .opencode/agents so OpenCode does not treat it as
     # another agent definition.
@@ -720,9 +752,12 @@ class OpenCodeRuntime:
 
     name = "opencode"
 
-    def __init__(self, settings: Settings, workdir: Path) -> None:
+    def __init__(
+        self, settings: Settings, workdir: Path, *, editor: bool = False
+    ) -> None:
         self.settings = settings
         self.workdir = workdir
+        self.editor = editor
         self.profile = (settings.agent_profile or "director").strip()
         self.model = settings.agent_model.strip()
         self.binary = _resolve_cli(settings.agent_cli or "opencode")
@@ -730,7 +765,9 @@ class OpenCodeRuntime:
 
     def install(self, skill_names: Sequence[str]) -> None:
         install_skills(self.workdir, skill_names)
-        write_agent_definition(self.workdir, self.settings, skill_names)
+        write_agent_definition(
+            self.workdir, self.settings, skill_names, editor=self.editor
+        )
         config_candidates = (
             self.workdir / "opencode.json",
             self.workdir / "opencode.jsonc",
@@ -793,9 +830,12 @@ class CommandRuntime:
 
     name = "command"
 
-    def __init__(self, settings: Settings, workdir: Path) -> None:
+    def __init__(
+        self, settings: Settings, workdir: Path, *, editor: bool = False
+    ) -> None:
         self.settings = settings
         self.workdir = workdir
+        self.editor = editor
         self.profile = (settings.agent_profile or "director").strip()
         self.model = settings.agent_model.strip()
         self.command = settings.agent_command.strip()
@@ -807,7 +847,9 @@ class CommandRuntime:
 
     def install(self, skill_names: Sequence[str]) -> None:
         install_skills(self.workdir, skill_names)
-        write_agent_definition(self.workdir, self.settings, skill_names)
+        write_agent_definition(
+            self.workdir, self.settings, skill_names, editor=self.editor
+        )
 
     async def run(
         self, prompt: str, *, files: Sequence[Path] = (), timeout: float = 300.0
@@ -872,12 +914,14 @@ class CommandRuntime:
                 prompt_path.unlink(missing_ok=True)
 
 
-def build_runtime(settings: Settings, workdir: Path) -> AgentRuntime:
+def build_runtime(
+    settings: Settings, workdir: Path, *, editor: bool = False
+) -> AgentRuntime:
     kind = (settings.agent_type or "opencode").strip().lower()
     if kind in {"opencode", "open-code"}:
-        return OpenCodeRuntime(settings, workdir)
+        return OpenCodeRuntime(settings, workdir, editor=editor)
     if kind in {"command", "cli"}:
-        return CommandRuntime(settings, workdir)
+        return CommandRuntime(settings, workdir, editor=editor)
     raise AgentError(
         f"unsupported REALIZER_AGENT_TYPE {settings.agent_type!r}; "
         "supported values: opencode, command"
@@ -897,6 +941,7 @@ class AgentDirector:
         settings: Settings,
         *,
         runtime: AgentRuntime | None = None,
+        editor_runtime: AgentRuntime | None = None,
         fallback: Director | None = None,
         workdir: Path | None = None,
     ) -> None:
@@ -910,6 +955,8 @@ class AgentDirector:
         else:
             self.workdir = PACKAGE_ROOT
         self.runtime = runtime or build_runtime(settings, self.workdir)
+        self.editor_runtime = editor_runtime
+        self._editor_installed = False
         self.name = f"agent:{getattr(self.runtime, 'name', settings.agent_type)}"
         self.system_prompt = build_agent_system_prompt(settings, self.skill_names)
         # Install the both prompt-writing skills and the generated agent profile
@@ -922,6 +969,21 @@ class AgentDirector:
             ",".join(self.skill_names),
             self.workdir,
         )
+
+    def _get_editor_runtime(self) -> AgentRuntime:
+        """Build and install the side-effect-free preview runtime on first use."""
+        if self.editor_runtime is None:
+            profile = (self.settings.agent_profile or "director").strip()
+            editor_settings = self.settings.model_copy(
+                update={"agent_profile": f"{profile}-editor"}
+            )
+            self.editor_runtime = build_runtime(
+                editor_settings, self.workdir, editor=True
+            )
+        if not self._editor_installed:
+            self.editor_runtime.install(self.skill_names)
+            self._editor_installed = True
+        return self.editor_runtime
 
     def _message(
         self,
@@ -1056,10 +1118,11 @@ class AgentDirector:
             "history": history,
         }
         prompt = self._message(payload, use_skills=False)
+        runtime = self._get_editor_runtime()
         last_exc: BaseException | None = None
         for attempt in range(2):
             try:
-                content = await self.runtime.run(
+                content = await runtime.run(
                     prompt, timeout=self.settings.agent_timeout
                 )
                 text = content.strip()

@@ -272,6 +272,7 @@ def accept_shot(project: Project, shot_id: str, *, attempt: int = 1) -> None:
         )
     ]
     shot.selected_attempt = attempt
+    shot.selected_frame = f"shots/{shot_id}/attempt-{attempt:02}-last.jpg"
     shot.status = "accepted"
     shot.stale = False
 
@@ -306,6 +307,17 @@ def write_attempt_media(store: ProjectStore, project: Project, attempt: ProjectA
     if attempt.contact_sheet:
         (directory / attempt.contact_sheet).write_bytes(b"fake contact sheet")
     return clip
+
+
+def write_selected_frame(
+    store: ProjectStore, project: Project, shot_id: str
+) -> Path:
+    shot = next(item for item in project.shots if item.id == shot_id)
+    relative = shot.selected_frame or f"shots/{shot_id}/selected-last.jpg"
+    frame = store.project_dir(project.id) / relative
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_bytes(b"accepted last frame")
+    return frame
 
 
 @pytest.fixture
@@ -630,6 +642,7 @@ def test_plan_shot_records_exact_accepted_previous_frame(tmp_path):
     project = service.create_project("Film", "Screenplay")
     planned = asyncio.run(service.plan_scene(project.id))
     accept_shot(planned, "shot_1", attempt=2)
+    write_selected_frame(store, planned, "shot_1")
     service.store.save(planned)
 
     result = asyncio.run(service.plan_shot(project.id, "shot_2"))
@@ -641,7 +654,7 @@ def test_plan_shot_records_exact_accepted_previous_frame(tmp_path):
     assert shot.plan.mode == "i2v"
     assert shot.plan.hard_cut is False
     expected_frame = str(
-        store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+        store.project_dir(project.id) / "shots" / "shot_1" / "attempt-02-last.jpg"
     )
     expected_clip = str(
         store.project_dir(project.id) / "shots" / "shot_1" / "attempt-02.mp4"
@@ -652,6 +665,43 @@ def test_plan_shot_records_exact_accepted_previous_frame(tmp_path):
     assert world.continuity.last_clip == expected_clip
     assert context["shot_context"]["continuity"] == "continue_previous"
     assert "continuity_note" not in context["shot_context"]
+
+
+def test_plan_shot_missing_previous_frame_file_falls_back_with_warning(tmp_path):
+    service, store, director = make_service(tmp_path)
+    project = service.create_project("Film", "Screenplay")
+    planned = asyncio.run(service.plan_scene(project.id))
+    accept_shot(planned, "shot_1", attempt=1)
+    store.save(planned)
+
+    result = asyncio.run(service.plan_shot(project.id, "shot_2"))
+
+    plan = result.shots[1].plan
+    assert plan.effective_continuity == "hard_cut"
+    assert plan.first_frame_source is None
+    assert plan.first_frame_attempt is None
+    assert plan.mode == "t2v"
+    assert plan.hard_cut is True
+    assert "missing" in result.shots[1].continuity_warning.lower()
+    context = director.shot_calls[-1][2]["shot_context"]
+    assert context["continuity"] == "hard_cut"
+    assert "missing" in context["continuity_note"].lower()
+    assert director.shot_calls[-1][0].continuity.last_frame is None
+
+
+def test_plan_shot_missing_from_shot_frame_file_is_an_error(tmp_path):
+    service, store, director = make_service(tmp_path)
+    project = service.create_project("Film", "Screenplay")
+    planned = asyncio.run(service.plan_scene(project.id))
+    accept_shot(planned, "shot_1", attempt=1)
+    store.save(planned)
+    before = store.load(project.id).model_dump()
+
+    with pytest.raises(ProjectValidationError, match="shot_1.*frame|frame.*shot_1"):
+        asyncio.run(service.plan_shot(project.id, "shot_3"))
+
+    assert store.load(project.id).model_dump() == before
+    assert director.shot_calls == []
 
 
 def test_plan_shot_missing_previous_acceptance_falls_back_with_warning(
@@ -717,14 +767,16 @@ def test_plan_shot_invalidates_old_attempts_with_state_revision(tmp_path):
 
 def test_plan_shot_invalidates_direct_and_transitive_frame_dependents(tmp_path):
     async def scenario():
-        service, _, _ = make_service(tmp_path)
+        service, store, _ = make_service(tmp_path)
         project = service.create_project("Film", "Screenplay")
         planned = await service.plan_scene(project.id)
         accept_shot(planned, "shot_1")
+        write_selected_frame(store, planned, "shot_1")
         service.store.save(planned)
 
         planned = await service.plan_shot(project.id, "shot_2")
         accept_shot(planned, "shot_2")
+        write_selected_frame(store, planned, "shot_2")
         service.store.save(planned)
         planned = service.apply_changes(
             project.id,
@@ -897,6 +949,32 @@ def test_plan_shot_archives_completed_project_and_removes_active_master(tmp_path
     assert service.get_project(project.id).model_dump() == result.model_dump()
 
 
+def test_generate_refuses_symlinked_shot_output_directory(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+        directory = store.project_dir(project.id)
+        (directory / "shots").mkdir()
+        outside = tmp_path / "outside-media"
+        outside.mkdir()
+        try:
+            (directory / "shots" / "shot_1").symlink_to(
+                outside, target_is_directory=True
+            )
+        except OSError:
+            pytest.skip("symlinks unavailable")
+
+        with pytest.raises(ProjectValidationError, match="escapes|media path"):
+            await service.generate(project.id, "shot_1")
+
+        assert list(outside.iterdir()) == []
+        assert h3.download_calls == 0
+
+    asyncio.run(scenario())
+
+
 def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path):
     async def scenario():
         service, _, director, h3 = make_generation_service(tmp_path)
@@ -940,6 +1018,47 @@ def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path
     asyncio.run(scenario())
 
 
+def test_remove_then_readd_shot_never_overwrites_retained_attempt(tmp_path):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        directory = store.project_dir(planned.id)
+        retained = directory / "shots" / "shot_1" / "attempt-01.mp4"
+        retained.write_bytes(b"retained original take")
+
+        removed = service.apply_changes(
+            planned.id, ProjectChanges(remove_shots=["shot_1"]), planned.revision
+        )
+        assert retained.read_bytes() == b"retained original take"
+        readded = service.apply_changes(
+            planned.id,
+            ProjectChanges(
+                add_shots=[
+                    {
+                        "id": "shot_1",
+                        "scene_index": 0,
+                        "beat": "Replacement design",
+                        "duration": 6,
+                        "continuity": "hard_cut",
+                        "prompt_brief": "new take",
+                    }
+                ]
+            ),
+            removed.revision,
+        )
+        await service.plan_shot(planned.id, "shot_1")
+
+        result = await service.generate(planned.id, "shot_1", seed=4242)
+
+        new_attempt = result.shots[0].attempts[0]
+        assert new_attempt.attempt == 2
+        assert new_attempt.clip == "shots/shot_1/attempt-02.mp4"
+        assert retained.read_bytes() == b"retained original take"
+        assert (directory / new_attempt.clip).read_bytes() == b"fake generated video"
+        assert readded.shots[0].attempts == []
+
+    asyncio.run(scenario())
+
+
 def test_generate_uses_exact_recorded_source_frame_for_i2v(tmp_path):
     async def scenario():
         inspections = []
@@ -955,9 +1074,7 @@ def test_generate_uses_exact_recorded_source_frame_for_i2v(tmp_path):
         planned = await service.plan_scene(project.id)
         accept_shot(planned, "shot_1", attempt=2)
         write_attempt_media(store, planned, planned.shots[0].attempts[0])
-        expected_frame = (
-            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
-        )
+        expected_frame = write_selected_frame(store, planned, "shot_1")
         expected_frame.write_bytes(b"exact accepted frame")
         service.store.save(planned)
         planned = await service.plan_shot(project.id, "shot_2")
@@ -1017,9 +1134,7 @@ def test_generate_job_with_invalid_recorded_source_requires_replan(
         planned = await service.plan_scene(project.id)
         accept_shot(planned, "shot_1")
         write_attempt_media(store, planned, planned.shots[0].attempts[0])
-        selected_last = (
-            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
-        )
+        selected_last = write_selected_frame(store, planned, "shot_1")
         selected_last.write_bytes(b"first accepted frame")
         service.store.save(planned)
         planned = await service.plan_shot(project.id, "shot_2")
@@ -1028,6 +1143,7 @@ def test_generate_job_with_invalid_recorded_source_requires_replan(
         if source_problem == "changed":
             accept_shot(planned, "shot_1", attempt=2)
             write_attempt_media(store, planned, planned.shots[0].attempts[0])
+            selected_last = write_selected_frame(store, planned, "shot_1")
             selected_last.write_bytes(b"different accepted frame")
         else:
             selected_last.unlink()
@@ -1199,9 +1315,8 @@ def test_accept_current_attempt_sets_selection_status_and_last_frame(
         assert shot.status == "accepted"
         assert shot.stale is False
         assert shot.attempts[0].accepted is True
-        selected_last = (
-            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
-        )
+        selected_last = store.project_dir(project.id) / shot.selected_frame
+        assert shot.selected_frame == "shots/shot_1/attempt-01-last.jpg"
         assert selected_last.read_bytes() == b"selected last frame"
         assert service.get_project(project.id).model_dump() == result.model_dump()
 
@@ -1247,6 +1362,34 @@ def test_accept_offloads_extraction_and_holds_the_project_lock(
         result = await asyncio.wait_for(task, timeout=2)
         assert result.shots[0].selected_attempt == 2
         assert service.get_project(project.id).shots[0].selected_attempt == 2
+
+    asyncio.run(scenario())
+
+
+def test_accept_rejects_recorded_clip_outside_project_before_frame_write(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        attempt = make_attempt(planned, "shot_1", 1)
+        attempt.clip = "../outside.mp4"
+        planned.shots[0].attempts = [attempt]
+        planned.shots[0].status = "reviewed"
+        directory = store.project_dir(project.id)
+        outside = directory.parent / "outside.mp4"
+        outside.write_bytes(b"outside video")
+        store.save(planned)
+        before = store.load(project.id).model_dump()
+
+        with pytest.raises(ProjectValidationError, match="media path|traverse"):
+            await service.accept(project.id, "shot_1", attempt=1)
+
+        assert outside.read_bytes() == b"outside video"
+        assert store.load(project.id).model_dump() == before
+        assert not (directory / "shots" / "shot_1" / "selected-last.jpg").exists()
 
     asyncio.run(scenario())
 
@@ -1333,11 +1476,13 @@ def test_accept_different_upstream_attempt_recursively_invalidates_dependents(
         planned = await service.plan_scene(project.id)
         accept_shot(planned, "shot_1")
         write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        write_selected_frame(store, planned, "shot_1")
         service.store.save(planned)
 
         planned = await service.plan_shot(project.id, "shot_2")
         accept_shot(planned, "shot_2")
         write_attempt_media(store, planned, planned.shots[1].attempts[0])
+        write_selected_frame(store, planned, "shot_2")
         service.store.save(planned)
         planned = service.apply_changes(
             project.id,
@@ -1392,16 +1537,88 @@ async def make_replacement_project(service, store):
     shot = planned.shots[0]
     shot.attempts = [first, replacement]
     shot.selected_attempt = 1
+    shot.selected_frame = "shots/shot_1/attempt-01-last.jpg"
     shot.status = "accepted"
     shot.stale = False
     write_attempt_media(store, planned, first)
     write_attempt_media(store, planned, replacement)
+    old_frame = store.project_dir(project.id) / shot.selected_frame
+    old_frame.parent.mkdir(parents=True, exist_ok=True)
+    old_frame.write_bytes(b"old selected frame")
     selected_last = (
         store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
     )
     selected_last.write_bytes(b"old selected frame")
     service.store.save(planned)
     return project, planned, selected_last
+
+
+def test_accept_uses_immutable_frame_and_does_not_require_selected_last_replace(
+    tmp_path, monkeypatch, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project, _, selected_last = await make_replacement_project(service, store)
+        old_derived_bytes = selected_last.read_bytes()
+
+        def fail_replace(*args, **kwargs):
+            raise OSError("mutable selected-last replace failed")
+
+        monkeypatch.setattr(Path, "replace", fail_replace)
+        result = await service.accept(project.id, "shot_1", attempt=2)
+
+        shot = result.shots[0]
+        assert shot.selected_attempt == 2
+        assert shot.selected_frame == "shots/shot_1/attempt-02-last.jpg"
+        assert (store.project_dir(project.id) / shot.selected_frame).read_bytes() == (
+            b"selected last frame"
+        )
+        # The legacy derived frame is not authoritative and need not be replaced.
+        assert selected_last.read_bytes() == old_derived_bytes
+        assert store.load(project.id).shots[0].selected_frame == shot.selected_frame
+
+    asyncio.run(scenario())
+
+
+def test_accept_crash_after_frame_write_preserves_exact_old_frame_reference(
+    tmp_path, monkeypatch, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        first = make_attempt(planned, "shot_1", 1)
+        planned.shots[0].attempts = [first]
+        planned.shots[0].status = "reviewed"
+        write_attempt_media(store, planned, first)
+        store.save(planned)
+        accepted = await service.accept(project.id, "shot_1", attempt=1)
+        old_reference = accepted.shots[0].selected_frame
+        old_frame = store.project_dir(project.id) / old_reference
+        old_bytes = old_frame.read_bytes()
+
+        replacement = make_attempt(accepted, "shot_1", 2)
+        accepted.shots[0].attempts.append(replacement)
+        write_attempt_media(store, accepted, replacement)
+        store.save(accepted)
+
+        def crash_after_write(clip, out):
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            Path(out).write_bytes(b"uncommitted replacement frame")
+            raise RuntimeError("crash after frame write")
+
+        monkeypatch.setattr(project_service_module, "extract_last_frame", crash_after_write)
+        with pytest.raises(RuntimeError, match="crash after frame write"):
+            await service.accept(project.id, "shot_1", attempt=2)
+
+        saved = store.load(project.id)
+        assert saved.shots[0].selected_attempt == 1
+        assert saved.shots[0].selected_frame == old_reference
+        assert old_frame.read_bytes() == old_bytes
+        assert old_reference == "shots/shot_1/attempt-01-last.jpg"
+
+    asyncio.run(scenario())
 
 
 def test_accept_extraction_failure_preserves_selection_and_selected_frame(
@@ -1818,6 +2035,61 @@ def test_accept_after_completion_archives_and_withdraws_active_master(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "entry", ["edit", "plan_scene", "plan_shot", "generate", "accept"]
+)
+def test_completed_archive_save_failure_keeps_old_snapshot_active(
+    tmp_path, monkeypatch, fake_last_frame, entry
+):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        if entry == "accept":
+            replacement = make_attempt(planned, "shot_1", 2)
+            planned.shots[0].attempts.append(replacement)
+            write_attempt_media(store, planned, replacement)
+            store.save(planned)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        old_master = (directory / "master.mp4").read_bytes()
+        old_sheet = (directory / "master.jpg").read_bytes()
+        old_report = (directory / "report.json").read_bytes()
+        original_save = store.save
+        failed = False
+
+        def fail_first_noncomplete_save(saved):
+            nonlocal failed
+            if saved.status != "complete" and not failed:
+                failed = True
+                raise OSError(f"save failed after {entry} archive")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_first_noncomplete_save)
+        with pytest.raises(OSError, match="save failed after"):
+            if entry == "edit":
+                service.apply_changes(
+                    planned.id, ProjectChanges(title="Changed"), completed.revision
+                )
+            elif entry == "plan_scene":
+                await service.plan_scene(planned.id, replace=True)
+            elif entry == "plan_shot":
+                await service.plan_shot(planned.id, "shot_1")
+            elif entry == "generate":
+                await service.generate(planned.id, "shot_1")
+            else:
+                await service.accept(planned.id, "shot_1", attempt=2)
+
+        assert failed is True
+        assert store.load(planned.id).status == "complete"
+        assert (directory / "master.mp4").read_bytes() == old_master
+        assert (directory / "master.jpg").read_bytes() == old_sheet
+        assert (directory / "report.json").read_bytes() == old_report
+        assert [task["id"] for task in taskboard.list_tasks(store.data_dir, tmp_path)["tasks"]] == [
+            planned.id
+        ]
+
+    asyncio.run(scenario())
+
+
 def test_mix_terminal_save_failure_withdraws_task_center_report(tmp_path, monkeypatch):
     async def scenario():
         service, store, planned, _ = await make_mix_ready_project(tmp_path)
@@ -1941,6 +2213,103 @@ def test_failed_queued_remix_preserves_prior_task_center_report(tmp_path, monkey
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failure", ["mixer", "report"])
+def test_failed_remix_preserves_old_master_report_bytes_and_archives(
+    tmp_path, monkeypatch, failure
+):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        old_master = (directory / "master.mp4").read_bytes()
+        old_sheet = (directory / "master.jpg").read_bytes()
+        old_report = (directory / "report.json").read_bytes()
+
+        if failure == "mixer":
+            def destructive_mix(film, picks, out):
+                Path(out).write_bytes(b"partial replacement master")
+                raise RuntimeError("mixer failed after partial output")
+
+            service.mixer = destructive_mix
+        else:
+            def fail_report(project):
+                raise OSError("report publication failed")
+
+            monkeypatch.setattr(store, "write_report", fail_report)
+
+        with pytest.raises((RuntimeError, OSError), match="mixer failed|report publication"):
+            await service.mix(planned.id)
+
+        assert store.load(planned.id).model_dump() == completed.model_dump()
+        assert (directory / "master.mp4").read_bytes() == old_master
+        assert (directory / "master.jpg").read_bytes() == old_sheet
+        assert (directory / "report.json").read_bytes() == old_report
+        archives = list((directory / "archive").iterdir())
+        assert len(archives) == 1
+        assert (archives[0] / "master.mp4").read_bytes() == old_master
+        assert (archives[0] / "report.json").read_bytes() == old_report
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_report_publication_failure_never_exposes_mix_success(
+    tmp_path, monkeypatch, queued
+):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        directory = store.project_dir(planned.id)
+
+        def fail_report(project):
+            raise OSError("durable report write failed")
+
+        monkeypatch.setattr(store, "write_report", fail_report)
+        if queued:
+            service.start_mix(planned.id)
+            finished = await service.wait_for_job(planned.id, timeout=1)
+            assert finished.status == "failed"
+            assert "durable report write failed" in finished.error
+        else:
+            with pytest.raises(OSError, match="durable report write failed"):
+                await service.mix(planned.id)
+
+        saved = store.load(planned.id)
+        assert saved.status == "scene_ready"
+        assert saved.master is None
+        assert saved.last_job is None or saved.last_job.status == "failed"
+        assert not (directory / "report.json").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("problem", ["missing", "mismatched"])
+def test_terminal_mix_report_is_recovered_on_restart(tmp_path, problem):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        if problem == "missing":
+            (directory / "report.json").unlink()
+        else:
+            (directory / "report.json").write_text(
+                json.dumps({"status": "complete", "project_revision": -1}),
+                encoding="utf-8",
+            )
+
+        restarted, _, _, _ = make_generation_service(tmp_path)
+
+        recovered = restarted.get_project(planned.id)
+        report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        assert recovered.status == "complete"
+        assert recovered.last_job is None or recovered.last_job.status != "failed"
+        assert report["project_revision"] == completed.revision
+        assert report["master"]["clip_path"] == "master.mp4"
+        assert report["status"] == "complete"
+
+    asyncio.run(scenario())
+
+
 def test_interrupted_mix_recovery_withdraws_noncomplete_report(tmp_path):
     async def scenario():
         service, store, planned, _ = await make_mix_ready_project(tmp_path)
@@ -1992,10 +2361,72 @@ def test_interrupted_remix_recovery_preserves_complete_report(tmp_path):
         assert saved.last_job.id == "interrupted-remix"
         assert saved.last_job.status == "failed"
         assert saved.status == "complete"
-        assert (directory / "report.json").read_bytes() == prior_report
+        recovered_report = json.loads((directory / "report.json").read_text())
+        previous_report = json.loads(prior_report)
+        assert recovered_report["project_revision"] == saved.revision
+        assert recovered_report["master"] == previous_report["master"]
+        assert recovered_report["shots"] == previous_report["shots"]
         listing = taskboard.list_tasks(store.data_dir, tmp_path)
         assert listing["errors"] == []
         assert [task["id"] for task in listing["tasks"]] == [planned.id]
+
+    asyncio.run(scenario())
+
+
+def test_generate_cancellation_removes_partial_download_and_marks_failed(tmp_path):
+    class CancelledDownloadH3(FakeH3):
+        async def download(self, url, dest):
+            path = Path(dest)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"partial cancelled download")
+            raise asyncio.CancelledError()
+
+    async def scenario():
+        h3 = CancelledDownloadH3()
+        service, store, _, _ = make_generation_service(tmp_path, h3=h3)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.generate(project.id, "shot_1")
+
+        saved = store.load(project.id)
+        directory = store.project_dir(project.id)
+        assert saved.shots[0].status == "failed"
+        assert saved.shots[0].attempts == []
+        assert not (directory / "shots" / "shot_1" / "attempt-01.mp4").exists()
+        assert not (directory / "shots" / "shot_1" / "attempt-01.jpg").exists()
+
+    asyncio.run(scenario())
+
+
+def test_queued_mix_cancellation_cleans_staging_and_records_failed_job(tmp_path):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_mix(film, picks, out):
+            started.set()
+            release.wait(timeout=2)
+            Path(out).write_bytes(b"late mixer output")
+
+        service.mixer = blocking_mix
+        service.start_mix(planned.id)
+        assert await asyncio.to_thread(started.wait, 1)
+        task = service._tasks[planned.id]
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        saved = store.load(planned.id)
+        assert saved.active_job is None
+        assert saved.last_job.status == "failed"
+        assert "cancel" in saved.last_job.error.lower()
+        staging = store.project_dir(planned.id) / ".staging"
+        assert not staging.exists() or list(staging.iterdir()) == []
 
     asyncio.run(scenario())
 
@@ -2281,7 +2712,11 @@ def test_chat_whole_project_edit_project_integration_validates_all_operations(tm
         runtime = EditRuntime(
             json.dumps({"reply": "Whole-project proposal", "changes": changes})
         )
-        service.director = AgentDirector(service.settings, runtime=runtime)
+        service.director = AgentDirector(
+            service.settings,
+            runtime=EditRuntime(""),
+            editor_runtime=runtime,
+        )
 
         result = await service.chat(project.id, "Revise the cast, scene and shot list")
 

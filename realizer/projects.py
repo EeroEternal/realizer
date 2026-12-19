@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .scene import ContinuityMode, PlanCharacter
+from .scene import ContinuityMode, PlanCharacter, ShotId
 from .world import ShotMode
 
 
@@ -34,12 +34,18 @@ class ProjectValidationError(ProjectError):
     """Raised when a project operation has invalid input or state."""
 
 
-_QUOTED_ABSOLUTE_PATH = re.compile(r"""(['"])(?:[A-Za-z]:[\\/]|/)[^'"]*\1""")
+_QUOTED_ABSOLUTE_PATH = re.compile(
+    r"""(['"])(?:[A-Za-z]:[\\/]|/|\\\\)[^'"]*\1"""
+)
 _FILE_URI = re.compile(
     r"file:(?://)?(?:[A-Za-z]:[\\/]|/)[^\s'\"<>|,;]+", re.IGNORECASE
 )
+_SPACED_MEDIA_PATH = re.compile(
+    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/|\\\\)[^'\"<>|,;\n]*?"
+    r"\.[A-Za-z0-9]{1,8}(?=$|[\s;,])"
+)
 _ABSOLUTE_PATH = re.compile(
-    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/)[^\s'\"<>|,;]+"
+    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/|\\\\)[^\s'\"<>|,;]+"
 )
 
 
@@ -49,10 +55,13 @@ def redact_absolute_paths(value: str) -> str:
         return value
     value = _QUOTED_ABSOLUTE_PATH.sub("<path>", value)
     value = _FILE_URI.sub("<path>", value)
+    value = _SPACED_MEDIA_PATH.sub("<path>", value)
     return _ABSOLUTE_PATH.sub("<path>", value)
 
 
 class ProjectScene(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     heading: str = ""
     location: str = ""
     time_of_day: str = "night"
@@ -67,6 +76,13 @@ class ProjectScenePlan(BaseModel):
     characters: list[PlanCharacter] = Field(default_factory=list)
     scenes: list[ProjectScene] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def check_character_ids(self):
+        aliases = [character.id.casefold() for character in self.characters]
+        if len(set(aliases)) != len(aliases):
+            raise ValueError("character ids must be unique")
+        return self
+
 
 class ShotPromptPlan(BaseModel):
     prompt: str
@@ -77,7 +93,7 @@ class ShotPromptPlan(BaseModel):
     hard_cut: bool = True
     rationale: str = ""
     effective_continuity: ContinuityMode
-    first_frame_source: str | None = None
+    first_frame_source: ShotId | None = None
     first_frame_attempt: int | None = None
 
 
@@ -95,13 +111,13 @@ class ProjectAttempt(BaseModel):
     created_at: float = Field(default_factory=time.time)
 
 
-def _check_shot_continuity(continuity: ContinuityMode, from_shot: str | None) -> None:
+def _check_shot_continuity(continuity: ContinuityMode, from_shot: ShotId | None) -> None:
     if continuity == "from_shot" and not from_shot:
         raise ValueError("shot continuity 'from_shot' requires from_shot")
 
 
 class ProjectShot(BaseModel):
-    id: str
+    id: ShotId
     scene_index: int
     beat: str
     characters: list[str] = Field(default_factory=list)
@@ -111,13 +127,14 @@ class ProjectShot(BaseModel):
     shot_design: str = ""
     prompt_brief: str = ""
     continuity: ContinuityMode = "hard_cut"
-    from_shot: str | None = None
+    from_shot: ShotId | None = None
     allow_static: bool = False
     plan: ShotPromptPlan | None = None
     storyboard_prompt: str | None = None
     continuity_warning: str | None = None
     attempts: list[ProjectAttempt] = Field(default_factory=list)
     selected_attempt: int | None = None
+    selected_frame: str | None = None
     status: str = "needs_plan"
     state_revision: int = 0
     plan_stale: bool = False
@@ -138,7 +155,7 @@ class ChatMessage(BaseModel):
 class ProjectJob(BaseModel):
     id: str
     kind: str
-    shot_id: str | None = None
+    shot_id: ShotId | None = None
     status: Literal["queued", "running", "succeeded", "failed"] = "queued"
     started_at: float = Field(default_factory=time.time)
     finished_at: float | None = None
@@ -171,6 +188,7 @@ class Project(BaseModel):
     @model_validator(mode="after")
     def check_shot_references(self):
         seen: set[str] = set()
+        seen_aliases: set[str] = set()
         characters = (
             {character.id for character in self.scene_plan.characters}
             if self.scene_plan is not None
@@ -179,8 +197,10 @@ class Project(BaseModel):
         scene_count = len(self.scene_plan.scenes) if self.scene_plan is not None else 0
 
         for shot in self.shots:
-            if shot.id in seen:
+            alias = shot.id.casefold()
+            if alias in seen_aliases:
                 raise ValueError(f"duplicate shot id: {shot.id}")
+            seen_aliases.add(alias)
             if not 0 <= shot.scene_index < scene_count:
                 raise ValueError(
                     f"shot {shot.id} scene_index {shot.scene_index} does not "
@@ -233,7 +253,7 @@ class ShotChanges(BaseModel):
     shot_design: str | None = None
     prompt_brief: str | None = None
     continuity: ContinuityMode | None = None
-    from_shot: str | None = None
+    from_shot: ShotId | None = None
     allow_static: bool | None = None
     plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
@@ -242,7 +262,7 @@ class ShotChanges(BaseModel):
 class NewShot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
+    id: ShotId
     scene_index: int
     beat: str
     characters: list[str] = Field(default_factory=list)
@@ -252,7 +272,7 @@ class NewShot(BaseModel):
     shot_design: str = ""
     prompt_brief: str = ""
     continuity: ContinuityMode
-    from_shot: str | None = None
+    from_shot: ShotId | None = None
     allow_static: bool = False
     plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
@@ -269,10 +289,10 @@ class ProjectChanges(BaseModel):
     title: str | None = None
     script: str | None = None
     scene_plan: ScenePlanChanges | None = None
-    shots: dict[str, ShotChanges] = Field(default_factory=dict)
+    shots: dict[ShotId, ShotChanges] = Field(default_factory=dict)
     add_shots: list[NewShot] = Field(default_factory=list)
-    remove_shots: list[str] = Field(default_factory=list)
-    shot_order: list[str] | None = None
+    remove_shots: list[ShotId] = Field(default_factory=list)
+    shot_order: list[ShotId] | None = None
 
 
 _PROJECT_EDIT_FIELDS = ("title", "script")
@@ -385,14 +405,16 @@ def _apply_change_fields(project: Project, changes: ProjectChanges) -> None:
         )
 
     current_ids = {shot.id for shot in project.shots}
+    current_aliases = {shot_id.casefold() for shot_id in current_ids}
     for new_shot in changes.add_shots:
-        if new_shot.id in current_ids:
+        if new_shot.id.casefold() in current_aliases:
             raise ProjectValidationError(f"duplicate shot id: {new_shot.id}")
         shot = ProjectShot(**new_shot.model_dump(exclude={"plan"}))
         if new_shot.plan is not None:
             shot.plan = _materialize_prompt_plan(new_shot.plan, shot)
         project.shots.append(shot)
         current_ids.add(shot.id)
+        current_aliases.add(shot.id.casefold())
 
     if removed_ids:
         remaining_shots = [
@@ -509,6 +531,7 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
             continue
         shot.state_revision += 1
         shot.selected_attempt = None
+        shot.selected_frame = None
         shot.stale = True
         if shot.id in plan_invalidated:
             shot.plan_stale = True

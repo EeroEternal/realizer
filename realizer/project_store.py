@@ -76,6 +76,24 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         raise
 
 
+def _atomic_copy(source: Path, destination: Path) -> None:
+    """Restore one file without exposing partially copied bytes."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    os.close(fd)
+    try:
+        shutil.copy2(source, temp_name)
+        os.replace(temp_name, destination)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _slug(title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     return (slug[:40].strip("-") or "project")
@@ -240,7 +258,9 @@ class ProjectStore:
         )
         return summaries
 
-    def archive(self, project_id: str, reason: str) -> Path | None:
+    def archive(
+        self, project_id: str, reason: str, *, withdraw: bool = True
+    ) -> Path | None:
         """Copy a project snapshot under ``archive/<timestamp>/``.
 
         A completed project's active ``report.json`` and master files are removed
@@ -279,7 +299,16 @@ class ProjectStore:
         complete = project_status == "complete" and report_status == "complete"
 
         archive_root = directory / ARCHIVE_DIR
+        try:
+            resolved_archive_root = archive_root.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ProjectValidationError("invalid archive destination") from exc
+        if not _inside(resolved_archive_root, directory) or resolved_archive_root == directory:
+            raise ProjectValidationError("archive destination escapes the project directory")
         archive_root.mkdir(parents=True, exist_ok=True)
+        resolved_archive_root = archive_root.resolve()
+        if not _inside(resolved_archive_root, directory) or resolved_archive_root == directory:
+            raise ProjectValidationError("archive destination escapes the project directory")
         now = time.time()
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
         destination = archive_root / stamp
@@ -304,14 +333,36 @@ class ProjectStore:
             },
         )
 
-        if complete:
-            for name in (REPORT_FILE, MASTER_CLIP, MASTER_CONTACT_SHEET):
-                try:
-                    (directory / name).unlink()
-                except FileNotFoundError:
-                    continue
+        if complete and withdraw:
+            self.withdraw_completed(project_id)
 
         return destination
+
+    def withdraw_completed(self, project_id: str) -> None:
+        """Remove the active task-center snapshot after a durable state change."""
+        directory = self.project_dir(project_id)
+        for name in (REPORT_FILE, MASTER_CLIP, MASTER_CONTACT_SHEET):
+            try:
+                (directory / name).unlink()
+            except FileNotFoundError:
+                continue
+
+    def restore_archive_media(self, archive: Path) -> None:
+        """Restore a withdrawn or replaced completed master/report atomically."""
+        archive = Path(archive)
+        directory = archive.parent.parent
+        root = self.project_dir(directory.name)
+        resolved_archive = archive.resolve()
+        archive_root = (root / ARCHIVE_DIR).resolve()
+        if archive.parent.name != ARCHIVE_DIR or not _inside(resolved_archive, archive_root):
+            raise ProjectValidationError("invalid archive restoration path")
+        for name in (MASTER_CLIP, MASTER_CONTACT_SHEET, REPORT_FILE):
+            source = archive / name
+            if source.is_file():
+                self._assert_archive_source(root, source)
+                _atomic_copy(source, root / name)
+            else:
+                (root / name).unlink(missing_ok=True)
 
     # --------------------------------------------------------------- report
 
@@ -334,6 +385,15 @@ class ProjectStore:
         path = directory / REPORT_FILE
         _atomic_write_json(path, self._report_payload(project))
         return path
+
+    def report_matches(self, project: Project) -> bool:
+        """Return whether the durable report exactly matches this terminal state."""
+        path = self.project_dir(project.id) / REPORT_FILE
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return False
+        return payload == self._report_payload(project)
 
     # ------------------------------------------------------------- internals
 
@@ -364,11 +424,24 @@ class ProjectStore:
                 f"archive source escapes the project directory: {source}"
             )
 
+    @staticmethod
+    def _has_current_acceptance(shot) -> bool:
+        if (
+            shot.selected_attempt is None
+            or shot.status != "accepted"
+            or shot.stale
+        ):
+            return False
+        return any(
+            attempt.attempt == shot.selected_attempt
+            and attempt.accepted
+            and attempt.state_revision == shot.state_revision
+            for attempt in shot.attempts
+        )
+
     def _summary(self, project: Project) -> dict[str, Any]:
         accepted = sum(
-            1
-            for shot in project.shots
-            if shot.selected_attempt is not None or shot.status == "accepted"
+            1 for shot in project.shots if self._has_current_acceptance(shot)
         )
         return {
             "id": project.id,
@@ -493,13 +566,11 @@ class ProjectStore:
                     "status": shot.status,
                     "plan": plan,
                     "storyboard_prompt": shot.storyboard_prompt,
+                    "continuity_warning": shot.continuity_warning,
                     "attempts": attempts,
                     "selected_attempt": shot.selected_attempt,
                     "selected": selected,
-                    "accepted": bool(
-                        shot.selected_attempt is not None
-                        or shot.status == "accepted"
-                    ),
+                    "accepted": self._has_current_acceptance(shot),
                 }
             )
 
@@ -516,6 +587,7 @@ class ProjectStore:
 
         return {
             "title": project.title,
+            "project_revision": project.revision,
             "provider": self.settings.h3_provider,
             "script": project.script,
             "status": "complete",
