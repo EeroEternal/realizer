@@ -257,6 +257,10 @@ class ProjectService:
         running = latest.active_job
         if running is None or running.id != job_id:
             return
+        if running.kind == "mix":
+            # _mix writes the derived report before terminal job finalization.
+            # Never leave a complete task-center entry behind a failed mix job.
+            (self.store.project_dir(project_id) / "report.json").unlink(missing_ok=True)
         finished = running.model_copy(
             update={
                 "status": "failed",
@@ -537,6 +541,7 @@ class ProjectService:
         shot_index, shot = self._find_shot(project, shot_id)
         self._validate_generate(project, shot_id)
         assert shot.plan is not None
+        self._archive_completed(project, project, "generate after completion")
         shot.status = "generating"
         project.updated_at = time.time()
         self.store.save(project)
@@ -721,7 +726,13 @@ class ProjectService:
             result = await self._mix(project)
             result.revision += 1
             result.updated_at = time.time()
-            self.store.save(result)
+            try:
+                self.store.save(result)
+            except Exception:
+                (self.store.project_dir(project_id) / "report.json").unlink(
+                    missing_ok=True
+                )
+                raise
             return result
 
     def _validate_mix(self, project: Project) -> None:
@@ -843,6 +854,7 @@ class ProjectService:
         try:
             # Never let a partial decode touch the frame used by the current selection.
             extract_last_frame(clip, temporary_frame)
+            self._archive_completed(project, project, "accept after completion")
             for item in shot.attempts:
                 item.accepted = item.attempt == selected.attempt
             shot.selected_attempt = selected.attempt

@@ -1445,7 +1445,15 @@ async def make_mix_ready_project(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "problem",
-    ["no_shots", "missing", "unaccepted", "stale", "flagged_stale", "plan_stale"],
+    [
+        "no_shots",
+        "missing",
+        "missing_plan",
+        "unaccepted",
+        "stale",
+        "flagged_stale",
+        "plan_stale",
+    ],
 )
 def test_mix_refuses_unready_shots_without_changing_project(tmp_path, problem):
     async def scenario():
@@ -1456,6 +1464,8 @@ def test_mix_refuses_unready_shots_without_changing_project(tmp_path, problem):
             shot = planned.shots[0]
             if problem == "missing":
                 shot.selected_attempt = None
+            elif problem == "missing_plan":
+                shot.plan = None
             elif problem == "unaccepted":
                 shot.attempts[0].accepted = False
             elif problem == "stale":
@@ -1473,6 +1483,25 @@ def test_mix_refuses_unready_shots_without_changing_project(tmp_path, problem):
 
         with pytest.raises(ProjectConflict, match="mix|accepted|current|stale|plan"):
             service.start_mix(planned.id)
+        assert store.load(planned.id).model_dump() == before
+        assert mix_calls == []
+
+    asyncio.run(scenario())
+
+
+def test_mix_checks_every_shot_before_starting(tmp_path):
+    async def scenario():
+        service, store, planned, mix_calls = await make_mix_ready_project(tmp_path)
+        second = planned.shots[0].model_copy(deep=True)
+        second.id = "shot_2"
+        second.selected_attempt = None
+        planned.shots.append(second)
+        store.save(planned)
+        before = store.load(planned.id).model_dump()
+
+        with pytest.raises(ProjectConflict, match="shot_2.*accepted"):
+            await service.mix(planned.id)
+
         assert store.load(planned.id).model_dump() == before
         assert mix_calls == []
 
@@ -1600,5 +1629,137 @@ def test_completed_edit_archives_snapshot_and_direct_remix_reuses_project_id(tmp
         assert [task["id"] for task in listing["tasks"]] == [planned.id]
         assert len(mix_calls) == 2
         assert len(list((directory / "archive").iterdir())) == 1
+
+    asyncio.run(scenario())
+
+
+def test_generate_after_completion_archives_and_withdraws_active_master(tmp_path):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        old_project_json = (directory / "project.json").read_bytes()
+        old_report = (directory / "report.json").read_bytes()
+
+        result = await service.generate(planned.id, "shot_1", seed=4242)
+
+        assert result.status == "scene_ready"
+        assert result.master is None
+        assert result.shots[0].status == "reviewed"
+        assert len(result.shots[0].attempts) == 2
+        assert not (directory / "report.json").exists()
+        assert not (directory / "master.mp4").exists()
+        assert not (directory / "master.jpg").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+        archives = list((directory / "archive").iterdir())
+        assert len(archives) == 1
+        archived = archives[0]
+        assert (archived / "project.json").read_bytes() == old_project_json
+        assert (archived / "report.json").read_bytes() == old_report
+        assert (archived / "master.mp4").read_bytes() == b"mixed master 1"
+        assert (archived / "master.jpg").read_bytes() == b"fake contact sheet"
+        archived_project = json.loads((archived / "project.json").read_text())
+        assert archived_project["status"] == "complete"
+        assert len(archived_project["shots"][0]["attempts"]) == 1
+        assert not (archived / "shots" / "shot_1" / "attempt-02.mp4").exists()
+        assert store.load(completed.id).model_dump() == result.model_dump()
+
+    asyncio.run(scenario())
+
+
+def test_accept_after_completion_archives_and_withdraws_active_master(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        replacement = make_attempt(planned, "shot_1", 2)
+        planned.shots[0].attempts.append(replacement)
+        write_attempt_media(store, planned, replacement)
+        store.save(planned)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        old_project_json = (directory / "project.json").read_bytes()
+        old_report = (directory / "report.json").read_bytes()
+
+        result = service.accept(planned.id, "shot_1", attempt=2)
+
+        assert result.status == "scene_ready"
+        assert result.master is None
+        assert result.shots[0].selected_attempt == 2
+        assert result.shots[0].status == "accepted"
+        assert result.shots[0].attempts[0].accepted is False
+        assert result.shots[0].attempts[1].accepted is True
+        assert not (directory / "report.json").exists()
+        assert not (directory / "master.mp4").exists()
+        assert not (directory / "master.jpg").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+        archives = list((directory / "archive").iterdir())
+        assert len(archives) == 1
+        archived = archives[0]
+        assert (archived / "project.json").read_bytes() == old_project_json
+        assert (archived / "report.json").read_bytes() == old_report
+        assert (archived / "master.mp4").read_bytes() == b"mixed master 1"
+        assert (archived / "master.jpg").read_bytes() == b"fake contact sheet"
+        archived_project = json.loads((archived / "project.json").read_text())
+        assert archived_project["status"] == "complete"
+        assert archived_project["shots"][0]["selected_attempt"] == 1
+        assert store.load(completed.id).model_dump() == result.model_dump()
+
+    asyncio.run(scenario())
+
+
+def test_mix_terminal_save_failure_withdraws_task_center_report(tmp_path, monkeypatch):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        original_save = store.save
+
+        def fail_terminal_mix_save(saved: Project):
+            if (
+                saved.active_job is None
+                and saved.last_job is not None
+                and saved.last_job.kind == "mix"
+                and saved.last_job.status == "succeeded"
+            ):
+                raise OSError("simulated mix finalization failure")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_terminal_mix_save)
+        service.start_mix(planned.id)
+        finished = await service.wait_for_job(planned.id, timeout=1)
+
+        assert finished.status == "failed"
+        assert finished.error == "simulated mix finalization failure"
+        saved = store.load(planned.id)
+        assert saved.active_job is None
+        assert saved.last_job == finished
+        assert saved.status == "scene_ready"
+        assert saved.master is None
+        directory = store.project_dir(planned.id)
+        assert not (directory / "report.json").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+
+    asyncio.run(scenario())
+
+
+def test_direct_mix_save_failure_withdraws_task_center_report(tmp_path, monkeypatch):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        original_save = store.save
+
+        def fail_completed_mix_save(saved: Project):
+            if saved.status == "complete" and saved.master is not None:
+                raise OSError("simulated direct mix save failure")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_completed_mix_save)
+        with pytest.raises(OSError, match="simulated direct mix save failure"):
+            await service.mix(planned.id)
+
+        saved = store.load(planned.id)
+        assert saved.status == "scene_ready"
+        assert saved.master is None
+        directory = store.project_dir(planned.id)
+        assert not (directory / "report.json").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
 
     asyncio.run(scenario())
