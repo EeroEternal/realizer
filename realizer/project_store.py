@@ -152,9 +152,13 @@ class ProjectStore:
             base = f"{_slug(title or 'project')}-{stamp}"
             project_id = base if sequence == 1 else f"{base}-{sequence}"
             directory = self.project_dir(project_id)
-            if not directory.exists():
+            try:
+                # Reserve the directory atomically: concurrent creators cannot
+                # both pass an existence check and then write the same project.
+                directory.mkdir(parents=False, exist_ok=False)
                 break
-            sequence += 1
+            except FileExistsError:
+                sequence += 1
 
         project = Project(
             id=project_id,
@@ -163,7 +167,14 @@ class ProjectStore:
             created_at=now,
             updated_at=now,
         )
-        self.save(project)
+        try:
+            self.save(project)
+        except BaseException:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+            raise
         return project
 
     def load(self, project_id: str) -> Project:
@@ -240,22 +251,32 @@ class ProjectStore:
         if not directory.is_dir():
             return None
 
-        files = [
+        entries = [
             name
             for name in (PROJECT_FILE, MASTER_CLIP, MASTER_CONTACT_SHEET, REPORT_FILE)
             if (directory / name).is_file()
         ]
         shots_dir = directory / "shots"
         has_shots = shots_dir.is_dir() and any(shots_dir.iterdir())
-        if not files and not has_shots:
+        if not entries and not has_shots:
             return None
 
-        complete = (directory / REPORT_FILE).is_file()
-        if not complete:
-            try:
-                complete = self.load(project_id).status == "complete"
-            except ProjectError:
-                complete = False
+        # Validate every archived source before creating the destination so an
+        # escaping symlink cannot copy outside content or leave a partial archive.
+        for name in entries:
+            self._assert_archive_source(directory, directory / name)
+        if has_shots:
+            self._assert_archive_source(directory, shots_dir)
+            for root, dirnames, filenames in os.walk(shots_dir, followlinks=False):
+                for child in (*dirnames, *filenames):
+                    self._assert_archive_source(directory, Path(root) / child)
+
+        report_status = self._report_status(directory)
+        try:
+            project_status = self.load(project_id).status
+        except ProjectError:
+            project_status = None
+        complete = project_status == "complete" and report_status == "complete"
 
         archive_root = directory / ARCHIVE_DIR
         archive_root.mkdir(parents=True, exist_ok=True)
@@ -268,10 +289,10 @@ class ProjectStore:
             sequence += 1
         destination.mkdir(parents=True)
 
-        for name in files:
+        for name in entries:
             shutil.copy2(directory / name, destination / name)
         if has_shots:
-            shutil.copytree(shots_dir, destination / "shots")
+            shutil.copytree(shots_dir, destination / "shots", symlinks=True)
 
         _atomic_write_json(
             destination / ARCHIVE_METADATA,
@@ -303,11 +324,45 @@ class ProjectStore:
                 "cannot write a report before a master has been mixed"
             )
 
-        path = self.project_dir(project.id) / REPORT_FILE
+        directory = self.project_dir(project.id)
+        if self._resolve_asset(directory, project.master.clip) is None:
+            raise ProjectValidationError(
+                "cannot write a report when the master clip is missing or "
+                "outside the project directory"
+            )
+
+        path = directory / REPORT_FILE
         _atomic_write_json(path, self._report_payload(project))
         return path
 
     # ------------------------------------------------------------- internals
+
+    @staticmethod
+    def _report_status(directory: Path) -> str | None:
+        """Return a persisted report status only when it is a usable string."""
+        path = directory / REPORT_FILE
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        status = payload.get("status")
+        return status if isinstance(status, str) else None
+
+    @staticmethod
+    def _assert_archive_source(directory: Path, source: Path) -> None:
+        """Refuse an archive source that resolves outside the project."""
+        try:
+            resolved = source.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ProjectValidationError(f"invalid archive source: {source}") from exc
+        if not _inside(resolved, directory):
+            raise ProjectValidationError(
+                f"archive source escapes the project directory: {source}"
+            )
 
     def _summary(self, project: Project) -> dict[str, Any]:
         accepted = sum(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 
 import pytest
 
@@ -429,3 +430,146 @@ def test_list_projects_returns_summaries_and_skips_corrupt_projects(tmp_path):
     assert summary["cover_url"] == (
         f"/api/projects/{completed.id}/media/master.jpg"
     )
+
+
+def test_archive_keeps_active_files_for_non_complete_project_with_report(tmp_path):
+    store = make_store(tmp_path)
+    project = store.create_project("Stale report", "script")
+    write_project_media(store, project)
+    directory = store.project_dir(project.id)
+    project.master = ProjectMaster(clip="master.mp4", contact_sheet="master.jpg")
+    project.status = "failed"
+    store.save(project)
+    (directory / "report.json").write_text(
+        json.dumps({"status": "complete"}), encoding="utf-8"
+    )
+
+    archive_dir = store.archive(project.id, "non-complete")
+
+    assert archive_dir is not None
+    assert (archive_dir / "report.json").is_file()
+    assert (archive_dir / "master.mp4").is_file()
+    assert (directory / "report.json").is_file()
+    assert (directory / "master.mp4").is_file()
+    assert (directory / "master.jpg").is_file()
+    metadata = json.loads((archive_dir / "archive.json").read_text(encoding="utf-8"))
+    assert metadata["complete"] is False
+
+
+def test_archive_keeps_active_files_when_report_status_is_not_complete(tmp_path):
+    store = make_store(tmp_path)
+    project = store.create_project("Stale status", "script")
+    write_project_media(store, project)
+    directory = store.project_dir(project.id)
+    project.master = ProjectMaster(clip="master.mp4", contact_sheet="master.jpg")
+    project.status = "complete"
+    store.save(project)
+    (directory / "report.json").write_text(
+        json.dumps({"status": "running"}), encoding="utf-8"
+    )
+
+    archive_dir = store.archive(project.id, "stale report")
+
+    assert archive_dir is not None
+    assert (directory / "report.json").is_file()
+    assert (directory / "master.mp4").is_file()
+    assert (directory / "master.jpg").is_file()
+    metadata = json.loads((archive_dir / "archive.json").read_text(encoding="utf-8"))
+    assert metadata["complete"] is False
+
+
+def test_archive_rejects_escaping_symlink_sources(tmp_path):
+    store = make_store(tmp_path)
+    project = store.create_project("Symlink archive", "script")
+    write_project_media(store, project)
+    directory = store.project_dir(project.id)
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+
+    shot_link = directory / "shots" / "shot_1" / "attempt-02.mp4"
+    try:
+        shot_link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+
+    with pytest.raises(ProjectError):
+        store.archive(project.id, "escaping shot symlink")
+    assert not (directory / "archive").exists()
+
+    shot_link.unlink()
+    master_link = directory / "master.mp4"
+    master_link.unlink()
+    master_link.symlink_to(outside)
+
+    with pytest.raises(ProjectError):
+        store.archive(project.id, "escaping master symlink")
+    assert not (directory / "archive").exists()
+    assert (directory / "master.jpg").is_file()
+
+
+def test_write_report_requires_existing_master_clip(tmp_path):
+    store = make_store(tmp_path)
+    project = make_project()
+    store.save(project)
+    directory = store.project_dir(project.id)
+    report_path = directory / "report.json"
+    assert not (directory / "master.mp4").exists()
+
+    with pytest.raises(ProjectError):
+        store.write_report(project)
+
+    assert not report_path.exists()
+
+
+def test_write_report_rejects_master_clip_outside_project(tmp_path):
+    store = make_store(tmp_path)
+    project = make_project()
+    store.save(project)
+    directory = store.project_dir(project.id)
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+    try:
+        (directory / "master.mp4").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+
+    with pytest.raises(ProjectError):
+        store.write_report(project)
+
+    assert not (directory / "report.json").exists()
+
+
+def test_create_project_reserves_ids_for_concurrent_creators(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    monkeypatch.setattr(
+        "realizer.project_store.time.time", lambda: 1_700_000_000.0
+    )
+    barrier = threading.Barrier(2)
+    original_save = ProjectStore.save
+
+    def synchronized_save(self, project):
+        barrier.wait(timeout=5)
+        return original_save(self, project)
+
+    monkeypatch.setattr(ProjectStore, "save", synchronized_save)
+
+    results = []
+    errors = []
+
+    def create():
+        try:
+            results.append(store.create_project("Race", "script"))
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=create) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    assert len(results) == 2
+    assert len({project.id for project in results}) == 2
+    for project in results:
+        assert store.load(project.id).id == project.id
