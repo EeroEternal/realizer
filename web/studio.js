@@ -12,6 +12,7 @@ const tabButtons = new Map();
 const tabPanels = new Map();
 const shotForms = new Map();
 const shotDrafts = new Map();
+const shotSyncWarnings = new Map();
 const shotDesignFields = [
   "beat",
   "characters",
@@ -102,7 +103,10 @@ function announce(message) {
 
 function setFormStatus(element, message, tone = "") {
   if (!element) return;
-  element.className = `form-status${tone ? ` is-${tone}` : ""}`;
+  const structuralClass = element.id === "chat-status"
+    ? " chat-status"
+    : (element.id === "script-status" ? " workspace-action-status" : "");
+  element.className = `form-status${structuralClass}${tone ? ` is-${tone}` : ""}`;
   element.textContent = message;
   element.setAttribute("role", tone === "error" ? "alert" : "status");
 }
@@ -224,6 +228,7 @@ function renderProjectList() {
   currentProjectId = "";
   scriptDirty = false;
   shotDrafts.clear();
+  shotSyncWarnings.clear();
   shotForms.clear();
   pendingChat = null;
   document.title = "Realizer · Studio";
@@ -1113,7 +1118,7 @@ async function applyChatChanges() {
       }),
     });
     if (projectId !== currentProjectId) return;
-    currentProject = projectFromPayload(payload);
+    adoptProject(projectFromPayload(payload));
     pendingChat = null;
     renderWorkspaceFromUrl();
     renderChatMessages();
@@ -1164,12 +1169,84 @@ function getShotDraft(shot) {
   return shotDrafts.get(shot.id);
 }
 
+function shotDraftChangedFields(draft, original) {
+  const changed = shotDesignFields.filter((field) => (
+    field !== "from_shot" && draft[field] !== original[field]
+  ));
+  if (draft.continuity === "from_shot" && draft.from_shot !== original.from_shot) {
+    changed.push("from_shot");
+  }
+  return changed;
+}
+
+function shotDraftDiffersFromShot(shotId, shot) {
+  const draft = shotDrafts.get(shotId);
+  if (!draft) return false;
+  return shotDraftChangedFields(draft, shotDraftFromShot(shot)).length > 0;
+}
+
+function reconcileShotDrafts(project) {
+  const oldShots = new Map(
+    (Array.isArray(currentProject?.shots) ? currentProject.shots : [])
+      .filter((shot) => record(shot)?.id)
+      .map((shot) => [shot.id, shot]),
+  );
+  const newShots = new Map(
+    (Array.isArray(project.shots) ? project.shots : [])
+      .filter((shot) => record(shot)?.id)
+      .map((shot) => [shot.id, shot]),
+  );
+  for (const [shotId, draft] of [...shotDrafts]) {
+    const newShot = newShots.get(shotId);
+    const oldShot = oldShots.get(shotId);
+    if (!newShot || !oldShot || !shotDraftDiffersFromShot(shotId, oldShot)) {
+      if (newShot) shotDrafts.set(shotId, shotDraftFromShot(newShot));
+      else shotDrafts.delete(shotId);
+      shotSyncWarnings.delete(shotId);
+      continue;
+    }
+
+    const newOriginal = shotDraftFromShot(newShot);
+    const oldOriginal = shotDraftFromShot(oldShot);
+    const merged = { ...newOriginal };
+    const locallyChanged = new Set(shotDraftChangedFields(draft, oldOriginal));
+    for (const field of locallyChanged) merged[field] = draft[field];
+    const remainsDirty = shotDraftChangedFields(merged, newOriginal).length > 0;
+    if (!remainsDirty) {
+      shotDrafts.set(shotId, newOriginal);
+      shotSyncWarnings.delete(shotId);
+      continue;
+    }
+    shotDrafts.set(shotId, merged);
+
+    const serverChanged = shotDesignFields.some((field) => oldOriginal[field] !== newOriginal[field]);
+    if (serverChanged) {
+      shotSyncWarnings.set(
+        shotId,
+        "服务器或 Agent 已更新此镜头；你的未保存修改已保留。后续保存只提交你修改过的字段；若同名字段也被更新，请先核对，或重新加载以放弃本地修改。",
+      );
+    } else {
+      shotSyncWarnings.delete(shotId);
+    }
+  }
+  for (const shotId of shotSyncWarnings.keys()) {
+    if (!shotDrafts.has(shotId)) shotSyncWarnings.delete(shotId);
+  }
+}
+
+function adoptProject(project, { preserveDirtyDrafts = true } = {}) {
+  if (preserveDirtyDrafts) {
+    reconcileShotDrafts(project);
+  } else {
+    shotDrafts.clear();
+    shotSyncWarnings.clear();
+  }
+  currentProject = project;
+}
+
 function shotIsDirty(shotId) {
   const shot = shotById(shotId);
-  const draft = shotDrafts.get(shotId);
-  if (!shot || !draft) return false;
-  const original = shotDraftFromShot(shot);
-  return shotDesignFields.some((field) => draft[field] !== original[field]);
+  return Boolean(shot && shotDraftDiffersFromShot(shotId, shot));
 }
 
 function hasDirtyShots() {
@@ -1282,6 +1359,12 @@ function renderShotCard(shot) {
     `场景 ${Number(shot.scene_index) + 1}：${scene ? asText(scene.heading, "未命名场景") : "未知场景"} · 角色：${names.join("、") || "无"}`,
   );
   form.append(metadata);
+  const syncWarning = shotSyncWarnings.get(shot.id);
+  if (syncWarning) {
+    const warning = makeElement("p", "inline-warning shot-sync-warning", syncWarning);
+    warning.setAttribute("role", "alert");
+    form.append(warning);
+  }
 
   const controls = {};
   const beat = makeElement("input", "text-input");
@@ -1510,8 +1593,9 @@ async function saveShot(shotId) {
       }),
     });
     if (projectId !== currentProjectId) return;
-    currentProject = projectFromPayload(payload);
+    adoptProject(projectFromPayload(payload));
     shotDrafts.delete(shotId);
+    shotSyncWarnings.delete(shotId);
     renderWorkspaceFromUrl();
     setFormStatus(
       document.getElementById("script-status"),
@@ -1574,6 +1658,7 @@ function showProjectError(error, statusElement) {
     const reload = makeButton("重新加载", "button conflict-reload", () => {
       scriptDirty = false;
       shotDrafts.clear();
+      shotSyncWarnings.clear();
       pendingChat = null;
       renderChatProposal();
       void refreshProject(true);
@@ -1610,7 +1695,7 @@ async function saveScript() {
         changes,
       }),
     });
-    currentProject = projectFromPayload(payload);
+    adoptProject(projectFromPayload(payload));
     draftTitle = asText(currentProject.title, "");
     draftScript = asText(currentProject.script, "");
     scriptDirty = false;
@@ -1705,12 +1790,11 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
     });
     if (generation !== detailRequestGeneration || projectId !== currentProjectId) return null;
     const project = projectFromPayload(payload);
-    currentProject = project;
+    adoptProject(project, { preserveDirtyDrafts: preserveEditor });
     if (!preserveEditor) {
       setFormStatus(document.getElementById("script-status"), "");
       setFormStatus(document.getElementById("chat-status"), "");
       scriptDirty = false;
-      shotDrafts.clear();
       draftTitle = asText(project.title, "");
       draftScript = asText(project.script, "");
       renderWorkspaceFromUrl();
@@ -1777,6 +1861,7 @@ async function openWorkspace(projectId) {
   chatApplying = false;
   pendingChat = null;
   shotDrafts.clear();
+  shotSyncWarnings.clear();
   shotForms.clear();
   renderWorkspaceShell(projectId);
   const project = await loadProject();

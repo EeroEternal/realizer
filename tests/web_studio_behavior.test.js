@@ -340,6 +340,9 @@ async function makeWorkspace({ project: initialProject = makeProject(), url } = 
       await timer.callback();
       await settle();
     },
+    dispatchWindow(type) {
+      for (const listener of windowListeners.get(type) || []) listener({ type });
+    },
   };
 }
 
@@ -625,6 +628,7 @@ test("chat apply conflict offers reload and discards the stale preview on reload
   await settle();
 
   assert.match(byId(app, "chat-status").textContent, /revision mismatch/);
+  assert.equal(byId(app, "chat-status").classList.contains("chat-status"), true);
   const reload = byClass(byId(app, "chat-status"), "conflict-reload");
   assert.equal(reload.length, 1);
   assert.equal(requests.filter((entry) => entry.options.method === "PATCH").length, 1);
@@ -636,4 +640,231 @@ test("chat apply conflict offers reload and discards the stale preview on reload
   await settle();
   assert.equal(byId(app, "chat-preview").hidden, true);
   assert.equal(byClass(byId(app, "chat-status"), "conflict-reload").length, 0);
+});
+
+test("chat-applied shot edits replace clean cached drafts without a stale revert", async () => {
+  const project = makeShotProject();
+  const harness = await makeWorkspace({ project });
+  const { app, context, requests } = harness;
+  context.navigateStudioTab("shots");
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Beat 1", "the clean draft is cached");
+  const preview = {
+    reply: "Updated shot one.",
+    changes: { shots: { shot_1: { beat: "Agent beat" } } },
+    diff: [{ path: "shots.shot_1.beat", before: "Beat 1", after: "Agent beat" }],
+    base_revision: 3,
+  };
+  harness.setFetch(async (path) => {
+    if (path.endsWith("/chat")) return jsonResponse(preview);
+    return jsonResponse({
+      project: {
+        ...project,
+        revision: 4,
+        shots: project.shots.map((shot) => (
+          shot.id === "shot_1" ? { ...shot, beat: "Agent beat" } : shot
+        )),
+        chat: chatHistory(),
+      },
+    });
+  });
+
+  byId(app, "chat-input").value = "Change shot one";
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+  byId(app, "chat-apply").dispatch("click");
+  await settle();
+
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Agent beat");
+  assert.equal(context.shotIsDirty("shot_1"), false);
+  assert.equal(byId(app, "save-shot-shot_1").disabled, true);
+  await context.saveShot("shot_1");
+  assert.equal(requests.filter((entry) => entry.options.method === "PATCH").length, 1);
+});
+
+test("job polling rebuilds clean shot drafts from the server payload", async () => {
+  const project = {
+    ...makeShotProject(),
+    active_job: { id: "job-1", kind: "plan_shot", shot_id: "shot_1", status: "running" },
+  };
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=shots&page=1&per_page=3",
+  });
+  const { app, context } = harness;
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Beat 1");
+  harness.setFetch(async () => jsonResponse({
+    project: {
+      ...project,
+      revision: 4,
+      active_job: null,
+      last_job: { id: "job-1", kind: "plan_shot", shot_id: "shot_1", status: "succeeded" },
+      shots: project.shots.map((shot) => (
+        shot.id === "shot_1" ? { ...shot, beat: "Polled server beat" } : shot
+      )),
+    },
+  }));
+
+  await harness.runNextTimer();
+
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Polled server beat");
+  assert.equal(context.shotIsDirty("shot_1"), false);
+});
+
+test("chat apply preserves genuinely dirty shot drafts with an explicit merge warning", async () => {
+  const project = makeShotProject();
+  const harness = await makeWorkspace({ project });
+  const { app, context, requests } = harness;
+  context.navigateStudioTab("shots");
+  const beat = byId(app, "shot-shot_1-beat");
+  beat.value = "Local unfinished beat";
+  beat.dispatch("input");
+  const preview = {
+    reply: "Updated the prompt brief.",
+    changes: { shots: { shot_1: { prompt_brief: "Agent brief" } } },
+    diff: [{ path: "shots.shot_1.prompt_brief", before: "Brief 1", after: "Agent brief" }],
+    base_revision: 3,
+  };
+  harness.setFetch(async (path, options) => {
+    if (path.endsWith("/chat")) return jsonResponse(preview);
+    const body = JSON.parse(options.body);
+    if (body.base_revision === 3) {
+      return jsonResponse({
+        project: {
+          ...project,
+          revision: 4,
+          shots: project.shots.map((shot) => (
+            shot.id === "shot_1" ? { ...shot, prompt_brief: "Agent brief" } : shot
+          )),
+          chat: chatHistory(),
+        },
+      });
+    }
+    const shots = project.shots.map((shot) => (
+      shot.id === "shot_1"
+        ? { ...shot, beat: "Local unfinished beat", prompt_brief: "Agent brief" }
+        : shot
+    ));
+    return jsonResponse({ project: { ...project, revision: 5, shots, chat: chatHistory() } });
+  });
+
+  byId(app, "chat-input").value = "Change the brief";
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+  byId(app, "chat-apply").dispatch("click");
+  await settle();
+
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Local unfinished beat");
+  assert.equal(byId(app, "shot-shot_1-prompt_brief").value, "Agent brief");
+  assert.equal(context.shotIsDirty("shot_1"), true);
+  assert.match(byId(app, "shot-card-shot_1").textContent, /未保存修改.*保留/);
+  assert.match(byId(app, "shot-card-shot_1").textContent, /只提交你修改过的字段/);
+
+  byId(app, "save-shot-shot_1").dispatch("click");
+  await settle();
+  const patches = requests.filter((entry) => entry.options.method === "PATCH");
+  assert.equal(patches.length, 2);
+  assert.deepEqual(JSON.parse(patches[1].options.body), {
+    base_revision: 4,
+    changes: { shots: { shot_1: { beat: "Local unfinished beat" } } },
+  });
+});
+
+test("continuity round-trip does not leave a hidden from_shot dirty change", async () => {
+  const harness = await makeWorkspace({ project: makeShotProject() });
+  const { app, context, requests } = harness;
+  context.navigateStudioTab("shots");
+  const continuity = byId(app, "shot-shot_2-continuity");
+  continuity.value = "from_shot";
+  continuity.dispatch("change");
+  const source = byId(app, "shot-shot_2-from_shot");
+  source.value = "shot_1";
+  source.dispatch("change");
+  continuity.value = "hard_cut";
+  continuity.dispatch("change");
+
+  assert.equal(context.shotIsDirty("shot_2"), false);
+  assert.equal(byId(app, "save-shot-shot_2").disabled, true);
+  await context.saveShot("shot_2");
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+});
+
+test("from_shot and duration edits produce typed partial changes", async () => {
+  const project = makeShotProject();
+  const harness = await makeWorkspace({ project });
+  const { app, context, requests } = harness;
+  context.navigateStudioTab("shots");
+  harness.setFetch(async (_path, options) => {
+    const body = JSON.parse(options.body);
+    const update = body.changes.shots.shot_2;
+    return jsonResponse({
+      project: {
+        ...project,
+        revision: 4,
+        shots: project.shots.map((shot) => shot.id === "shot_2" ? { ...shot, ...update } : shot),
+      },
+    });
+  });
+  const continuity = byId(app, "shot-shot_2-continuity");
+  continuity.value = "from_shot";
+  continuity.dispatch("change");
+  const source = byId(app, "shot-shot_2-from_shot");
+  source.value = "shot_1";
+  source.dispatch("change");
+  const duration = byId(app, "shot-shot_2-duration");
+  duration.value = "8";
+  duration.dispatch("input");
+
+  byId(app, "save-shot-shot_2").dispatch("click");
+  await settle();
+  const request = requests.find((entry) => entry.options.method === "PATCH");
+  assert.deepEqual(JSON.parse(request.options.body), {
+    base_revision: 3,
+    changes: { shots: { shot_2: { duration: 8, continuity: "from_shot", from_shot: "shot_1" } } },
+  });
+});
+
+test("invalid changed duration is rejected without a PATCH", async () => {
+  const harness = await makeWorkspace({ project: makeShotProject() });
+  const { app, context, requests } = harness;
+  context.navigateStudioTab("shots");
+  const duration = byId(app, "shot-shot_1-duration");
+  duration.value = "0";
+  duration.dispatch("input");
+
+  await context.saveShot("shot_1");
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+  assert.match(byId(app, "script-status").textContent, /大于 0 的整数/);
+});
+
+test("shot URL pagination canonicalizes ranges and responds to popstate", async () => {
+  const harness = await makeWorkspace({
+    project: makeShotProject(),
+    url: "http://realizer.test/studio/project-1?tab=shots&page=99&per_page=6",
+  });
+  const { app, context } = harness;
+  assert.equal(new URL(context.location.href).searchParams.get("page"), "2");
+  assert.equal(byClass(app, "shot-card").length, 1);
+  assert.equal(byId(app, "shot-shot_7-beat").value, "Beat 7");
+
+  context.navigateShotPage(1);
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Beat 1");
+  context.location.href = "http://realizer.test/studio/project-1?tab=shots&page=2&per_page=6";
+  harness.dispatchWindow("popstate");
+  assert.equal(byClass(app, "shot-card").length, 1);
+  assert.equal(byId(app, "shot-shot_7-beat").value, "Beat 7");
+});
+
+test("a locally stale chat revision offers reload without sending PATCH", async () => {
+  const harness = await makeWorkspace();
+  const { app, context, requests } = harness;
+  harness.setFetch(async () => jsonResponse(chatPreview()));
+  byId(app, "chat-input").value = "Rename the project";
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+  vm.runInContext("currentProject.revision = 4", context);
+
+  await context.applyChatChanges();
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+  assert.match(byId(app, "chat-status").textContent, /已过期/);
+  assert.equal(byClass(byId(app, "chat-status"), "conflict-reload").length, 1);
 });
