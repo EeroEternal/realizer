@@ -317,6 +317,30 @@ def test_detail_returns_full_state_and_confined_media_urls(
     assert "contact_sheet_path" not in response.text
 
 
+def test_detail_uses_exact_immutable_selected_frame_url(
+    client: TestClient,
+    fake_service: FakeProjectService,
+):
+    project = make_project()
+    project.shots[0].selected_frame = "shots/shot_1/attempt-01-last.jpg"
+    fake_service.store.save(project)
+    write_project_media(fake_service.store, project)
+    immutable = (
+        fake_service.store.project_dir(project.id) / project.shots[0].selected_frame
+    )
+    immutable.write_bytes(b"immutable-selected-frame")
+
+    response = client.get(f"/api/projects/{project.id}")
+
+    assert response.status_code == 200
+    shot = response.json()["project"]["shots"][0]
+    assert shot["selected_last_frame_url"] == (
+        f"/api/projects/{project.id}/media/shots/shot_1/attempt-01-last.jpg"
+    )
+    assert "selected-last.jpg" not in shot["selected_last_frame_url"]
+    assert "selected_frame" not in shot
+
+
 def test_detail_scrubs_filesystem_paths_from_job_and_attempt_errors(
     client: TestClient,
     fake_service: FakeProjectService,

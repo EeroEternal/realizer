@@ -695,3 +695,23 @@ def test_edit_project_uses_only_the_separate_editor_runtime():
     assert len(editor.calls) == 1
     assert editor.calls[0][1] == []
     assert json.loads(editor.calls[0][0])["task"] == "edit_project"
+
+
+def test_edit_project_refuses_generic_command_runtime_without_executing_it(tmp_path):
+    marker = tmp_path / "command-runtime-executed"
+    settings = Settings(
+        agent_type="command",
+        agent_command=f"/bin/sh -c 'echo executed > {marker}; cat {{prompt_file}}'",
+        h3_provider="mock",
+    )
+    director = AgentDirector(
+        settings, runtime=ScriptedRuntime([]), workdir=tmp_path
+    )
+
+    with pytest.raises(AgentError) as exc_info:
+        asyncio.run(director.edit_project({"title": "Old"}, "Rename it", []))
+
+    message = str(exc_info.value)
+    assert "OpenCode" in message
+    assert "side-effect-free" in message
+    assert not marker.exists()

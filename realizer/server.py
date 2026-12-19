@@ -163,6 +163,7 @@ def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]
 
     for shot in payload["shots"]:
         selected = shot.get("selected_attempt")
+        selected_frame = shot.pop("selected_frame", None)
         for attempt in shot["attempts"]:
             recorded_clip = attempt.pop("clip", None)
             recorded_sheet = attempt.pop("contact_sheet", None)
@@ -183,7 +184,9 @@ def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]
                 cover_url = attempt["contact_sheet_url"]
         shot["selected_last_frame_url"] = (
             _confined_media_url(
-                service, project.id, f"shots/{shot['id']}/selected-last.jpg"
+                service,
+                project.id,
+                selected_frame or f"shots/{shot['id']}/selected-last.jpg",
             )
             if selected is not None
             else None

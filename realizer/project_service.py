@@ -420,6 +420,31 @@ class ProjectService:
         latest.updated_at = finished.finished_at
         self.store.save(latest)
 
+    @staticmethod
+    def _recovery_child(
+        directory: Path, root_name: str, value: Any, field: str
+    ) -> Path:
+        if (
+            not isinstance(value, str)
+            or not value
+            or value in {".", ".."}
+            or Path(value).name != value
+        ):
+            raise ProjectValidationError(f"invalid mix recovery {field}")
+        try:
+            resolved_directory = directory.resolve()
+            root = (directory / root_name).resolve()
+            candidate = (root / value).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ProjectValidationError(f"invalid mix recovery {field}") from exc
+        if (
+            root == resolved_directory
+            or resolved_directory not in root.parents
+            or candidate.parent != root
+        ):
+            raise ProjectValidationError(f"invalid mix recovery {field}")
+        return candidate
+
     def _recover_mix_transactions(self) -> None:
         """Resolve any crash window between media/report and project publication."""
         for summary in self.store.list_projects():
@@ -429,11 +454,15 @@ class ProjectService:
                 try:
                     payload = json.loads(recovery_path.read_text(encoding="utf-8"))
                     archive_name = payload.get("archive")
-                    if archive_name is not None and Path(archive_name).name != archive_name:
-                        raise ProjectValidationError("invalid mix recovery archive")
                     archive = (
-                        directory / "archive" / archive_name
+                        self._recovery_child(directory, "archive", archive_name, "archive")
                         if archive_name is not None
+                        else None
+                    )
+                    stage_name = payload.get("stage")
+                    stage = (
+                        self._recovery_child(directory, ".staging", stage_name, "stage")
+                        if stage_name is not None
                         else None
                     )
                     committed = bool(
@@ -448,9 +477,8 @@ class ProjectService:
                             self.store.write_report(project)
                     else:
                         self._rollback_mix_media(directory, archive)
-                    stage_name = payload.get("stage")
-                    if isinstance(stage_name, str) and Path(stage_name).name == stage_name:
-                        shutil.rmtree(directory / ".staging" / stage_name, ignore_errors=True)
+                    if stage is not None:
+                        shutil.rmtree(stage, ignore_errors=True)
                     recovery_path.unlink(missing_ok=True)
                 except (OSError, ValueError, TypeError, ProjectError) as exc:
                     log.error(
@@ -1230,7 +1258,27 @@ class ProjectService:
                     self.store.withdraw_completed(project.id)
             except BaseException:
                 if not committed and previous_frame != frame_relative:
-                    frame_path.unlink(missing_ok=True)
+                    try:
+                        latest = self.store.load(project.id)
+                        latest_shot = next(
+                            (item for item in latest.shots if item.id == shot.id),
+                            None,
+                        )
+                        committed = bool(
+                            latest_shot is not None
+                            and latest_shot.selected_attempt == selected.attempt
+                            and latest_shot.selected_frame == frame_relative
+                        )
+                    except Exception:
+                        # An unreadable ambiguous state must never trigger deletion.
+                        log.warning(
+                            "could not verify acceptance commit for %s/%s; preserving frame",
+                            project.id,
+                            shot.id,
+                        )
+                        committed = True
+                    if not committed:
+                        frame_path.unlink(missing_ok=True)
                 raise
             return project
 

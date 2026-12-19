@@ -1673,6 +1673,35 @@ def test_accept_save_failure_preserves_selection_and_selected_frame(
     asyncio.run(scenario())
 
 
+def test_accept_save_failure_after_replace_preserves_committed_frame(
+    tmp_path, monkeypatch, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project, planned, _ = await make_replacement_project(service, store)
+        original_save = store.save
+
+        def write_then_raise(saved):
+            if saved.shots[0].selected_attempt == 2:
+                original_save(saved)
+                raise OSError("save reported failure after replace")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", write_then_raise)
+        with pytest.raises(OSError, match="failure after replace"):
+            await service.accept(project.id, "shot_1", attempt=2)
+
+        saved = store.load(project.id)
+        assert saved.shots[0].selected_attempt == 2
+        assert saved.shots[0].selected_frame == "shots/shot_1/attempt-02-last.jpg"
+        committed_frame = store.project_dir(project.id) / saved.shots[0].selected_frame
+        assert committed_frame.read_bytes() == b"selected last frame"
+        old_frame = store.project_dir(project.id) / "shots/shot_1/attempt-01-last.jpg"
+        assert old_frame.read_bytes() == b"old selected frame"
+
+    asyncio.run(scenario())
+
+
 def test_direct_generate_review_failure_bumps_revision_and_retains_attempt(tmp_path):
     async def scenario():
         director = FakeDirector()
@@ -2306,6 +2335,33 @@ def test_terminal_mix_report_is_recovered_on_restart(tmp_path, problem):
         assert report["project_revision"] == completed.revision
         assert report["master"]["clip_path"] == "master.mp4"
         assert report["status"] == "complete"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("field", ["archive", "stage"])
+def test_mix_recovery_rejects_dot_aliases_before_any_filesystem_action(
+    tmp_path, field
+):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        journal = directory / f".mix-malicious-{field}.json"
+        payload = {
+            "archive": ".." if field == "archive" else None,
+            "stage": ".." if field == "stage" else None,
+            "revision": completed.revision,
+            "master_created_at": completed.master.created_at,
+        }
+        journal.write_text(json.dumps(payload), encoding="utf-8")
+        old_project = (directory / "project.json").read_bytes()
+
+        restarted, _, _, _ = make_generation_service(tmp_path)
+
+        assert (directory / "project.json").read_bytes() == old_project
+        assert journal.is_file()
+        assert restarted.get_project(planned.id).revision == completed.revision
 
     asyncio.run(scenario())
 

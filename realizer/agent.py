@@ -972,6 +972,14 @@ class AgentDirector:
 
     def _get_editor_runtime(self) -> AgentRuntime:
         """Build and install the side-effect-free preview runtime on first use."""
+        kind = (self.settings.agent_type or "opencode").strip().lower()
+        if isinstance(self.editor_runtime, CommandRuntime) or (
+            self.editor_runtime is None and kind in {"command", "cli"}
+        ):
+            raise AgentError(
+                "edit_project requires OpenCode because generic command runtimes "
+                "cannot enforce a side-effect-free editor profile; no command was executed"
+            )
         if self.editor_runtime is None:
             profile = (self.settings.agent_profile or "director").strip()
             editor_settings = self.settings.model_copy(
