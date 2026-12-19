@@ -13,6 +13,11 @@ const tabPanels = new Map();
 const shotForms = new Map();
 const shotDrafts = new Map();
 const shotSyncWarnings = new Map();
+const productionForms = new Map();
+const productionDrafts = new Map();
+const productionSyncWarnings = new Map();
+const productionFields = ["prompt", "storyboard_prompt"];
+const defaultReviewScoreMinimum = 60;
 const shotDesignFields = [
   "beat",
   "characters",
@@ -36,6 +41,9 @@ let saving = false;
 let planning = false;
 let savingShotId = "";
 let planningShotId = "";
+let savingProductionShotId = "";
+let generatingShotId = "";
+let acceptingAttemptKey = "";
 let chatSending = false;
 let chatApplying = false;
 let pendingChat = null;
@@ -230,6 +238,9 @@ function renderProjectList() {
   shotDrafts.clear();
   shotSyncWarnings.clear();
   shotForms.clear();
+  productionDrafts.clear();
+  productionSyncWarnings.clear();
+  productionForms.clear();
   pendingChat = null;
   document.title = "Realizer · Studio";
 
@@ -419,7 +430,8 @@ function isJobActive(project = currentProject) {
 
 function isWorkspaceBusy() {
   return saving || planning || Boolean(savingShotId) || Boolean(planningShotId)
-    || chatSending || chatApplying;
+    || Boolean(savingProductionShotId) || Boolean(generatingShotId)
+    || Boolean(acceptingAttemptKey) || chatSending || chatApplying;
 }
 
 function jobKindLabel(kind) {
@@ -624,6 +636,8 @@ function renderActivePanel() {
     renderScriptTab(panel);
   } else if (activeTab === "shots") {
     renderShotsTab(panel);
+  } else if (activeTab === "production") {
+    renderProductionTab(panel);
   } else {
     renderPlaceholder(panel, activeTab);
   }
@@ -633,7 +647,6 @@ function renderActivePanel() {
 function renderPlaceholder(panel, tab) {
   const content = {
     shots: ["镜头设计", "分镜生成后，这里将提供镜头卡片、分页与手动编辑。该阶段将在后续任务中开放。"],
-    production: ["视频制作", "这里将提供提示词编辑、逐镜生成、评审与接受/重拍。本任务不会启动 H3 或自动生成视频。"],
     master: ["成片", "接受全部镜头后，这里将提供成片合成与播放。该阶段将在后续任务中开放。"],
   };
   const [title, detail] = content[tab] || content.shots;
@@ -678,7 +691,7 @@ function renderJobStatus() {
 
   if (isJobActive()) {
     container.classList.add("is-active");
-    lines.push(`${jobKindLabel(activeJob.kind)}：${jobStateLabel(activeJob.status)}。每 2 秒刷新项目状态；编辑与重新规划暂时不可用。`);
+    lines.push(`${jobKindLabel(activeJob.kind)}：${jobStateLabel(activeJob.status)}。每 2 秒刷新项目状态；编辑、生成、接受与重拍暂时不可用。`);
   } else if (lastJob) {
     lines.push(`最近任务 · ${jobKindLabel(lastJob.kind)}：${jobStateLabel(lastJob.status)}。`);
     if (lastJob.status === "failed") {
@@ -688,7 +701,7 @@ function renderJobStatus() {
   } else {
     lines.push("项目任务：尚未运行。");
   }
-  lines.push("H3：本阶段仅编辑剧本、镜头设计和规划提示词，不生成视频。请单独准备 H3 服务供后续制作阶段使用。");
+  lines.push("H3：只有你点击“生成视频”或“重拍”才会启动生成；请单独准备 H3 服务。Agent 评审后仍需手动接受，不会自动接受或重拍。");
   container.replaceChildren(...lines.map((line) => makeElement("p", line.startsWith("H3：") ? "h3-note" : "", line)));
 }
 
@@ -801,6 +814,7 @@ function updateEditorControls() {
       : (!script.trim() ? "请输入并保存剧本。" : "使用已保存的剧本规划场景与镜头；不会生成视频。");
   }
   updateShotControls();
+  updateProductionControls();
   updateChatControls();
 }
 
@@ -1234,12 +1248,95 @@ function reconcileShotDrafts(project) {
   }
 }
 
+function productionDraftFromShot(shot) {
+  const plan = record(shot.plan);
+  return {
+    prompt: asText(plan?.prompt, ""),
+    storyboard_prompt: asText(shot.storyboard_prompt, ""),
+  };
+}
+
+function getProductionDraft(shot) {
+  if (!productionDrafts.has(shot.id)) {
+    productionDrafts.set(shot.id, productionDraftFromShot(shot));
+  }
+  return productionDrafts.get(shot.id);
+}
+
+function productionDraftChangedFields(draft, original) {
+  return productionFields.filter((field) => draft[field] !== original[field]);
+}
+
+function productionShotIsDirty(shotId) {
+  const shot = shotById(shotId);
+  const draft = productionDrafts.get(shotId);
+  if (!shot || !draft) return false;
+  return productionDraftChangedFields(draft, productionDraftFromShot(shot)).length > 0;
+}
+
+function hasDirtyProduction() {
+  return Array.isArray(currentProject?.shots)
+    && currentProject.shots.some((shot) => record(shot) && productionShotIsDirty(shot.id));
+}
+
+function reconcileProductionDrafts(project) {
+  const oldShots = new Map(
+    (Array.isArray(currentProject?.shots) ? currentProject.shots : [])
+      .filter((shot) => record(shot)?.id)
+      .map((shot) => [shot.id, shot]),
+  );
+  const newShots = new Map(
+    (Array.isArray(project.shots) ? project.shots : [])
+      .filter((shot) => record(shot)?.id)
+      .map((shot) => [shot.id, shot]),
+  );
+  for (const [shotId, draft] of [...productionDrafts]) {
+    const newShot = newShots.get(shotId);
+    const oldShot = oldShots.get(shotId);
+    const oldOriginal = oldShot ? productionDraftFromShot(oldShot) : null;
+    if (!newShot || !oldOriginal
+        || productionDraftChangedFields(draft, oldOriginal).length === 0) {
+      if (newShot) productionDrafts.set(shotId, productionDraftFromShot(newShot));
+      else productionDrafts.delete(shotId);
+      productionSyncWarnings.delete(shotId);
+      continue;
+    }
+
+    const newOriginal = productionDraftFromShot(newShot);
+    const merged = { ...newOriginal };
+    for (const field of productionDraftChangedFields(draft, oldOriginal)) {
+      merged[field] = draft[field];
+    }
+    if (productionDraftChangedFields(merged, newOriginal).length === 0) {
+      productionDrafts.set(shotId, newOriginal);
+      productionSyncWarnings.delete(shotId);
+      continue;
+    }
+    productionDrafts.set(shotId, merged);
+    const serverChanged = productionFields.some((field) => oldOriginal[field] !== newOriginal[field]);
+    if (serverChanged) {
+      productionSyncWarnings.set(
+        shotId,
+        "服务器或 Agent 已更新此镜头的制作提示词；你的未保存修改已保留。后续保存只提交你修改过的字段；若同名字段也被更新，请先核对，或重新加载以放弃本地修改。",
+      );
+    } else {
+      productionSyncWarnings.delete(shotId);
+    }
+  }
+  for (const shotId of productionSyncWarnings.keys()) {
+    if (!productionDrafts.has(shotId)) productionSyncWarnings.delete(shotId);
+  }
+}
+
 function adoptProject(project, { preserveDirtyDrafts = true } = {}) {
   if (preserveDirtyDrafts) {
     reconcileShotDrafts(project);
+    reconcileProductionDrafts(project);
   } else {
     shotDrafts.clear();
     shotSyncWarnings.clear();
+    productionDrafts.clear();
+    productionSyncWarnings.clear();
   }
   currentProject = project;
 }
@@ -1515,10 +1612,11 @@ function updateShotControls() {
       control.disabled = disabled || (field === "from_shot" && draft?.continuity !== "from_shot");
     }
     const dirty = shotIsDirty(shotId);
+    const productionDirty = productionShotIsDirty(shotId);
     form.save.disabled = disabled || !dirty;
-    form.plan.disabled = disabled || dirty || scriptDirty;
-    form.plan.title = dirty
-      ? "请先保存此镜头，再生成提示词。"
+    form.plan.disabled = disabled || dirty || productionDirty || scriptDirty;
+    form.plan.title = dirty || productionDirty
+      ? "请先保存此镜头和制作提示词，再生成提示词。"
       : (scriptDirty ? "请先保存剧本，再生成提示词。" : "启动 plan_shot 任务；不会生成视频。");
   }
   const pageSize = document.getElementById("shot-page-size");
@@ -1614,8 +1712,8 @@ async function saveShot(shotId) {
 async function startPlanShot(shotId) {
   if (!currentProject || !shotById(shotId) || isWorkspaceBusy() || isJobActive()) return;
   const status = document.getElementById("script-status");
-  if (shotIsDirty(shotId) || scriptDirty) {
-    setFormStatus(status, "请先保存剧本和此镜头的修改，再生成提示词。", "error");
+  if (shotIsDirty(shotId) || productionShotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本、此镜头和制作提示词的修改，再生成提示词。", "error");
     return;
   }
 
@@ -1651,6 +1749,554 @@ async function startPlanShot(shotId) {
   }
 }
 
+function firstFrameDependents(shotId) {
+  const shots = Array.isArray(currentProject?.shots) ? currentProject.shots : [];
+  const dependents = [];
+  const seen = new Set([shotId]);
+  const queue = [shotId];
+  while (queue.length > 0) {
+    const sourceId = queue.shift();
+    for (const shot of shots) {
+      const id = record(shot)?.id;
+      const plan = record(shot)?.plan;
+      if (!id || seen.has(id) || record(plan)?.first_frame_source !== sourceId) continue;
+      seen.add(id);
+      dependents.push(id);
+      queue.push(id);
+    }
+  }
+  return dependents;
+}
+
+function renderFirstFrameDependencies(shot) {
+  const container = makeElement("div", "first-frame-dependencies");
+  container.append(makeElement("h4", "", "首帧与连续性"));
+  const plan = record(shot.plan);
+  if (!plan) {
+    container.append(makeElement(
+      "p",
+      "field-hint",
+      "尚未生成提示词；首帧来源与连续性将在 plan_shot 规划后确定。",
+    ));
+    return container;
+  }
+
+  const effective = asText(plan.effective_continuity, asText(shot.continuity, "hard_cut"));
+  const sourceId = asText(plan.first_frame_source, "");
+  const sourceAttempt = Number(plan.first_frame_attempt);
+  if (shot.continuity_warning) {
+    container.append(makeElement("p", "inline-warning first-frame-warning", shot.continuity_warning));
+  }
+  if (sourceId) {
+    const source = shotById(sourceId);
+    const acceptedSource = source && source.status === "accepted"
+      && Number(source.selected_attempt) === sourceAttempt
+      && (Array.isArray(source.attempts) ? source.attempts : []).some((attempt) => (
+        Number(record(attempt)?.attempt) === sourceAttempt && record(attempt)?.accepted === true
+      ));
+    const dependency = acceptedSource
+      ? `首帧来源：${sourceId} 第 ${sourceAttempt} 次已接受版本。更换上游接受版本会使本镜头过期并需重新规划。`
+      : `首帧依赖已变化：本镜头规划使用 ${sourceId} 第 ${sourceAttempt || "未知"} 次已接受版本，但当前来源不匹配。请重新生成提示词；不要直接生成视频。`;
+    container.append(makeElement(
+      "p",
+      acceptedSource ? "field-hint first-frame-info" : "inline-warning first-frame-warning",
+      dependency,
+    ));
+  } else if (effective === "hard_cut") {
+    container.append(makeElement("p", "field-hint", "首帧：硬切，不依赖其他镜头的已接受版本。"));
+  } else {
+    container.append(makeElement(
+      "p",
+      "inline-warning first-frame-warning",
+      `连续性为 ${effective}，但未记录可用的已接受首帧来源。请重新生成提示词并先接受来源镜头。`,
+    ));
+  }
+  if (shot.plan_stale) {
+    container.append(makeElement(
+      "p",
+      "inline-warning",
+      "镜头或首帧上下文已变化，当前提示词已过期。请重新生成提示词后再生成视频。",
+    ));
+  }
+  const dependents = firstFrameDependents(shot.id);
+  if (dependents.length > 0) {
+    container.append(makeElement(
+      "p",
+      "field-hint dependency-note",
+      `下游镜头：${dependents.join("、")} 使用此镜头首帧。接受此镜头的其他版本会使这些下游镜头过期并需重新规划。`,
+    ));
+  }
+  return container;
+}
+
+function attemptNeedsReviewOverride(attempt) {
+  const review = record(attempt.review);
+  const score = Number(review?.score);
+  return !review || review.accepted !== true
+    || !Number.isFinite(score) || score < defaultReviewScoreMinimum;
+}
+
+function attemptGateProblem(shot, attempt) {
+  if (Number(attempt.state_revision) !== Number(shot.state_revision)) {
+    return "此版本基于旧镜头状态，不能接受。旧版本仍可查看，请针对当前提示词重拍。";
+  }
+  if (attempt.technical_pass !== true) {
+    return "技术检查未通过，不能接受；覆盖 Agent 评审也不能绕过技术门槛。";
+  }
+  return "";
+}
+
+function renderAttemptCard(shot, attempt, productionForm) {
+  const attemptNo = Number(attempt.attempt);
+  const card = makeElement("article", "attempt-card");
+  card.id = `attempt-${shot.id}-${attemptNo}`;
+  const heading = makeElement("div", "shot-card-heading");
+  const title = makeElement("h4", "", `第 ${attemptNo} 次生成 · seed ${asText(attempt.seed, "未知")}`);
+  const badges = makeElement("div", "shot-badges");
+  const current = Number(attempt.state_revision) === Number(shot.state_revision);
+  const selected = Number(shot.selected_attempt) === attemptNo;
+  badges.append(makeElement(
+    "span",
+    `status-badge ${current ? "is-success" : "is-warning"}`,
+    current ? "当前镜头版本" : "旧版本",
+  ));
+  badges.append(makeElement(
+    "span",
+    `status-badge ${attempt.technical_pass === true ? "is-success" : "is-danger"}`,
+    attempt.technical_pass === true ? "技术通过" : "技术未通过",
+  ));
+  const review = record(attempt.review);
+  if (review) {
+    badges.append(makeElement(
+      "span",
+      `status-badge ${review.accepted === true ? "is-success" : "is-warning"}`,
+      review.accepted === true ? "Agent 接受" : "Agent 未接受",
+    ));
+  }
+  if (selected) badges.append(makeElement("span", "status-badge is-success", "当前已接受"));
+  heading.append(title, badges);
+  card.append(heading);
+
+  const media = makeElement("div", "attempt-media");
+  const clipUrl = sameOriginMediaUrl(attempt.clip_url);
+  if (clipUrl) {
+    const video = makeElement("video", "attempt-video");
+    video.controls = true;
+    video.preload = "metadata";
+    video.src = clipUrl;
+    video.setAttribute("aria-label", `${shot.id} 第 ${attemptNo} 次生成视频`);
+    media.append(video);
+  }
+  const sheetUrl = sameOriginMediaUrl(attempt.contact_sheet_url);
+  if (sheetUrl) {
+    const image = makeElement("img", "attempt-contact-sheet");
+    image.src = sheetUrl;
+    image.alt = `${shot.id} 第 ${attemptNo} 次生成联系表`;
+    image.loading = "lazy";
+    media.append(image);
+  }
+  if (!clipUrl && !sheetUrl) {
+    media.append(makeElement("p", "empty-summary", "此版本没有可显示的媒体文件。"));
+  }
+  card.append(media);
+
+  const reviewSection = makeElement("section", "attempt-review");
+  reviewSection.append(makeElement("h5", "", "Agent 评审与问题"));
+  if (review) {
+    reviewSection.append(makeElement(
+      "p",
+      "review-score",
+      `评审结论：${review.accepted === true ? "接受" : "未接受"} · 评分：${asText(review.score, "未知")}`,
+    ));
+    const issues = Array.isArray(review.issues) ? review.issues : [];
+    if (issues.length > 0) {
+      const list = makeElement("ul", "review-issues");
+      for (const issue of issues) list.append(makeElement("li", "", asText(issue, "")));
+      reviewSection.append(list);
+    } else {
+      reviewSection.append(makeElement("p", "field-hint", "Agent 未记录问题。"));
+    }
+    if (review.needs_prompt_revision) {
+      reviewSection.append(makeElement("p", "inline-warning", "Agent 建议修改提示词后重拍；不会自动修改或重拍。"));
+    }
+    if (review.prompt_feedback) {
+      reviewSection.append(makeElement("p", "prompt-feedback", `提示词反馈：${review.prompt_feedback}`));
+    }
+  } else {
+    reviewSection.append(makeElement("p", "field-hint", "暂无 Agent 评审。"));
+  }
+  card.append(reviewSection);
+
+  const technical = makeElement("details", "technical-details");
+  technical.append(
+    makeElement("summary", "", "技术检查详情"),
+    makeElement("pre", "", formatDiffValue(attempt.technical)),
+  );
+  card.append(technical);
+  if (attempt.error) card.append(makeElement("p", "inline-warning", `生成/评审错误：${attempt.error}`));
+
+  const gateProblem = attemptGateProblem(shot, attempt);
+  if (gateProblem) card.append(makeElement("p", "field-hint", gateProblem));
+  if (attemptNeedsReviewOverride(attempt) && !gateProblem) {
+    card.append(makeElement(
+      "p",
+      "inline-warning",
+      "Agent 未接受或评分偏低。接受此版本需要明确确认评审覆盖；技术检查仍必须通过。",
+    ));
+  }
+  const accept = makeButton(selected ? "已接受" : "接受", "button button--primary", () => {
+    void acceptAttempt(shot.id, attemptNo);
+  });
+  accept.id = `accept-attempt-${shot.id}-${attemptNo}`;
+  const actions = makeElement("div", "form-actions attempt-actions");
+  actions.append(accept);
+  card.append(actions);
+  productionForm.attemptButtons.push({ button: accept, attempt });
+  return card;
+}
+
+function renderProductionCard(shot) {
+  const draft = getProductionDraft(shot);
+  const plan = record(shot.plan);
+  const attempts = Array.isArray(shot.attempts)
+    ? shot.attempts.filter((attempt) => Number.isFinite(Number(record(attempt)?.attempt)))
+    : [];
+  const card = makeElement("article", "production-card");
+  card.id = `production-shot-${shot.id}`;
+  card.setAttribute("aria-labelledby", `production-title-${shot.id}`);
+  const heading = makeElement("div", "shot-card-heading");
+  const title = makeElement("h3", "", shot.id);
+  title.id = `production-title-${shot.id}`;
+  const badges = makeElement("div", "shot-badges");
+  badges.append(makeElement("span", `status-badge ${statusTone(shot.status)}`, asText(shot.status, "needs_plan")));
+  if (shot.plan_stale) badges.append(makeElement("span", "status-badge is-warning", "提示词已过期"));
+  if (shot.stale) badges.append(makeElement("span", "status-badge is-warning", "结果已过期"));
+  heading.append(title, badges);
+  card.append(heading);
+  card.append(makeElement(
+    "p",
+    "shot-meta",
+    `${asText(shot.beat, "未命名镜头")} · ${asText(shot.duration, "6")} 秒 · ${plan ? `${asText(plan.mode, "t2v")} / ${asText(plan.ratio, "16:9")} / ${asText(plan.resolution, "768P")}` : "尚未规划"}`,
+  ));
+  const syncWarning = productionSyncWarnings.get(shot.id);
+  if (syncWarning) {
+    const warning = makeElement("p", "inline-warning production-sync-warning", syncWarning);
+    warning.setAttribute("role", "alert");
+    card.append(warning);
+  }
+  card.append(renderFirstFrameDependencies(shot));
+
+  const promptField = makeElement("div", "field production-field");
+  const promptLabel = makeElement("label", "", "视频提示词（plan.prompt）");
+  promptLabel.htmlFor = `production-prompt-${shot.id}`;
+  const prompt = makeTextArea(7);
+  prompt.id = `production-prompt-${shot.id}`;
+  prompt.name = "prompt";
+  prompt.value = draft.prompt;
+  prompt.addEventListener("input", () => {
+    getProductionDraft(shot).prompt = prompt.value;
+    updateProductionControls();
+  });
+  promptField.append(promptLabel, prompt);
+
+  const storyboardField = makeElement("div", "field production-field");
+  const storyboardLabel = makeElement("label", "", "故事板提示词（storyboard_prompt）");
+  storyboardLabel.htmlFor = `production-storyboard-${shot.id}`;
+  const storyboard = makeTextArea(5);
+  storyboard.id = `production-storyboard-${shot.id}`;
+  storyboard.name = "storyboard_prompt";
+  storyboard.value = draft.storyboard_prompt;
+  storyboard.addEventListener("input", () => {
+    getProductionDraft(shot).storyboard_prompt = storyboard.value;
+    updateProductionControls();
+  });
+  storyboardField.append(storyboardLabel, storyboard);
+  card.append(promptField, storyboardField);
+
+  const productionForm = {
+    prompt,
+    storyboard,
+    save: null,
+    plan: null,
+    generate: null,
+    attemptButtons: [],
+  };
+  const actions = makeElement("div", "form-actions production-actions");
+  const save = makeButton("保存制作提示词", "button button--primary", () => { void saveProduction(shot.id); });
+  save.id = `save-production-${shot.id}`;
+  const planButton = makeButton("生成提示词", "button", () => { void startPlanShot(shot.id); });
+  planButton.id = `production-plan-shot-${shot.id}`;
+  const generate = makeButton(
+    attempts.length > 0 ? "重拍（生成新版本）" : "生成视频",
+    "button button--danger",
+    () => { void startGenerate(shot.id); },
+  );
+  generate.id = `generate-shot-${shot.id}`;
+  actions.append(save, planButton, generate);
+  productionForm.save = save;
+  productionForm.plan = planButton;
+  productionForm.generate = generate;
+  productionForms.set(shot.id, productionForm);
+  card.append(
+    actions,
+    makeElement("p", "field-hint", "保存通过当前 base_revision 提交，旧 attempts 会保留但可能过期。生成视频和重拍只创建新任务；不会自动接受或重拍。"),
+  );
+
+  const attemptsHeading = makeElement("div", "attempts-heading");
+  attemptsHeading.append(
+    makeElement("h4", "", `生成记录（${attempts.length}）`),
+    makeElement("p", "field-hint", "逐版查看视频、联系表、技术检查与 Agent 问题；只有当前版本且技术通过的记录可接受。"),
+  );
+  card.append(attemptsHeading);
+  const attemptGrid = makeElement("div", "attempt-grid");
+  if (attempts.length === 0) {
+    attemptGrid.append(makeElement("p", "empty-summary", "暂无生成记录。保存提示词后，手动点击“生成视频”。"));
+  } else {
+    for (const attempt of attempts) attemptGrid.append(renderAttemptCard(shot, attempt, productionForm));
+  }
+  card.append(attemptGrid);
+  return card;
+}
+
+function renderProductionTab(panel) {
+  productionForms.clear();
+  const container = makeElement("div", "production-stage");
+  const heading = makeElement("div", "shots-heading production-heading");
+  const headingText = makeElement("div");
+  headingText.append(
+    makeElement("h3", "", "视频制作"),
+    makeElement("p", "panel-description", "逐镜编辑提示词、生成、评审并选择版本。每次生成、接受与重拍都由你手动触发；不会自动接受或重拍。"),
+  );
+  heading.append(headingText);
+  container.append(heading);
+  const grid = makeElement("div", "production-grid");
+  grid.id = "production-grid";
+  const shots = Array.isArray(currentProject.shots)
+    ? currentProject.shots.filter((shot) => record(shot)?.id)
+    : [];
+  for (const shot of shots) grid.append(renderProductionCard(shot));
+  if (shots.length === 0) {
+    grid.append(makeState("暂无镜头", "请先在剧本页生成分镜，再逐镜制作视频。", "empty"));
+  }
+  container.append(grid);
+  panel.replaceChildren(container);
+  updateProductionControls();
+}
+
+function updateProductionControls() {
+  const blocked = isJobActive() || isWorkspaceBusy();
+  for (const [shotId, form] of productionForms) {
+    const shot = shotById(shotId);
+    if (!shot) continue;
+    const plan = record(shot.plan);
+    const productionDirty = productionShotIsDirty(shotId);
+    const unsavedConflict = productionDirty || shotIsDirty(shotId) || scriptDirty;
+    form.prompt.disabled = blocked || !plan;
+    form.storyboard.disabled = blocked || !plan;
+    form.save.disabled = blocked || !plan || !productionDirty;
+    form.plan.disabled = blocked || unsavedConflict;
+    form.plan.title = unsavedConflict
+      ? "请先保存剧本、镜头设计和制作提示词，再重新规划。"
+      : "启动 plan_shot 任务；不会生成视频。";
+    form.generate.disabled = blocked || !plan || shot.plan_stale || unsavedConflict;
+    form.generate.title = !plan
+      ? "请先生成提示词。"
+      : (shot.plan_stale
+        ? "提示词已过期，请重新生成提示词。"
+        : (unsavedConflict ? "请先保存未保存的修改。" : "手动启动一次生成任务；不会自动接受或重拍。"));
+    for (const { button, attempt } of form.attemptButtons) {
+      const selected = Number(shot.selected_attempt) === Number(attempt.attempt);
+      const gateProblem = attemptGateProblem(shot, attempt);
+      button.disabled = blocked || unsavedConflict || selected || Boolean(gateProblem);
+      button.title = gateProblem || (unsavedConflict
+        ? "请先保存未保存的修改，再接受版本。"
+        : (attemptNeedsReviewOverride(attempt)
+          ? "需要明确确认 override_review；技术门槛不可覆盖。"
+          : "接受这个当前版本；不会自动生成或重拍。"));
+    }
+  }
+}
+
+async function saveProduction(shotId) {
+  const shot = shotById(shotId);
+  if (!currentProject || !shot || !record(shot.plan) || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (!productionShotIsDirty(shotId)) {
+    setFormStatus(status, `镜头 ${shotId} 的制作提示词没有待保存修改。`);
+    updateProductionControls();
+    return;
+  }
+  const draft = getProductionDraft(shot);
+  const original = productionDraftFromShot(shot);
+  const shotChanges = {};
+  if (draft.prompt !== original.prompt) shotChanges.plan = { prompt: draft.prompt };
+  if (draft.storyboard_prompt !== original.storyboard_prompt) {
+    shotChanges.storyboard_prompt = draft.storyboard_prompt;
+  }
+  const attemptCount = Array.isArray(shot.attempts) ? shot.attempts.length : 0;
+  const confirmed = window.confirm(
+    `确认保存镜头 ${shotId} 的制作提示词？保存使用当前修订版本；已有 ${attemptCount} 个生成版本会保留，但提示词变化会使旧版本过期且不可接受。`,
+  );
+  if (!confirmed) return;
+
+  const projectId = currentProjectId;
+  savingProductionShotId = shotId;
+  setFormStatus(status, `正在保存镜头 ${shotId} 的制作提示词…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        base_revision: currentProject.revision,
+        changes: { shots: { [shotId]: shotChanges } },
+      }),
+    });
+    if (projectId !== currentProjectId) return;
+    adoptProject(projectFromPayload(payload));
+    productionDrafts.delete(shotId);
+    productionSyncWarnings.delete(shotId);
+    renderWorkspaceFromUrl();
+    setFormStatus(
+      document.getElementById("script-status"),
+      `镜头 ${shotId} 的制作提示词已保存 · 修订 r${currentProject.revision}`,
+      "success",
+    );
+    announce(`镜头 ${shotId} 的制作提示词已保存。`);
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    savingProductionShotId = "";
+    updateEditorControls();
+  }
+}
+
+async function startGenerate(shotId) {
+  const shot = shotById(shotId);
+  if (!currentProject || !shot || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (!record(shot.plan)) {
+    setFormStatus(status, `镜头 ${shotId} 尚未生成提示词，不能生成视频。`, "error");
+    return;
+  }
+  if (shot.plan_stale) {
+    setFormStatus(status, `镜头 ${shotId} 的提示词已过期，请重新生成提示词。`, "error");
+    return;
+  }
+  if (productionShotIsDirty(shotId) || shotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本、镜头设计和制作提示词，再生成视频。", "error");
+    return;
+  }
+
+  const projectId = currentProjectId;
+  generatingShotId = shotId;
+  setFormStatus(status, `正在提交镜头 ${shotId} 的视频生成任务…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/generate`,
+      { method: "POST" },
+    );
+    if (projectId !== currentProjectId) return;
+    const body = record(payload);
+    const job = body ? record(body.job) : null;
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("视频生成任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(
+      document.getElementById("script-status"),
+      `镜头 ${shotId} 的视频生成任务已提交；生成和 Agent 评审完成后仍需你手动接受，不会自动接受或重拍。`,
+      "success",
+    );
+    announce("视频生成任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    generatingShotId = "";
+    updateEditorControls();
+  }
+}
+
+function showAcceptError(error, shotId, attemptNo) {
+  const status = document.getElementById("script-status");
+  showProjectError(error, status);
+  const message = error instanceof Error ? error.message : "";
+  if (error?.status !== 409 || !/override_review|rejected or scored below/i.test(message)) return;
+  const override = makeButton("确认评审覆盖并接受", "button review-override-accept", () => {
+    void acceptAttempt(shotId, attemptNo, true);
+  });
+  override.setAttribute("aria-label", `确认覆盖 Agent 评审并接受 ${shotId} 第 ${attemptNo} 次生成`);
+  status.append(
+    document.createTextNode(" 服务器要求评审覆盖；不会自动重试。如已核对技术与评审结果，可明确确认："),
+    override,
+  );
+}
+
+async function acceptAttempt(shotId, attemptNo, forceReviewOverride = false) {
+  const shot = shotById(shotId);
+  const attempt = shot && (Array.isArray(shot.attempts) ? shot.attempts : []).find(
+    (item) => Number(record(item)?.attempt) === Number(attemptNo),
+  );
+  if (!currentProject || !shot || !attempt || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (productionShotIsDirty(shotId) || shotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存未保存的修改，再接受生成版本。", "error");
+    return;
+  }
+  const gateProblem = attemptGateProblem(shot, attempt);
+  if (gateProblem) {
+    setFormStatus(status, gateProblem, "error");
+    return;
+  }
+
+  const overrideReview = forceReviewOverride || attemptNeedsReviewOverride(attempt);
+  const replacing = Number(shot.selected_attempt) !== Number(attemptNo);
+  const dependents = replacing ? firstFrameDependents(shotId) : [];
+  const confirmations = [];
+  if (overrideReview) {
+    const review = record(attempt.review) || {};
+    confirmations.push(forceReviewOverride
+      ? `服务器按当前项目阈值要求覆盖 Agent 评审（评分：${asText(review.score, "未知")}）。确认使用 override_review=true 接受？技术检查已通过，但评审问题仍需你承担。`
+      : `Agent 未接受此版本或评分低于 ${defaultReviewScoreMinimum}（评分：${asText(review.score, "未知")}）。确认使用 override_review=true 接受？技术检查已通过，但评审问题仍需你承担。`);
+  }
+  if (dependents.length > 0) {
+    confirmations.push(
+      `下游镜头 ${dependents.join("、")} 使用此镜头的首帧。接受不同版本会使它们及其下游过期并需重新规划。确认继续？`,
+    );
+  }
+  if (confirmations.length > 0 && !window.confirm(confirmations.join("\n\n"))) return;
+
+  const projectId = currentProjectId;
+  acceptingAttemptKey = `${shotId}:${attemptNo}`;
+  setFormStatus(status, `正在接受镜头 ${shotId} 的第 ${attemptNo} 次生成…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/accept`,
+      {
+        method: "POST",
+        body: JSON.stringify({ attempt: Number(attemptNo), override_review: overrideReview }),
+      },
+    );
+    if (projectId !== currentProjectId) return;
+    adoptProject(projectFromPayload(payload));
+    renderWorkspaceFromUrl();
+    setFormStatus(
+      document.getElementById("script-status"),
+      `镜头 ${shotId} 第 ${attemptNo} 次生成已接受 · 修订 r${currentProject.revision}`,
+      "success",
+    );
+    announce(`镜头 ${shotId} 的生成版本已接受。`);
+  } catch (error) {
+    showAcceptError(error, shotId, attemptNo);
+  } finally {
+    acceptingAttemptKey = "";
+    updateEditorControls();
+  }
+}
+
 function showProjectError(error, statusElement) {
   const message = error instanceof Error ? error.message : "未知错误";
   setFormStatus(statusElement, `操作失败：${message}`, "error");
@@ -1659,6 +2305,8 @@ function showProjectError(error, statusElement) {
       scriptDirty = false;
       shotDrafts.clear();
       shotSyncWarnings.clear();
+      productionDrafts.clear();
+      productionSyncWarnings.clear();
       pendingChat = null;
       renderChatProposal();
       void refreshProject(true);
@@ -1808,6 +2456,7 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
         if (scriptInput) scriptInput.value = draftScript;
       }
       if (activeTab === "shots") renderShotsTab(tabPanels.get("shots"));
+      if (activeTab === "production") renderProductionTab(tabPanels.get("production"));
       updateWorkspaceHeader();
       renderScriptWarnings();
       renderPlanSummaries();
@@ -1838,8 +2487,8 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
 
 async function refreshProject(force) {
   if (!currentProjectId || isWorkspaceBusy()) return;
-  if (!force && (scriptDirty || hasDirtyShots())
-      && !window.confirm("放弃未保存的剧本和镜头修改并重新加载项目？")) return;
+  if (!force && (scriptDirty || hasDirtyShots() || hasDirtyProduction())
+      && !window.confirm("放弃未保存的剧本、镜头和制作提示词修改并重新加载项目？")) return;
   if (force) pendingChat = null;
   stopJobPolling();
   const project = await loadProject({ preserveEditor: false });
@@ -1857,12 +2506,18 @@ async function openWorkspace(projectId) {
   planning = false;
   savingShotId = "";
   planningShotId = "";
+  savingProductionShotId = "";
+  generatingShotId = "";
+  acceptingAttemptKey = "";
   chatSending = false;
   chatApplying = false;
   pendingChat = null;
   shotDrafts.clear();
   shotSyncWarnings.clear();
   shotForms.clear();
+  productionDrafts.clear();
+  productionSyncWarnings.clear();
+  productionForms.clear();
   renderWorkspaceShell(projectId);
   const project = await loadProject();
   if (project && isJobActive()) startJobPolling();

@@ -275,6 +275,68 @@ def test_shot_and_chat_styles_include_responsive_cards_and_previews():
         assert selector in css
 
 
+def test_production_tab_edits_prompts_and_starts_explicit_generation_jobs():
+    js = read_web("studio.js")
+
+    for symbol in (
+        "renderProductionTab",
+        "saveProduction",
+        "startGenerate",
+        "acceptAttempt",
+        "productionDrafts",
+    ):
+        assert symbol in js
+    for label in ("生成提示词", "生成视频", "保存制作提示词", "接受", "重拍"):
+        assert label in js
+    assert "storyboard_prompt" in js
+    assert "plan.prompt" in js
+    assert "/shots/${encodeURIComponent(shotId)}/generate" in js
+    assert "/shots/${encodeURIComponent(shotId)}/accept" in js
+    assert "base_revision: currentProject.revision" in js
+    assert "override_review" in js
+    assert "technical_pass" in js
+    assert "state_revision" in js
+    assert "window.confirm" in js
+
+
+def test_production_tab_renders_attempt_media_reviews_and_frame_dependencies():
+    js = read_web("studio.js")
+
+    for field in (
+        "clip_url",
+        "contact_sheet_url",
+        "technical_pass",
+        "review",
+        "issues",
+        "prompt_feedback",
+        "first_frame_source",
+        "first_frame_attempt",
+        "effective_continuity",
+        "continuity_warning",
+    ):
+        assert field in js
+    for element in ("attempt-card", "attempt-video", "attempt-contact-sheet", "review-issues"):
+        assert element in js
+    assert "不会自动接受或重拍" in js
+    assert "首帧" in js
+
+
+def test_production_styles_cover_media_attempts_and_responsive_actions():
+    css = read_web("studio.css")
+
+    for selector in (
+        ".production-card",
+        ".production-grid",
+        ".attempt-card",
+        ".attempt-grid",
+        ".attempt-video",
+        ".attempt-contact-sheet",
+        ".review-issues",
+        ".production-actions",
+    ):
+        assert selector in css
+
+
 def test_studio_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

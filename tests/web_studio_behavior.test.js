@@ -231,6 +231,126 @@ function makeShotProject() {
   };
 }
 
+function productionPlan(overrides = {}) {
+  return {
+    prompt: "Cinematic <prompt> & night",
+    mode: "t2v",
+    duration: 6,
+    ratio: "16:9",
+    resolution: "768P",
+    hard_cut: true,
+    rationale: "Establish the scene",
+    effective_continuity: "hard_cut",
+    first_frame_source: null,
+    first_frame_attempt: null,
+    ...overrides,
+  };
+}
+
+function productionAttempt(overrides = {}) {
+  return {
+    attempt: 1,
+    seed: 1101,
+    state_revision: 1,
+    technical: { passed: true, video_duration_s: 6 },
+    technical_pass: true,
+    review: {
+      accepted: true,
+      score: 88,
+      issues: [],
+      needs_prompt_revision: false,
+      prompt_feedback: null,
+    },
+    accepted: false,
+    error: null,
+    created_at: 120,
+    clip_url: "/api/projects/project-1/media/shots/shot_1/attempt-01.mp4",
+    contact_sheet_url: "/api/projects/project-1/media/shots/shot_1/attempt-01.jpg",
+    ...overrides,
+  };
+}
+
+function makeProductionProject() {
+  const project = makeShotProject();
+  const firstAttempt = productionAttempt({ accepted: true });
+  const secondAttempt = productionAttempt({
+    attempt: 2,
+    seed: 1102,
+    review: {
+      accepted: true,
+      score: 91,
+      issues: [],
+      needs_prompt_revision: false,
+      prompt_feedback: null,
+    },
+    clip_url: "/api/projects/project-1/media/shots/shot_1/attempt-02.mp4",
+    contact_sheet_url: "/api/projects/project-1/media/shots/shot_1/attempt-02.jpg",
+  });
+  const first = {
+    ...project.shots[0],
+    state_revision: 1,
+    status: "accepted",
+    plan_stale: false,
+    stale: false,
+    plan: productionPlan(),
+    storyboard_prompt: "Storyboard <one>",
+    attempts: [firstAttempt, secondAttempt],
+    selected_attempt: 1,
+  };
+  const staleAttempt = productionAttempt({
+    clip_url: "/api/projects/project-1/media/shots/shot_2/attempt-01.mp4",
+    contact_sheet_url: "/api/projects/project-1/media/shots/shot_2/attempt-01.jpg",
+  });
+  const failedAttempt = productionAttempt({
+    attempt: 2,
+    seed: 1202,
+    state_revision: 2,
+    technical: { passed: false, video_duration_s: 6 },
+    technical_pass: false,
+    review: {
+      accepted: false,
+      score: 32,
+      issues: ["Too dark <script>alert('x')</script>"],
+      needs_prompt_revision: true,
+      prompt_feedback: "Increase <exposure> & light",
+    },
+    error: "Technical gate failed",
+    clip_url: "/api/projects/project-1/media/shots/shot_2/attempt-02.mp4",
+    contact_sheet_url: "/api/projects/project-1/media/shots/shot_2/attempt-02.jpg",
+  });
+  const second = {
+    ...project.shots[1],
+    continuity: "from_shot",
+    from_shot: "shot_1",
+    state_revision: 2,
+    status: "failed",
+    plan_stale: false,
+    stale: false,
+    plan: productionPlan({
+      mode: "i2v",
+      hard_cut: false,
+      effective_continuity: "from_shot",
+      first_frame_source: "shot_1",
+      first_frame_attempt: 1,
+    }),
+    storyboard_prompt: "Second storyboard",
+    continuity_warning: null,
+    attempts: [staleAttempt, failedAttempt],
+    selected_attempt: null,
+  };
+  const third = {
+    ...project.shots[2],
+    plan: null,
+    storyboard_prompt: null,
+    plan_stale: false,
+    stale: false,
+    attempts: [],
+    selected_attempt: null,
+    status: "needs_plan",
+  };
+  return { ...project, shots: [first, second, third] };
+}
+
 async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
@@ -318,7 +438,7 @@ async function makeWorkspace({ project: initialProject = makeProject(), url } = 
   vm.createContext(context);
   vm.runInContext(studioSource, context, { filename: "web/studio.js" });
   await settle();
-  if (location.searchParams.get("tab") !== "shots") {
+  if (location.searchParams.get("tab") === "script") {
     assert.ok(byId(app, "project-title"), "workspace harness renders the script editor");
   }
 
@@ -867,4 +987,295 @@ test("a locally stale chat revision offers reload without sending PATCH", async 
   assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
   assert.match(byId(app, "chat-status").textContent, /已过期/);
   assert.equal(byClass(byId(app, "chat-status"), "conflict-reload").length, 1);
+});
+
+test("production renders editors, safe attempt media and reviews, and dependency gates", async () => {
+  const harness = await makeWorkspace({
+    project: makeProductionProject(),
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app } = harness;
+
+  assert.equal(byId(app, "production-prompt-shot_1").value, "Cinematic <prompt> & night");
+  assert.equal(byId(app, "production-storyboard-shot_1").value, "Storyboard <one>");
+  assert.equal(byId(app, "production-prompt-shot_3").disabled, true, "an unplanned shot cannot be prompt-edited");
+  assert.equal(byId(app, "generate-shot-shot_3").disabled, true, "an unplanned shot cannot generate video");
+  assert.equal(byId(app, "accept-attempt-shot_2-1").disabled, true, "a stale attempt cannot be accepted");
+  assert.equal(byId(app, "accept-attempt-shot_2-2").disabled, true, "a technical failure cannot be accepted");
+
+  const video = byClass(byId(app, "attempt-shot_1-1"), "attempt-video")[0];
+  assert.equal(video.tagName, "VIDEO");
+  assert.equal(video.controls, true);
+  assert.equal(video.src, "http://realizer.test/api/projects/project-1/media/shots/shot_1/attempt-01.mp4");
+  const sheet = byClass(byId(app, "attempt-shot_1-1"), "attempt-contact-sheet")[0];
+  assert.equal(sheet.tagName, "IMG");
+  assert.equal(sheet.src, "http://realizer.test/api/projects/project-1/media/shots/shot_1/attempt-01.jpg");
+  assert.match(byId(app, "attempt-shot_2-2").textContent, /Too dark <script>alert\('x'\)<\/script>/);
+  assert.match(byId(app, "attempt-shot_2-2").textContent, /Increase <exposure> & light/);
+  assert.match(byId(app, "attempt-shot_2-2").textContent, /Technical gate failed/);
+  assert.match(byId(app, "production-shot-shot_2").textContent, /shot_1.*第 1 次/);
+  assert.match(byId(app, "production-shot-shot_1").textContent, /shot_2.*首帧/);
+});
+
+test("production prompt save requires confirmation and sends only dirty revisioned fields", async () => {
+  const project = makeProductionProject();
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app, context, requests } = harness;
+  const prompt = byId(app, "production-prompt-shot_1");
+  const storyboard = byId(app, "production-storyboard-shot_1");
+  prompt.value = "Revised <prompt>";
+  prompt.dispatch("input");
+  storyboard.value = "Revised storyboard & safe";
+  storyboard.dispatch("input");
+  context.confirm = () => false;
+
+  byId(app, "save-production-shot_1").dispatch("click");
+  await settle();
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+
+  context.confirm = () => true;
+  harness.setFetch(async (_path, options) => {
+    const update = JSON.parse(options.body).changes.shots.shot_1;
+    const shots = project.shots.map((shot) => shot.id === "shot_1" ? {
+      ...shot,
+      plan: { ...shot.plan, ...update.plan },
+      storyboard_prompt: update.storyboard_prompt,
+      state_revision: 2,
+      selected_attempt: null,
+      status: "planned",
+      stale: true,
+    } : shot);
+    return jsonResponse({ project: { ...project, revision: 4, shots } });
+  });
+  byId(app, "save-production-shot_1").dispatch("click");
+  await settle();
+
+  const patches = requests.filter((entry) => entry.options.method === "PATCH");
+  assert.equal(patches.length, 1);
+  assert.deepEqual(JSON.parse(patches[0].options.body), {
+    base_revision: 3,
+    changes: {
+      shots: {
+        shot_1: {
+          plan: { prompt: "Revised <prompt>" },
+          storyboard_prompt: "Revised storyboard & safe",
+        },
+      },
+    },
+  });
+  assert.equal(byId(app, "production-prompt-shot_1").value, "Revised <prompt>");
+  assert.equal(byId(app, "save-production-shot_1").disabled, true);
+  assert.match(byId(app, "script-status").textContent, /shot_1.*已保存.*r4/);
+});
+
+test("generation follows the job while polling preserves another shot's dirty prompt", async () => {
+  const project = makeProductionProject();
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app, context, requests, timers } = harness;
+  const localPrompt = byId(app, "production-prompt-shot_1");
+  localPrompt.value = "Local unfinished prompt";
+  localPrompt.dispatch("input");
+  harness.setFetch(async () => jsonResponse({
+    job: { id: "job-generate-2", kind: "generate", shot_id: "shot_2", status: "queued" },
+  }));
+
+  byId(app, "generate-shot-shot_2").dispatch("click");
+  await settle();
+
+  const generations = requests.filter((entry) => entry.path.endsWith("/shots/shot_2/generate"));
+  assert.equal(generations.length, 1);
+  assert.equal(generations[0].options.method, "POST");
+  assert.equal(timers.size, 1);
+  assert.equal(byId(app, "production-prompt-shot_1").disabled, true);
+  assert.equal(byId(app, "chat-input").disabled, true);
+  assert.equal(byId(app, "generate-shot-shot_1").disabled, true);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+
+  harness.setFetch(async () => jsonResponse({
+    project: {
+      ...project,
+      revision: 4,
+      active_job: null,
+      last_job: { id: "job-generate-2", kind: "generate", shot_id: "shot_2", status: "succeeded" },
+      shots: project.shots.map((shot) => shot.id === "shot_1" ? {
+        ...shot,
+        plan: { ...shot.plan, prompt: "Polled server prompt" },
+      } : shot),
+    },
+  }));
+  await harness.runNextTimer();
+
+  assert.equal(timers.size, 0);
+  assert.equal(byId(app, "production-prompt-shot_1").value, "Local unfinished prompt");
+  assert.match(byId(app, "production-shot-shot_1").textContent, /未保存修改.*保留/);
+  assert.equal(requests.filter((entry) => entry.path.endsWith("/generate")).length, 1);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+});
+
+test("production plan button starts only a plan-shot job", async () => {
+  const harness = await makeWorkspace({
+    project: makeProductionProject(),
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app, requests, timers } = harness;
+  harness.setFetch(async () => jsonResponse({
+    job: { id: "job-plan-3", kind: "plan_shot", shot_id: "shot_3", status: "queued" },
+  }));
+
+  byId(app, "production-plan-shot-shot_3").dispatch("click");
+  await settle();
+
+  assert.equal(requests.filter((entry) => entry.path.endsWith("/shots/shot_3/plan")).length, 1);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/generate")), false);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+  assert.equal(timers.size, 1);
+});
+
+test("accepting an approved current attempt posts its number without review override", async () => {
+  const project = makeProductionProject();
+  project.shots = [project.shots[0]];
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app, context, requests } = harness;
+  let confirmations = 0;
+  context.confirm = () => { confirmations += 1; return true; };
+  harness.setFetch(async () => jsonResponse({
+    project: {
+      ...project,
+      revision: 4,
+      shots: [{
+        ...project.shots[0],
+        selected_attempt: 2,
+        status: "accepted",
+        attempts: project.shots[0].attempts.map((attempt) => ({
+          ...attempt,
+          accepted: attempt.attempt === 2,
+        })),
+      }],
+    },
+  }));
+
+  byId(app, "accept-attempt-shot_1-2").dispatch("click");
+  await settle();
+
+  const accepts = requests.filter((entry) => entry.path.endsWith("/shots/shot_1/accept"));
+  assert.equal(accepts.length, 1);
+  assert.deepEqual(JSON.parse(accepts[0].options.body), { attempt: 2, override_review: false });
+  assert.equal(confirmations, 0);
+  assert.match(byId(app, "script-status").textContent, /shot_1.*第 2 次.*已接受/);
+});
+
+test("review rejection and low score require explicit override confirmation", async () => {
+  for (const review of [
+    { accepted: false, score: 90, issues: ["Rejected"], needs_prompt_revision: false, prompt_feedback: null },
+    { accepted: true, score: 10, issues: [], needs_prompt_revision: false, prompt_feedback: null },
+  ]) {
+    const project = makeProductionProject();
+    project.shots = [project.shots[1]];
+    project.shots[0].attempts[1].technical_pass = true;
+    project.shots[0].attempts[1].technical = { passed: true, video_duration_s: 6 };
+    project.shots[0].attempts[1].review = review;
+    const harness = await makeWorkspace({
+      project,
+      url: "http://realizer.test/studio/project-1?tab=production",
+    });
+    const { context, requests } = harness;
+    context.confirm = () => false;
+
+    await context.acceptAttempt("shot_2", 2);
+    assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+
+    context.confirm = () => true;
+    harness.setFetch(async () => jsonResponse({ project: { ...project, revision: 4 } }));
+    await context.acceptAttempt("shot_2", 2);
+    const accepts = requests.filter((entry) => entry.path.endsWith("/shots/shot_2/accept"));
+    assert.equal(accepts.length, 1);
+    assert.deepEqual(JSON.parse(accepts[0].options.body), { attempt: 2, override_review: true });
+  }
+});
+
+test("server review-threshold conflict offers confirmed override without automatic retry", async () => {
+  const project = makeProductionProject();
+  project.shots = [project.shots[0]];
+  project.shots[0].attempts[1].review = {
+    accepted: true,
+    score: 65,
+    issues: [],
+    needs_prompt_revision: false,
+    prompt_feedback: null,
+  };
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { app, context, requests } = harness;
+  let acceptCalls = 0;
+  harness.setFetch(async () => {
+    acceptCalls += 1;
+    if (acceptCalls === 1) {
+      return jsonResponse({
+        detail: "attempt 2 was rejected or scored below 70; override_review=True is required",
+      }, 409);
+    }
+    return jsonResponse({ project: { ...project, revision: 4 } });
+  });
+
+  await context.acceptAttempt("shot_1", 2);
+  assert.equal(acceptCalls, 1, "the first request uses the UI-visible review state");
+  assert.deepEqual(JSON.parse(requests.find((entry) => entry.path.endsWith("/accept")).options.body), {
+    attempt: 2,
+    override_review: false,
+  });
+  const status = byId(app, "script-status");
+  assert.match(status.textContent, /override_review/);
+  const overrideButtons = byClass(status, "review-override-accept");
+  assert.equal(overrideButtons.length, 1, "a server-specific threshold offers a manual override action");
+  assert.equal(acceptCalls, 1, "a 409 never retries acceptance automatically");
+
+  context.confirm = () => false;
+  overrideButtons[0].dispatch("click");
+  await settle();
+  assert.equal(acceptCalls, 1, "the override action still requires confirmation");
+
+  context.confirm = () => true;
+  overrideButtons[0].dispatch("click");
+  await settle();
+  assert.equal(acceptCalls, 2);
+  const accepts = requests.filter((entry) => entry.path.endsWith("/accept"));
+  assert.deepEqual(JSON.parse(accepts[1].options.body), { attempt: 2, override_review: true });
+});
+
+test("technical failure and replacing a dependent first frame cannot bypass confirmation", async () => {
+  const project = makeProductionProject();
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=production",
+  });
+  const { context, requests } = harness;
+
+  await context.acceptAttempt("shot_2", 2);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+  assert.match(byId(harness.app, "script-status").textContent, /技术检查/);
+
+  let warning = "";
+  context.confirm = (message) => { warning = message; return false; };
+  await context.acceptAttempt("shot_1", 2);
+  assert.match(warning, /shot_2/);
+  assert.match(warning, /首帧/);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
+
+  context.confirm = () => true;
+  harness.setFetch(async () => jsonResponse({ project: { ...project, revision: 4 } }));
+  await context.acceptAttempt("shot_1", 2);
+  const accepts = requests.filter((entry) => entry.path.endsWith("/shots/shot_1/accept"));
+  assert.equal(accepts.length, 1);
+  assert.deepEqual(JSON.parse(accepts[0].options.body), { attempt: 2, override_review: false });
 });
