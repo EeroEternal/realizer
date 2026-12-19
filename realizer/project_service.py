@@ -492,7 +492,17 @@ class ProjectService:
         async with self._lock(project_id):
             project = self.store.load(project_id)
             self._ensure_no_active_job(project)
-            result = await self._generate(project, shot_id, seed=seed)
+            # Validation failures do not mutate state and therefore keep the revision.
+            self._validate_generate(project, shot_id)
+            try:
+                result = await self._generate(project, shot_id, seed=seed)
+            except Exception:
+                # _generate persists failed status and any partial attempt data.
+                failed = self.store.load(project_id)
+                failed.revision += 1
+                failed.updated_at = time.time()
+                self.store.save(failed)
+                raise
             result.revision += 1
             result.updated_at = time.time()
             self.store.save(result)
@@ -733,18 +743,35 @@ class ProjectService:
         directory = self.store.project_dir(project.id)
         recorded_clip = Path(selected.clip)
         clip = recorded_clip if recorded_clip.is_absolute() else directory / recorded_clip
-        extract_last_frame(clip, directory / "shots" / shot.id / "selected-last.jpg")
+        shot_dir = directory / "shots" / shot.id
+        selected_last = shot_dir / "selected-last.jpg"
+        temporary_frame = shot_dir / f"selected-last-{uuid.uuid4().hex}.tmp.jpg"
+        persisted = project.model_copy(deep=True)
         previous_attempt = shot.selected_attempt
-        for item in shot.attempts:
-            item.accepted = item.attempt == selected.attempt
-        shot.selected_attempt = selected.attempt
-        shot.status = "accepted"
-        shot.stale = False
-        if previous_attempt != selected.attempt:
-            self._invalidate_frame_dependents(project, {shot.id})
-        project.revision += 1
-        project.updated_at = time.time()
-        self.store.save(project)
+        try:
+            # Never let a partial decode touch the frame used by the current selection.
+            extract_last_frame(clip, temporary_frame)
+            for item in shot.attempts:
+                item.accepted = item.attempt == selected.attempt
+            shot.selected_attempt = selected.attempt
+            shot.status = "accepted"
+            shot.stale = False
+            if previous_attempt != selected.attempt:
+                self._invalidate_frame_dependents(project, {shot.id})
+            project.revision += 1
+            project.updated_at = time.time()
+            # Save first: a metadata failure leaves the previous frame untouched.
+            self.store.save(project)
+        except Exception:
+            temporary_frame.unlink(missing_ok=True)
+            raise
+        try:
+            temporary_frame.replace(selected_last)
+        except Exception:
+            # The old frame is still in place; restore its matching metadata too.
+            temporary_frame.unlink(missing_ok=True)
+            self.store.save(persisted)
+            raise
         return project
 
     @staticmethod

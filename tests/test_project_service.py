@@ -82,6 +82,9 @@ class FakeH3:
         self.plans: list[ShotPlan] = []
         self.seeds: list[int | None] = []
         self.wait_calls = 0
+        self.download_calls = 0
+        self.download_active = 0
+        self.max_download_active = 0
         self.active = 0
         self.max_active = 0
         self.wait_started: asyncio.Event | None = None
@@ -108,10 +111,19 @@ class FakeH3:
             self.active -= 1
 
     async def download(self, url: str, dest: str | Path):
-        path = Path(dest)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"fake generated video")
-        return path
+        self.download_calls += 1
+        self.download_active += 1
+        self.max_download_active = max(
+            self.max_download_active, self.download_active
+        )
+        try:
+            await asyncio.sleep(0)
+            path = Path(dest)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fake generated video")
+            return path
+        finally:
+            self.download_active -= 1
 
 
 def make_script_plan(title: str = "Planned film") -> ScriptPlan:
@@ -885,6 +897,50 @@ def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path
     asyncio.run(scenario())
 
 
+def test_generate_uses_exact_recorded_source_frame_for_i2v(tmp_path):
+    async def scenario():
+        inspections = []
+
+        def inspector(*args, **kwargs):
+            inspections.append((args, kwargs))
+            return fake_inspect(*args, **kwargs)
+
+        service, store, director, h3 = make_generation_service(
+            tmp_path, inspector=inspector
+        )
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1", attempt=2)
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        expected_frame = (
+            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+        )
+        expected_frame.write_bytes(b"exact accepted frame")
+        service.store.save(planned)
+        planned = await service.plan_shot(project.id, "shot_2")
+        recorded_plan = planned.shots[1].plan
+        assert recorded_plan.effective_continuity == "continue_previous"
+        assert recorded_plan.first_frame_source == "shot_1"
+        assert recorded_plan.first_frame_attempt == 2
+
+        result = await service.generate(project.id, "shot_2")
+
+        assert result.shots[1].status == "reviewed"
+        assert len(h3.plans) == 1
+        assert h3.plans[0].mode == "i2v"
+        assert h3.plans[0].hard_cut is False
+        assert h3.plans[0].first_frame == str(expected_frame)
+        assert len(inspections) == 1
+        assert inspections[0][1]["anchor_first_frame"] == str(expected_frame)
+        assert len(director.review_calls) == 1
+        review_call = director.review_calls[0]
+        assert review_call["first_frame"] == expected_frame
+        assert review_call["shot_context"]["continuity"] == "continue_previous"
+        assert review_call["shot_context"]["from_shot"] is None
+
+    asyncio.run(scenario())
+
+
 def test_generate_requires_current_plan(tmp_path):
     async def scenario():
         service, _, _, h3 = make_generation_service(tmp_path)
@@ -900,6 +956,7 @@ def test_generate_requires_current_plan(tmp_path):
             service.start_generate(project.id, "shot_1")
 
         saved = service.get_project(project.id)
+        assert saved.revision == planned.revision
         assert saved.active_job is None
         assert saved.shots[0].attempts == []
         assert h3.plans == []
@@ -977,14 +1034,16 @@ def test_generate_review_failure_retains_saved_media_and_technical(tmp_path):
         service, store, _, h3 = make_generation_service(tmp_path, director=director)
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
-        await service.plan_shot(project.id, "shot_1")
+        planned = await service.plan_shot(project.id, "shot_1")
 
         service.start_generate(project.id, "shot_1")
         finished = await service.wait_for_job(project.id, timeout=1)
 
         assert finished.status == "failed"
         assert "review offline" in finished.error
-        shot = service.get_project(project.id).shots[0]
+        saved = service.get_project(project.id)
+        assert saved.revision == planned.revision + 1
+        shot = saved.shots[0]
         assert shot.status == "failed"
         assert shot.selected_attempt is None
         assert len(shot.attempts) == 1
@@ -1020,6 +1079,8 @@ def test_start_generate_enforces_one_active_job_per_project(tmp_path):
             service.start_generate(project.id, "shot_1")
         with pytest.raises(ProjectConflict, match="active job"):
             service.start_plan_scene(project.id)
+        with pytest.raises(ProjectConflict, match="active job"):
+            service.accept(project.id, "shot_1")
 
         h3.wait_release.set()
         finished = await service.wait_for_job(project.id, timeout=1)
@@ -1054,6 +1115,7 @@ def test_generate_h3_is_serialized_globally(tmp_path):
             await asyncio.sleep(0.05)
             assert len(h3.plans) == 1
             assert h3.active == 1
+            assert h3.download_calls == 0
         finally:
             h3.wait_release.set()
             finished = await asyncio.gather(
@@ -1065,6 +1127,8 @@ def test_generate_h3_is_serialized_globally(tmp_path):
         assert len(h3.plans) == 2
         assert h3.wait_calls == 2
         assert h3.max_active == 1
+        assert h3.download_calls == 2
+        assert h3.max_download_active == 1
 
     asyncio.run(scenario())
 
@@ -1228,5 +1292,105 @@ def test_accept_different_upstream_attempt_recursively_invalidates_dependents(
         assert [
             shot.state_revision for shot in again.shots
         ] == [shot.state_revision for shot in result.shots]
+
+    asyncio.run(scenario())
+
+
+async def make_replacement_project(service, store):
+    project = service.create_project("Film", "Screenplay")
+    await service.plan_scene(project.id)
+    planned = await service.plan_shot(project.id, "shot_1")
+    first = make_attempt(planned, "shot_1", 1)
+    replacement = make_attempt(planned, "shot_1", 2)
+    first.accepted = True
+    shot = planned.shots[0]
+    shot.attempts = [first, replacement]
+    shot.selected_attempt = 1
+    shot.status = "accepted"
+    shot.stale = False
+    write_attempt_media(store, planned, first)
+    write_attempt_media(store, planned, replacement)
+    selected_last = (
+        store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+    )
+    selected_last.write_bytes(b"old selected frame")
+    service.store.save(planned)
+    return project, planned, selected_last
+
+
+def test_accept_extraction_failure_preserves_selection_and_selected_frame(
+    tmp_path, monkeypatch
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project, _, selected_last = await make_replacement_project(service, store)
+        before = service.get_project(project.id).model_dump()
+
+        def fail_extraction(clip, out):
+            out = Path(out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"partial replacement frame")
+            raise RuntimeError("frame decode failed")
+
+        monkeypatch.setattr(
+            project_service_module, "extract_last_frame", fail_extraction
+        )
+        with pytest.raises(RuntimeError, match="frame decode failed"):
+            service.accept(project.id, "shot_1", attempt=2)
+
+        assert service.get_project(project.id).model_dump() == before
+        assert selected_last.read_bytes() == b"old selected frame"
+        assert list(selected_last.parent.glob("selected-last-*.tmp.jpg")) == []
+
+    asyncio.run(scenario())
+
+
+def test_accept_save_failure_preserves_selection_and_selected_frame(
+    tmp_path, monkeypatch, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project, _, selected_last = await make_replacement_project(service, store)
+        before = service.get_project(project.id).model_dump()
+        original_save = store.save
+
+        def fail_replacement_save(saved):
+            if saved.shots[0].selected_attempt == 2:
+                raise OSError("project save failed")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_replacement_save)
+        with pytest.raises(OSError, match="project save failed"):
+            service.accept(project.id, "shot_1", attempt=2)
+
+        assert service.get_project(project.id).model_dump() == before
+        assert selected_last.read_bytes() == b"old selected frame"
+        assert list(selected_last.parent.glob("selected-last-*.tmp.jpg")) == []
+
+    asyncio.run(scenario())
+
+
+def test_direct_generate_review_failure_bumps_revision_and_retains_attempt(tmp_path):
+    async def scenario():
+        director = FakeDirector()
+        director.review_error = RuntimeError("review offline")
+        service, _, _, _ = make_generation_service(tmp_path, director=director)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+
+        with pytest.raises(RuntimeError, match="review offline"):
+            await service.generate(project.id, "shot_1")
+
+        saved = service.get_project(project.id)
+        assert saved.revision == planned.revision + 1
+        assert saved.active_job is None
+        assert saved.last_job is None
+        assert saved.shots[0].status == "failed"
+        assert len(saved.shots[0].attempts) == 1
+        attempt = saved.shots[0].attempts[0]
+        assert attempt.technical_pass is True
+        assert attempt.technical["passed"] is True
+        assert "review offline" in attempt.error
 
     asyncio.run(scenario())
