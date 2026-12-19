@@ -10,6 +10,19 @@ const studioTabs = [
 ];
 const tabButtons = new Map();
 const tabPanels = new Map();
+const shotForms = new Map();
+const shotDrafts = new Map();
+const shotDesignFields = [
+  "beat",
+  "characters",
+  "duration",
+  "dialogue",
+  "screen_text",
+  "shot_design",
+  "prompt_brief",
+  "continuity",
+  "from_shot",
+];
 
 let currentProject = null;
 let currentProjectId = "";
@@ -20,6 +33,11 @@ let scriptDirty = false;
 let listLoading = false;
 let saving = false;
 let planning = false;
+let savingShotId = "";
+let planningShotId = "";
+let chatSending = false;
+let chatApplying = false;
+let pendingChat = null;
 let listRequestGeneration = 0;
 let detailRequestGeneration = 0;
 let pollTimer = null;
@@ -205,6 +223,9 @@ function renderProjectList() {
   currentProject = null;
   currentProjectId = "";
   scriptDirty = false;
+  shotDrafts.clear();
+  shotForms.clear();
+  pendingChat = null;
   document.title = "Realizer · Studio";
 
   const section = makeElement("section", "studio-list");
@@ -391,6 +412,11 @@ function isJobActive(project = currentProject) {
   return Boolean(job && ["queued", "running"].includes(job.status));
 }
 
+function isWorkspaceBusy() {
+  return saving || planning || Boolean(savingShotId) || Boolean(planningShotId)
+    || chatSending || chatApplying;
+}
+
 function jobKindLabel(kind) {
   if (kind === "plan_scene") return "分镜规划";
   if (kind === "plan_shot") return "镜头提示词规划";
@@ -449,7 +475,7 @@ async function pollProjectJob(generation) {
     pollTimer = window.setTimeout(() => { void pollProjectJob(generation); }, 2000);
   } else {
     const lastJob = record(project.last_job);
-    if (lastJob) announce(`分镜任务${jobStateLabel(lastJob.status)}。`);
+    if (lastJob) announce(`${jobKindLabel(lastJob.kind)}${jobStateLabel(lastJob.status)}。`);
   }
 }
 
@@ -528,14 +554,7 @@ function renderWorkspaceShell(projectId) {
   main.append(tabs, panels);
 
   const agent = makeElement("aside", "agent-panel");
-  agent.setAttribute("aria-labelledby", "agent-panel-title");
-  const agentTitle = makeElement("h2", "", "Agent 助手");
-  agentTitle.id = "agent-panel-title";
-  agent.append(
-    agentTitle,
-    makeElement("p", "panel-description", "通过对话修改剧本、角色、场景与镜头。"),
-    makeElement("p", "agent-placeholder", "Agent 对话、修改预览与确认应用将在后续阶段提供；当前不会自动修改项目。"),
-  );
+  renderAgentPanel(agent);
   layout.append(main, agent);
   section.append(back, header, jobStatus, actionStatus, layout);
   app.replaceChildren(section);
@@ -598,6 +617,8 @@ function renderActivePanel() {
   }
   if (activeTab === "script") {
     renderScriptTab(panel);
+  } else if (activeTab === "shots") {
+    renderShotsTab(panel);
   } else {
     renderPlaceholder(panel, activeTab);
   }
@@ -660,9 +681,9 @@ function renderJobStatus() {
       lines.push(`错误：${asText(lastJob.error, "任务未记录错误详情。")}`);
     }
   } else {
-    lines.push("分镜任务：尚未运行。");
+    lines.push("项目任务：尚未运行。");
   }
-  lines.push("H3：本阶段仅编辑剧本和规划分镜，不生成视频。请单独准备 H3 服务供后续制作阶段使用。");
+  lines.push("H3：本阶段仅编辑剧本、镜头设计和规划提示词，不生成视频。请单独准备 H3 服务供后续制作阶段使用。");
   container.replaceChildren(...lines.map((line) => makeElement("p", line.startsWith("H3：") ? "h3-note" : "", line)));
 }
 
@@ -757,7 +778,7 @@ function updateEditorControls() {
   const headerSave = document.getElementById("workspace-save");
   const refresh = document.getElementById("workspace-refresh");
   const plan = document.getElementById("plan-scene");
-  const busy = saving || planning;
+  const busy = isWorkspaceBusy();
   const script = scriptInput ? scriptInput.value : draftScript;
   const hasPlan = Boolean(currentProject && (record(currentProject.scene_plan)
     || (Array.isArray(currentProject.shots) && currentProject.shots.length > 0)));
@@ -774,6 +795,8 @@ function updateEditorControls() {
       ? "请先保存剧本，再生成分镜。"
       : (!script.trim() ? "请输入并保存剧本。" : "使用已保存的剧本规划场景与镜头；不会生成视频。");
   }
+  updateShotControls();
+  updateChatControls();
 }
 
 function renderScriptWarnings() {
@@ -868,12 +891,691 @@ function renderCharacterSummary(container, scenePlan) {
   container.replaceChildren(grid);
 }
 
+function renderAgentPanel(agent) {
+  agent.setAttribute("aria-labelledby", "agent-panel-title");
+  const agentTitle = makeElement("h2", "", "Agent 助手");
+  agentTitle.id = "agent-panel-title";
+  const description = makeElement(
+    "p",
+    "panel-description",
+    "通过对话修改剧本、角色、场景与镜头。Agent 只提出修改；你确认前不会应用。",
+  );
+  const messages = makeElement("div", "chat-messages");
+  messages.id = "chat-messages";
+  messages.setAttribute("role", "log");
+  messages.setAttribute("aria-live", "polite");
+  messages.setAttribute("aria-relevant", "additions text");
+
+  const preview = makeElement("section", "chat-preview");
+  preview.id = "chat-preview";
+  preview.hidden = true;
+  preview.setAttribute("aria-labelledby", "chat-preview-title");
+  const previewTitle = makeElement("h3", "", "修改预览（尚未应用）");
+  previewTitle.id = "chat-preview-title";
+  const diff = makeElement("ol", "chat-diff");
+  diff.id = "chat-diff";
+  const previewActions = makeElement("div", "chat-preview-actions");
+  const apply = makeButton("应用修改", "button button--primary", () => { void applyChatChanges(); });
+  apply.id = "chat-apply";
+  apply.disabled = true;
+  const cancel = makeButton("取消", "button", cancelChatChanges);
+  cancel.id = "chat-cancel";
+  cancel.disabled = true;
+  previewActions.append(apply, cancel);
+  preview.append(previewTitle, diff, previewActions);
+
+  const form = makeElement("form", "chat-form");
+  form.id = "chat-form";
+  const field = makeElement("div", "field");
+  const label = makeElement("label", "", "告诉 Agent 要修改什么");
+  label.htmlFor = "chat-input";
+  const input = makeTextArea(4);
+  input.id = "chat-input";
+  input.name = "message";
+  input.disabled = true;
+  input.placeholder = "例如：把第二镜改为清晨，并说明需要修改的字段…";
+  input.addEventListener("input", updateChatControls);
+  field.append(label, input);
+  const send = makeButton("发送", "button button--primary", () => { void sendChatMessage(); });
+  send.id = "chat-send";
+  send.disabled = true;
+  const status = makeElement("p", "form-status chat-status");
+  status.id = "chat-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  status.setAttribute("aria-atomic", "true");
+  form.append(field, send, status);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void sendChatMessage();
+  });
+  agent.append(agentTitle, description, messages, preview, form);
+  renderChatMessages();
+  renderChatProposal();
+  updateChatControls();
+}
+
+function renderChatMessages() {
+  const container = document.getElementById("chat-messages");
+  if (!container) return;
+  const history = currentProject && Array.isArray(currentProject.chat) ? currentProject.chat : [];
+  if (history.length === 0) {
+    container.replaceChildren(makeElement("p", "chat-empty", "暂无对话。描述你希望修改的项目内容。"));
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const value of history) {
+    const message = record(value);
+    if (!message || typeof message.content !== "string") continue;
+    const role = message.role === "assistant" ? "assistant" : "user";
+    const article = makeElement("article", `chat-message is-${role}`);
+    article.append(
+      makeElement("strong", "chat-message-role", role === "assistant" ? "Agent" : "你"),
+      makeElement("p", "chat-message-content", message.content),
+    );
+    fragment.append(article);
+  }
+  container.replaceChildren(fragment);
+}
+
+function formatDiffValue(value) {
+  if (value === undefined || value === null) return "（无）";
+  if (typeof value === "string") return value;
+  const serialized = JSON.stringify(value, null, 2);
+  return serialized === undefined ? String(value) : serialized;
+}
+
+function renderChatProposal() {
+  const preview = document.getElementById("chat-preview");
+  const list = document.getElementById("chat-diff");
+  if (!preview || !list) return;
+  if (!pendingChat) {
+    preview.hidden = true;
+    list.replaceChildren();
+    updateChatControls();
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  const entries = Array.isArray(pendingChat.diff) ? pendingChat.diff : [];
+  entries.forEach((value) => {
+    const entry = record(value) || {};
+    const item = makeElement("li", "chat-diff-entry");
+    const values = makeElement("div", "chat-diff-values");
+    item.append(makeElement("code", "chat-diff-path", asText(entry.path, "项目")), values);
+    const before = makeElement("div", "chat-diff-before");
+    before.append(makeElement("span", "", "修改前"), makeElement("pre", "", formatDiffValue(entry.before)));
+    const after = makeElement("div", "chat-diff-after");
+    after.append(makeElement("span", "", "修改后"), makeElement("pre", "", formatDiffValue(entry.after)));
+    values.append(before, after);
+    fragment.append(item);
+  });
+  if (entries.length === 0) {
+    fragment.append(makeElement("li", "chat-diff-empty", "Agent 没有提出可应用的字段变化。"));
+  }
+  list.replaceChildren(fragment);
+  preview.hidden = false;
+  const apply = document.getElementById("chat-apply");
+  if (apply) apply.hidden = entries.length === 0;
+  updateChatControls();
+}
+
+function updateChatControls() {
+  const input = document.getElementById("chat-input");
+  const send = document.getElementById("chat-send");
+  const apply = document.getElementById("chat-apply");
+  const cancel = document.getElementById("chat-cancel");
+  const disabled = !currentProject || isJobActive() || isWorkspaceBusy();
+  if (input) input.disabled = disabled || Boolean(pendingChat);
+  if (send) send.disabled = disabled || Boolean(pendingChat);
+  if (apply) apply.disabled = disabled;
+  if (cancel) cancel.disabled = disabled;
+}
+
+async function sendChatMessage() {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const input = document.getElementById("chat-input");
+  const status = document.getElementById("chat-status");
+  if (pendingChat) {
+    setFormStatus(status, "请先应用或取消当前修改预览。", "error");
+    return;
+  }
+  const message = input ? input.value.trim() : "";
+  if (!message) {
+    setFormStatus(status, "请输入要交给 Agent 的修改要求。", "error");
+    if (input) input.focus();
+    return;
+  }
+
+  const projectId = currentProjectId;
+  chatSending = true;
+  setFormStatus(status, "正在等待 Agent 回复；返回的修改不会自动应用…");
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    });
+    if (projectId !== currentProjectId) return;
+    const body = record(payload);
+    const changes = body ? record(body.changes) : null;
+    if (!body || typeof body.reply !== "string" || !changes || !Array.isArray(body.diff)
+        || !Number.isFinite(Number(body.base_revision))) {
+      throw new Error("Agent 对话接口返回格式不正确。");
+    }
+    pendingChat = {
+      reply: body.reply,
+      changes,
+      diff: body.diff,
+      base_revision: Number(body.base_revision),
+    };
+    const history = Array.isArray(currentProject.chat) ? currentProject.chat : [];
+    const now = Date.now() / 1000;
+    currentProject.chat = [
+      ...history,
+      { role: "user", content: message, at: now },
+      { role: "assistant", content: body.reply, at: now },
+    ];
+    if (input) input.value = "";
+    renderChatMessages();
+    renderChatProposal();
+    setFormStatus(document.getElementById("chat-status"), "Agent 已回复。请检查差异，再选择应用或取消。", "success");
+    announce("Agent 修改预览已就绪，尚未应用。");
+  } catch (error) {
+    showProjectError(error, document.getElementById("chat-status"));
+  } finally {
+    chatSending = false;
+    updateEditorControls();
+  }
+}
+
+async function applyChatChanges() {
+  if (!currentProject || !pendingChat || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("chat-status");
+  if (Number(pendingChat.base_revision) !== Number(currentProject.revision)) {
+    const error = new Error("项目修订已变化，这份修改预览已过期。请重新加载并再次请求 Agent 修改。");
+    error.status = 409;
+    showProjectError(error, status);
+    return;
+  }
+
+  const projectId = currentProjectId;
+  const proposal = pendingChat;
+  chatApplying = true;
+  setFormStatus(status, "正在应用已确认的 Agent 修改…");
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        base_revision: currentProject.revision,
+        changes: proposal.changes,
+      }),
+    });
+    if (projectId !== currentProjectId) return;
+    currentProject = projectFromPayload(payload);
+    pendingChat = null;
+    renderWorkspaceFromUrl();
+    renderChatMessages();
+    renderChatProposal();
+    setFormStatus(
+      document.getElementById("chat-status"),
+      `已应用 Agent 修改 · 修订 r${currentProject.revision}`,
+      "success",
+    );
+    announce("Agent 修改已应用。");
+  } catch (error) {
+    showProjectError(error, document.getElementById("chat-status"));
+  } finally {
+    chatApplying = false;
+    updateEditorControls();
+  }
+}
+
+function cancelChatChanges() {
+  if (!pendingChat || chatApplying || chatSending || isJobActive()) return;
+  pendingChat = null;
+  renderChatProposal();
+  setFormStatus(document.getElementById("chat-status"), "已取消本次 Agent 修改；项目未更改。", "success");
+  announce("已取消 Agent 修改预览。");
+}
+
+function shotById(shotId) {
+  const shots = currentProject && Array.isArray(currentProject.shots) ? currentProject.shots : [];
+  return shots.find((shot) => record(shot)?.id === shotId) || null;
+}
+
+function shotDraftFromShot(shot) {
+  return {
+    beat: asText(shot.beat, ""),
+    characters: Array.isArray(shot.characters) ? shot.characters.join(", ") : "",
+    duration: String(shot.duration ?? 6),
+    dialogue: Array.isArray(shot.dialogue) ? shot.dialogue.join("\n") : "",
+    screen_text: Array.isArray(shot.screen_text) ? shot.screen_text.join("\n") : "",
+    shot_design: asText(shot.shot_design, ""),
+    prompt_brief: asText(shot.prompt_brief, ""),
+    continuity: asText(shot.continuity, "hard_cut"),
+    from_shot: asText(shot.from_shot, ""),
+  };
+}
+
+function getShotDraft(shot) {
+  if (!shotDrafts.has(shot.id)) shotDrafts.set(shot.id, shotDraftFromShot(shot));
+  return shotDrafts.get(shot.id);
+}
+
+function shotIsDirty(shotId) {
+  const shot = shotById(shotId);
+  const draft = shotDrafts.get(shotId);
+  if (!shot || !draft) return false;
+  const original = shotDraftFromShot(shot);
+  return shotDesignFields.some((field) => draft[field] !== original[field]);
+}
+
+function hasDirtyShots() {
+  return Array.isArray(currentProject?.shots)
+    && currentProject.shots.some((shot) => record(shot) && shotIsDirty(shot.id));
+}
+
+function readShotPagination(shotCount) {
+  const params = new URLSearchParams(window.location.search);
+  const requestedSize = Number(params.get("per_page") || 3);
+  const perPage = [3, 6].includes(requestedSize) ? requestedSize : 3;
+  const totalPages = Math.max(1, Math.ceil(shotCount / perPage));
+  const requestedPage = Number(params.get("page") || 1);
+  const normalizedPage = Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1;
+  const page = Math.min(totalPages, Math.max(1, normalizedPage));
+  if (params.get("page") !== String(page) || params.get("per_page") !== String(perPage)) {
+    params.set("tab", "shots");
+    params.set("page", String(page));
+    params.set("per_page", String(perPage));
+    const url = new URL(window.location.href);
+    url.search = params.toString();
+    history.replaceState({ tab: "shots", page, perPage }, "", url);
+  }
+  return { page, perPage, totalPages };
+}
+
+function navigateShotPage(page) {
+  const params = new URLSearchParams(window.location.search);
+  const perPage = [3, 6].includes(Number(params.get("per_page")))
+    ? Number(params.get("per_page"))
+    : 3;
+  params.set("tab", "shots");
+  params.set("page", String(page));
+  params.set("per_page", String(perPage));
+  const url = new URL(window.location.href);
+  url.search = params.toString();
+  history.pushState({ tab: "shots", page, perPage }, "", url);
+  renderWorkspaceFromUrl();
+}
+
+function changeShotPageSize(perPage) {
+  const normalized = [3, 6].includes(Number(perPage)) ? Number(perPage) : 3;
+  const params = new URLSearchParams(window.location.search);
+  params.set("tab", "shots");
+  params.set("page", "1");
+  params.set("per_page", String(normalized));
+  const url = new URL(window.location.href);
+  url.search = params.toString();
+  history.pushState({ tab: "shots", page: 1, perPage: normalized }, "", url);
+  renderWorkspaceFromUrl();
+}
+
+function appendShotField(form, shot, draft, controls, name, label, control, eventName = "input") {
+  const wrapper = makeElement("div", `field shot-field shot-field--${name.replaceAll("_", "-")}`);
+  const fieldLabel = makeElement("label", "", label);
+  control.id = `shot-${shot.id}-${name}`;
+  control.name = name;
+  control.value = draft[name];
+  fieldLabel.htmlFor = control.id;
+  control.addEventListener(eventName, () => {
+    const currentDraft = getShotDraft(shot);
+    currentDraft[name] = control.value;
+    updateShotControls();
+  });
+  wrapper.append(fieldLabel, control);
+  form.append(wrapper);
+  controls[name] = control;
+}
+
+function makeTextArea(rows) {
+  const input = makeElement("textarea", "text-input shot-textarea");
+  input.rows = rows;
+  return input;
+}
+
+function renderShotCard(shot) {
+  const draft = getShotDraft(shot);
+  const form = makeElement("form", "shot-card");
+  form.id = `shot-card-${shot.id}`;
+  form.setAttribute("aria-labelledby", `shot-title-${shot.id}`);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveShot(shot.id);
+  });
+
+  const heading = makeElement("div", "shot-card-heading");
+  const title = makeElement("h3", "", shot.id);
+  title.id = `shot-title-${shot.id}`;
+  const badges = makeElement("div", "shot-badges");
+  badges.append(makeElement("span", `status-badge ${statusTone(shot.status)}`, asText(shot.status, "needs_plan")));
+  if (shot.plan_stale) {
+    badges.append(makeElement("span", "status-badge is-warning", "提示词已过期"));
+  }
+  if (shot.stale) {
+    badges.append(makeElement("span", "status-badge is-warning", "结果已过期"));
+  }
+  heading.append(title, badges);
+  form.append(heading);
+
+  const plan = record(currentProject.scene_plan);
+  const scene = plan && Array.isArray(plan.scenes) ? record(plan.scenes[Number(shot.scene_index)]) : null;
+  const characterList = plan && Array.isArray(plan.characters) ? plan.characters : [];
+  const names = (Array.isArray(shot.characters) ? shot.characters : []).map((id) => {
+    const character = characterList.find((value) => record(value)?.id === id);
+    return character ? `${asText(character.name, id)} (${id})` : id;
+  });
+  const metadata = makeElement(
+    "p",
+    "shot-meta",
+    `场景 ${Number(shot.scene_index) + 1}：${scene ? asText(scene.heading, "未命名场景") : "未知场景"} · 角色：${names.join("、") || "无"}`,
+  );
+  form.append(metadata);
+
+  const controls = {};
+  const beat = makeElement("input", "text-input");
+  beat.type = "text";
+  beat.maxLength = 1000;
+  appendShotField(form, shot, draft, controls, "beat", "节拍", beat);
+
+  const characters = makeElement("input", "text-input");
+  characters.type = "text";
+  characters.setAttribute("aria-describedby", `shot-${shot.id}-characters-hint`);
+  appendShotField(form, shot, draft, controls, "characters", "角色 ID（逗号分隔）", characters);
+  const characterHint = makeElement(
+    "p",
+    "field-hint",
+    `可用角色：${characterList.map((value) => `${asText(record(value)?.name, "角色")}=${asText(record(value)?.id, "")}`).join("；") || "无"}`,
+  );
+  characterHint.id = `shot-${shot.id}-characters-hint`;
+  form.append(characterHint);
+
+  const duration = makeElement("input", "text-input");
+  duration.type = "number";
+  duration.min = "1";
+  duration.step = "1";
+  duration.inputMode = "numeric";
+  appendShotField(form, shot, draft, controls, "duration", "时长（秒）", duration);
+  appendShotField(form, shot, draft, controls, "dialogue", "对白（每行一条）", makeTextArea(3));
+  appendShotField(form, shot, draft, controls, "screen_text", "屏幕文字（每行一条）", makeTextArea(3));
+  appendShotField(form, shot, draft, controls, "shot_design", "镜头设计", makeTextArea(5));
+  appendShotField(form, shot, draft, controls, "prompt_brief", "提示词简述", makeTextArea(4));
+
+  const continuity = makeElement("select", "text-input shot-select");
+  for (const [value, label] of [
+    ["hard_cut", "硬切（hard_cut）"],
+    ["continue_previous", "承接上一镜（continue_previous）"],
+    ["from_shot", "指定镜头（from_shot）"],
+  ]) {
+    const option = makeElement("option", "", label);
+    option.value = value;
+    continuity.append(option);
+  }
+  appendShotField(form, shot, draft, controls, "continuity", "连续性", continuity, "change");
+
+  const fromShot = makeElement("select", "text-input shot-select");
+  const none = makeElement("option", "", "无");
+  none.value = "";
+  fromShot.append(none);
+  const shots = Array.isArray(currentProject.shots) ? currentProject.shots : [];
+  const shotIndex = shots.findIndex((value) => record(value)?.id === shot.id);
+  shots.slice(0, Math.max(0, shotIndex)).forEach((value) => {
+    const earlier = record(value);
+    if (!earlier) return;
+    const option = makeElement("option", "", earlier.id);
+    option.value = earlier.id;
+    fromShot.append(option);
+  });
+  appendShotField(form, shot, draft, controls, "from_shot", "首帧来源镜头（from_shot）", fromShot, "change");
+
+  const actions = makeElement("div", "form-actions shot-actions");
+  const save = makeButton("保存镜头", "button button--primary", () => { void saveShot(shot.id); });
+  save.id = `save-shot-${shot.id}`;
+  const planButton = makeButton("生成提示词", "button", () => { void startPlanShot(shot.id); });
+  planButton.id = `plan-shot-${shot.id}`;
+  actions.append(save, planButton);
+  form.append(
+    actions,
+    makeElement("p", "field-hint", "保存使用当前项目修订版本。生成提示词只启动 plan_shot 规划任务，不会生成视频。"),
+  );
+  shotForms.set(shot.id, { controls, save, plan: planButton });
+  return form;
+}
+
+function renderShotsTab(panel) {
+  shotForms.clear();
+  const shots = Array.isArray(currentProject.shots)
+    ? currentProject.shots.filter((shot) => record(shot)?.id)
+    : [];
+  const { page, perPage, totalPages } = readShotPagination(shots.length);
+  const container = makeElement("div", "shots-stage");
+  const heading = makeElement("div", "shots-heading");
+  const headingText = makeElement("div");
+  headingText.append(
+    makeElement("h3", "", "镜头设计"),
+    makeElement("p", "panel-description", "逐镜检查场景、角色与设计字段。所有保存和 Agent 修改都需要明确确认。"),
+  );
+  const sizeLabel = makeElement("label", "page-size-label", "每页镜头数");
+  sizeLabel.htmlFor = "shot-page-size";
+  const pageSize = makeElement("select", "text-input shot-page-size");
+  pageSize.id = "shot-page-size";
+  for (const size of [3, 6]) {
+    const option = makeElement("option", "", String(size));
+    option.value = String(size);
+    pageSize.append(option);
+  }
+  pageSize.value = String(perPage);
+  pageSize.addEventListener("change", () => changeShotPageSize(pageSize.value));
+  heading.append(headingText, sizeLabel, pageSize);
+  container.append(heading);
+
+  const metadata = makeElement("details", "shot-metadata");
+  metadata.open = true;
+  metadata.append(makeElement("summary", "", "场景与角色元数据"));
+  const sceneSummary = makeElement("div");
+  sceneSummary.id = "shots-scene-summary";
+  const characterSummary = makeElement("div");
+  characterSummary.id = "shots-character-summary";
+  metadata.append(sceneSummary, characterSummary);
+  container.append(metadata);
+
+  const start = (page - 1) * perPage;
+  const visibleShots = shots.slice(start, start + perPage);
+  const grid = makeElement("div", "shot-grid");
+  grid.id = "shot-grid";
+  visibleShots.forEach((shot) => grid.append(renderShotCard(shot)));
+  if (visibleShots.length === 0) {
+    grid.append(makeState("暂无镜头", "请先在剧本页保存剧本并点击“生成分镜”。", "empty"));
+  }
+  container.append(grid);
+
+  const pagination = makeElement("nav", "shots-pagination");
+  pagination.id = "shots-pagination";
+  pagination.setAttribute("aria-label", "镜头分页");
+  const previous = makeButton("上一页", "button", () => navigateShotPage(page - 1));
+  previous.id = "shots-previous";
+  previous.disabled = page <= 1;
+  const next = makeButton("下一页", "button", () => navigateShotPage(page + 1));
+  next.id = "shots-next";
+  next.disabled = page >= totalPages;
+  pagination.append(previous);
+  for (let number = 1; number <= totalPages; number += 1) {
+    const pageButton = makeButton(String(number), "button shot-page-number", () => navigateShotPage(number));
+    pageButton.setAttribute("aria-label", `第 ${number} 页`);
+    if (number === page) pageButton.setAttribute("aria-current", "page");
+    pagination.append(pageButton);
+  }
+  pagination.append(next, makeElement("p", "pagination-status", `第 ${page} / ${totalPages} 页 · 共 ${shots.length} 个镜头`));
+  container.append(pagination);
+  panel.replaceChildren(container);
+  renderSceneSummary(sceneSummary, record(currentProject.scene_plan));
+  renderCharacterSummary(characterSummary, record(currentProject.scene_plan));
+  updateShotControls();
+}
+
+function updateShotControls() {
+  const disabled = isJobActive() || isWorkspaceBusy();
+  for (const [shotId, form] of shotForms) {
+    const draft = shotDrafts.get(shotId);
+    for (const [field, control] of Object.entries(form.controls)) {
+      control.disabled = disabled || (field === "from_shot" && draft?.continuity !== "from_shot");
+    }
+    const dirty = shotIsDirty(shotId);
+    form.save.disabled = disabled || !dirty;
+    form.plan.disabled = disabled || dirty || scriptDirty;
+    form.plan.title = dirty
+      ? "请先保存此镜头，再生成提示词。"
+      : (scriptDirty ? "请先保存剧本，再生成提示词。" : "启动 plan_shot 任务；不会生成视频。");
+  }
+  const pageSize = document.getElementById("shot-page-size");
+  if (pageSize) pageSize.disabled = disabled;
+}
+
+function parseShotDesign(draft, original) {
+  const duration = Number(draft.duration);
+  if (draft.duration !== original.duration && (!Number.isInteger(duration) || duration <= 0)) {
+    throw new Error("镜头时长必须是大于 0 的整数秒数。");
+  }
+  if (draft.continuity === "from_shot" && !draft.from_shot
+      && (draft.continuity !== original.continuity || draft.from_shot !== original.from_shot)) {
+    throw new Error("连续性为 from_shot 时，请选择首帧来源镜头。");
+  }
+  const uniqueCharacters = [...new Set(
+    draft.characters.split(/[,，\n]/).map((value) => value.trim()).filter(Boolean),
+  )];
+  const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const parsed = {
+    beat: draft.beat,
+    characters: uniqueCharacters,
+    duration,
+    dialogue: lines(draft.dialogue),
+    screen_text: lines(draft.screen_text),
+    shot_design: draft.shot_design,
+    prompt_brief: draft.prompt_brief,
+    continuity: draft.continuity,
+    from_shot: draft.continuity === "from_shot" ? draft.from_shot : null,
+  };
+  const changes = {};
+  for (const field of shotDesignFields) {
+    if (field === "from_shot") continue;
+    if (draft[field] !== original[field]) changes[field] = parsed[field];
+  }
+  if (draft.continuity !== original.continuity
+      || (draft.continuity === "from_shot" && draft.from_shot !== original.from_shot)) {
+    changes.from_shot = parsed.from_shot;
+  }
+  return changes;
+}
+
+async function saveShot(shotId) {
+  if (!currentProject || !shotById(shotId) || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (!shotIsDirty(shotId)) {
+    setFormStatus(status, `镜头 ${shotId} 没有待保存修改。`);
+    updateShotControls();
+    return;
+  }
+  let shotChanges;
+  try {
+    shotChanges = parseShotDesign(
+      getShotDraft(shotById(shotId)),
+      shotDraftFromShot(shotById(shotId)),
+    );
+  } catch (error) {
+    setFormStatus(status, error instanceof Error ? error.message : "镜头字段无效。", "error");
+    return;
+  }
+
+  const projectId = currentProjectId;
+  savingShotId = shotId;
+  setFormStatus(status, `正在保存镜头 ${shotId}…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        base_revision: currentProject.revision,
+        changes: { shots: { [shotId]: shotChanges } },
+      }),
+    });
+    if (projectId !== currentProjectId) return;
+    currentProject = projectFromPayload(payload);
+    shotDrafts.delete(shotId);
+    renderWorkspaceFromUrl();
+    setFormStatus(
+      document.getElementById("script-status"),
+      `镜头 ${shotId} 已保存 · 修订 r${currentProject.revision}`,
+      "success",
+    );
+    announce(`镜头 ${shotId} 已保存。`);
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    savingShotId = "";
+    updateEditorControls();
+  }
+}
+
+async function startPlanShot(shotId) {
+  if (!currentProject || !shotById(shotId) || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (shotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本和此镜头的修改，再生成提示词。", "error");
+    return;
+  }
+
+  const projectId = currentProjectId;
+  planningShotId = shotId;
+  setFormStatus(status, `正在提交镜头 ${shotId} 的提示词规划任务…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/plan`,
+      { method: "POST" },
+    );
+    if (projectId !== currentProjectId) return;
+    const body = record(payload);
+    const job = body ? record(body.job) : null;
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("镜头提示词任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(
+      document.getElementById("script-status"),
+      `镜头 ${shotId} 的提示词规划任务已提交；不会自动生成视频。`,
+      "success",
+    );
+    announce("镜头提示词规划任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    planningShotId = "";
+    updateEditorControls();
+  }
+}
+
 function showProjectError(error, statusElement) {
   const message = error instanceof Error ? error.message : "未知错误";
   setFormStatus(statusElement, `操作失败：${message}`, "error");
   if (error?.status === 409 && statusElement) {
     const reload = makeButton("重新加载", "button conflict-reload", () => {
       scriptDirty = false;
+      shotDrafts.clear();
+      pendingChat = null;
+      renderChatProposal();
       void refreshProject(true);
     });
     reload.setAttribute("aria-label", "放弃本地修改并重新加载项目");
@@ -882,7 +1584,7 @@ function showProjectError(error, statusElement) {
 }
 
 async function saveScript() {
-  if (!currentProject || saving || planning || isJobActive() || !scriptDirty) return;
+  if (!currentProject || isWorkspaceBusy() || isJobActive() || !scriptDirty) return;
   const titleInput = document.getElementById("project-title");
   const scriptInput = document.getElementById("project-script");
   const status = document.getElementById("script-status");
@@ -934,7 +1636,7 @@ async function saveScript() {
 }
 
 async function startPlanScene() {
-  if (!currentProject || saving || planning || isJobActive()) return;
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
   const status = document.getElementById("script-status");
   const scriptInput = document.getElementById("project-script");
   const script = scriptInput ? scriptInput.value : draftScript;
@@ -1006,7 +1708,9 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
     currentProject = project;
     if (!preserveEditor) {
       setFormStatus(document.getElementById("script-status"), "");
+      setFormStatus(document.getElementById("chat-status"), "");
       scriptDirty = false;
+      shotDrafts.clear();
       draftTitle = asText(project.title, "");
       draftScript = asText(project.script, "");
       renderWorkspaceFromUrl();
@@ -1019,11 +1723,14 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
         if (titleInput) titleInput.value = draftTitle;
         if (scriptInput) scriptInput.value = draftScript;
       }
+      if (activeTab === "shots") renderShotsTab(tabPanels.get("shots"));
       updateWorkspaceHeader();
       renderScriptWarnings();
       renderPlanSummaries();
       updateEditorControls();
     }
+    renderChatMessages();
+    renderChatProposal();
     return project;
   } catch (error) {
     if (generation !== detailRequestGeneration || fromPoll) throw error;
@@ -1040,15 +1747,16 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
     return null;
   } finally {
     if (refresh && generation === detailRequestGeneration) {
-      refresh.disabled = saving || planning;
+      refresh.disabled = isWorkspaceBusy();
     }
   }
 }
 
 async function refreshProject(force) {
-  if (!currentProjectId || saving || planning) return;
-  if (!force && scriptDirty
-      && !window.confirm("放弃未保存的剧本修改并重新加载项目？")) return;
+  if (!currentProjectId || isWorkspaceBusy()) return;
+  if (!force && (scriptDirty || hasDirtyShots())
+      && !window.confirm("放弃未保存的剧本和镜头修改并重新加载项目？")) return;
+  if (force) pendingChat = null;
   stopJobPolling();
   const project = await loadProject({ preserveEditor: false });
   if (project && isJobActive()) startJobPolling();
@@ -1063,6 +1771,13 @@ async function openWorkspace(projectId) {
   scriptDirty = false;
   saving = false;
   planning = false;
+  savingShotId = "";
+  planningShotId = "";
+  chatSending = false;
+  chatApplying = false;
+  pendingChat = null;
+  shotDrafts.clear();
+  shotForms.clear();
   renderWorkspaceShell(projectId);
   const project = await loadProject();
   if (project && isJobActive()) startJobPolling();

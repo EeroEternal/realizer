@@ -189,6 +189,92 @@ def test_studio_css_is_dark_responsive_and_has_focus_and_state_styles():
         assert selector in css
 
 
+def test_shots_tab_has_editable_cards_url_pagination_stale_badges_and_plan_jobs():
+    js = read_web("studio.js")
+
+    for symbol in (
+        "renderShotsTab",
+        "saveShot",
+        "startPlanShot",
+        "shot-card",
+        "shot-page-size",
+        "shots-pagination",
+    ):
+        assert symbol in js
+    assert 'params.get("page")' in js
+    assert 'params.set("page"' in js
+    assert 'params.get("per_page")' in js
+    assert 'params.set("per_page"' in js
+    for label in (
+        "节拍",
+        "角色",
+        "时长",
+        "对白",
+        "屏幕文字",
+        "镜头设计",
+        "提示词简述",
+        "连续性",
+        "生成提示词",
+        "保存镜头",
+    ):
+        assert label in js
+    for field in (
+        "beat",
+        "characters",
+        "duration",
+        "dialogue",
+        "screen_text",
+        "shot_design",
+        "prompt_brief",
+        "continuity",
+        "from_shot",
+    ):
+        assert field in js
+    assert "/shots/${encodeURIComponent(shotId)}/plan" in js
+    assert "plan_stale" in js
+    assert "提示词已过期" in js
+    assert "结果已过期" in js
+
+
+def test_agent_chat_previews_and_applies_changes_without_auto_apply():
+    js = read_web("studio.js")
+
+    for symbol in (
+        "renderAgentPanel",
+        "sendChatMessage",
+        "renderChatProposal",
+        "applyChatChanges",
+        "cancelChatChanges",
+        "pendingChat",
+        "chat-message",
+        "chat-diff",
+        "chat-status",
+    ):
+        assert symbol in js
+    assert '/chat' in js
+    assert "应用修改" in js
+    assert "取消" in js
+    assert "base_revision: currentProject.revision" in js
+    assert "diff" in js
+    assert "changes" in js
+
+
+def test_shot_and_chat_styles_include_responsive_cards_and_previews():
+    css = read_web("studio.css")
+
+    for selector in (
+        ".shot-card",
+        ".shot-grid",
+        ".shots-pagination",
+        ".shot-meta",
+        ".chat-messages",
+        ".chat-message",
+        ".chat-diff",
+        ".chat-preview",
+    ):
+        assert selector in css
+
+
 def test_studio_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

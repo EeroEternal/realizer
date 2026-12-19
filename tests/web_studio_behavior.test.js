@@ -179,12 +179,64 @@ function makeProject() {
   };
 }
 
+function makeShotProject() {
+  const shots = Array.from({ length: 7 }, (_, index) => ({
+    id: `shot_${index + 1}`,
+    scene_index: 0,
+    beat: `Beat ${index + 1}`,
+    characters: ["wang_miao"],
+    duration: 6,
+    dialogue: [`Line ${index + 1}`],
+    screen_text: [],
+    shot_design: `Design ${index + 1}`,
+    prompt_brief: `Brief ${index + 1}`,
+    continuity: "hard_cut",
+    from_shot: null,
+    allow_static: false,
+    plan: null,
+    storyboard_prompt: null,
+    continuity_warning: null,
+    attempts: [],
+    selected_attempt: null,
+    status: "needs_plan",
+    state_revision: 0,
+    plan_stale: index === 1,
+    stale: index === 1,
+  }));
+  return {
+    ...makeProject(),
+    status: "scene_ready",
+    scene_plan: {
+      title: "Scene plan",
+      logline: "A quiet night.",
+      characters: [{
+        id: "wang_miao",
+        name: "王邈",
+        gender: "male",
+        age: "30",
+        appearance: "Short hair",
+        costume: "Dark coat",
+        notes: "Reserved",
+      }],
+      scenes: [{
+        heading: "Apartment - night",
+        location: "Apartment",
+        time_of_day: "night",
+        weather: "Rain",
+        style: "Realist",
+        objects: ["Desk"],
+      }],
+    },
+    shots,
+  };
+}
+
 async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function makeWorkspace() {
+async function makeWorkspace({ project: initialProject = makeProject(), url } = {}) {
   const app = new FakeNode("main");
   app.id = "app";
   const announcer = new FakeNode("div");
@@ -217,13 +269,13 @@ async function makeWorkspace() {
     },
   };
 
-  const location = new URL("http://realizer.test/studio/project-1?tab=script");
+  const location = new URL(url || "http://realizer.test/studio/project-1?tab=script");
   location.assign = () => {};
   const timers = new Map();
   let nextTimer = 1;
   const windowListeners = new Map();
   const requests = [];
-  const project = makeProject();
+  const project = initialProject;
   let fetchHandler = async () => jsonResponse({ project });
   const history = {
     pushState(_state, _title, url) {
@@ -266,7 +318,9 @@ async function makeWorkspace() {
   vm.createContext(context);
   vm.runInContext(studioSource, context, { filename: "web/studio.js" });
   await settle();
-  assert.ok(byId(app, "project-title"), "workspace harness renders the script editor");
+  if (location.searchParams.get("tab") !== "shots") {
+    assert.ok(byId(app, "project-title"), "workspace harness renders the script editor");
+  }
 
   return {
     app,
@@ -399,4 +453,187 @@ test("refresh is disabled while plan-scene is in flight", async () => {
   pending.resolve(jsonResponse({ detail: "planning unavailable" }, 503));
   await planning;
   assert.equal(byId(app, "workspace-refresh").disabled, false);
+});
+
+test("shot cards paginate through the URL and show scene character and stale metadata", async () => {
+  const harness = await makeWorkspace({ project: makeShotProject() });
+  const { app, context } = harness;
+  context.navigateStudioTab("shots");
+
+  assert.equal(byClass(app, "shot-card").length, 3, "three shots are shown by default");
+  const panel = byId(app, "studio-panel-shots");
+  assert.match(panel.textContent, /Apartment - night/);
+  assert.match(panel.textContent, /王邈/);
+  assert.match(panel.textContent, /wang_miao/);
+  assert.match(panel.textContent, /提示词已过期/);
+  assert.match(panel.textContent, /结果已过期/);
+  assert.equal(byId(app, "shot-shot_1-beat").value, "Beat 1");
+  assert.equal(byId(app, "shot-shot_4-beat"), null);
+
+  byId(app, "shots-next").dispatch("click");
+  assert.equal(new URL(context.location.href).searchParams.get("page"), "2");
+  assert.equal(byClass(app, "shot-card").length, 3);
+  assert.equal(byId(app, "shot-shot_4-beat").value, "Beat 4");
+  assert.equal(byId(app, "shot-shot_1-beat"), null);
+
+  const pageSize = byId(app, "shot-page-size");
+  pageSize.value = "6";
+  pageSize.dispatch("change");
+  assert.equal(new URL(context.location.href).searchParams.get("page"), "1");
+  assert.equal(new URL(context.location.href).searchParams.get("per_page"), "6");
+  assert.equal(byClass(app, "shot-card").length, 6);
+});
+
+test("shot editing saves a bounded revisioned ProjectChanges payload", async () => {
+  const harness = await makeWorkspace({ project: makeShotProject() });
+  const { app, context, project, requests } = harness;
+  context.navigateStudioTab("shots");
+  harness.setFetch(async (_path, options) => {
+    const body = JSON.parse(options.body);
+    const shots = project.shots.map((shot) => (
+      shot.id === "shot_1" ? { ...shot, beat: body.changes.shots.shot_1.beat } : shot
+    ));
+    return jsonResponse({ project: { ...project, shots, revision: 4 } });
+  });
+
+  const beat = byId(app, "shot-shot_1-beat");
+  beat.value = "A revised <beat> & action";
+  beat.dispatch("input");
+  byId(app, "save-shot-shot_1").dispatch("click");
+  await settle();
+
+  const request = requests.find((entry) => entry.options.method === "PATCH");
+  assert.ok(request, "saving a shot calls the project PATCH endpoint");
+  assert.equal(request.path, "/api/projects/project-1");
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.base_revision, 3);
+  assert.deepEqual(body.changes.shots.shot_1, { beat: "A revised <beat> & action" });
+  assert.equal(body.changes.shots.shot_1.id, undefined);
+  assert.equal(body.changes.shots.shot_1.attempts, undefined);
+  assert.match(byId(app, "workspace-revision").textContent, /r4/);
+  assert.match(byId(app, "script-status").textContent, /shot_1.*已保存/);
+});
+
+test("plan-shot starts a job and disables shot and chat actions while active", async () => {
+  const harness = await makeWorkspace({ project: makeShotProject() });
+  const { app, context, requests, timers } = harness;
+  context.navigateStudioTab("shots");
+  harness.setFetch(async () => jsonResponse({
+    job: { id: "job-shot-1", kind: "plan_shot", shot_id: "shot_1", status: "queued" },
+  }));
+
+  byId(app, "plan-shot-shot_1").dispatch("click");
+  await settle();
+
+  const request = requests.find((entry) => entry.path.endsWith("/shots/shot_1/plan"));
+  assert.ok(request, "the shot planning endpoint is called");
+  assert.equal(request.options.method, "POST");
+  assert.equal(byId(app, "save-shot-shot_1").disabled, true);
+  assert.equal(byId(app, "chat-input").disabled, true);
+  assert.equal(byId(app, "chat-send").disabled, true);
+  assert.equal(timers.size, 1, "the existing project polling loop follows the job");
+  assert.equal(requests.some((entry) => entry.path.endsWith("/generate")), false);
+});
+
+function chatPreview() {
+  return {
+    reply: "I changed the title.",
+    changes: { title: "Agent title" },
+    diff: [{ path: "title", before: "Original <title>", after: "Agent title" }],
+    base_revision: 3,
+  };
+}
+
+function chatHistory() {
+  return [
+    { role: "user", content: "Rename the project", at: 101 },
+    { role: "assistant", content: "I changed the title.", at: 102 },
+  ];
+}
+
+test("chat send renders a safe diff preview and never applies before confirmation", async () => {
+  const harness = await makeWorkspace();
+  const { app, requests } = harness;
+  harness.setFetch(async () => jsonResponse(chatPreview()));
+
+  byId(app, "chat-input").value = "Rename the project";
+  byId(app, "chat-input").dispatch("input");
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+
+  const chatRequest = requests.find((entry) => entry.path.endsWith("/chat"));
+  assert.ok(chatRequest);
+  assert.equal(chatRequest.options.method, "POST");
+  assert.deepEqual(JSON.parse(chatRequest.options.body), { message: "Rename the project" });
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+  assert.match(byId(app, "chat-messages").textContent, /I changed the title/);
+  const diff = byId(app, "chat-diff").textContent;
+  assert.match(diff, /title/);
+  assert.match(diff, /Original <title>/);
+  assert.match(diff, /Agent title/);
+  assert.ok(byId(app, "chat-apply"));
+  assert.ok(byId(app, "chat-cancel"));
+
+  byId(app, "chat-cancel").dispatch("click");
+  assert.equal(byId(app, "chat-preview").hidden, true);
+  assert.equal(requests.some((entry) => entry.options.method === "PATCH"), false);
+});
+
+test("chat apply uses the current revision and only the proposed changes", async () => {
+  const harness = await makeWorkspace();
+  const { app, project, requests } = harness;
+  const preview = chatPreview();
+  harness.setFetch(async (path, options) => {
+    if (path.endsWith("/chat")) return jsonResponse(preview);
+    return jsonResponse({
+      project: { ...project, title: "Agent title", revision: 4, chat: chatHistory() },
+    });
+  });
+
+  byId(app, "chat-input").value = "Rename the project";
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+  byId(app, "chat-apply").dispatch("click");
+  await settle();
+
+  const patches = requests.filter((entry) => entry.options.method === "PATCH");
+  assert.equal(patches.length, 1);
+  assert.deepEqual(JSON.parse(patches[0].options.body), {
+    base_revision: 3,
+    changes: { title: "Agent title" },
+  });
+  assert.equal(byId(app, "chat-preview").hidden, true);
+  assert.match(byId(app, "workspace-revision").textContent, /r4/);
+  assert.match(byId(app, "chat-status").textContent, /已应用/);
+});
+
+test("chat apply conflict offers reload and discards the stale preview on reload", async () => {
+  const harness = await makeWorkspace();
+  const { app, project, requests } = harness;
+  harness.setFetch(async (path) => {
+    if (path.endsWith("/chat")) return jsonResponse(chatPreview());
+    if (path.endsWith("/project-1")) {
+      return jsonResponse({ detail: "revision mismatch" }, 409);
+    }
+    return jsonResponse({ project: { ...project, revision: 4, chat: chatHistory() } });
+  });
+
+  byId(app, "chat-input").value = "Rename the project";
+  byId(app, "chat-send").dispatch("click");
+  await settle();
+  byId(app, "chat-apply").dispatch("click");
+  await settle();
+
+  assert.match(byId(app, "chat-status").textContent, /revision mismatch/);
+  const reload = byClass(byId(app, "chat-status"), "conflict-reload");
+  assert.equal(reload.length, 1);
+  assert.equal(requests.filter((entry) => entry.options.method === "PATCH").length, 1);
+
+  harness.setFetch(async () => jsonResponse({
+    project: { ...project, revision: 4, chat: chatHistory() },
+  }));
+  reload[0].dispatch("click");
+  await settle();
+  assert.equal(byId(app, "chat-preview").hidden, true);
+  assert.equal(byClass(byId(app, "chat-status"), "conflict-reload").length, 0);
 });
