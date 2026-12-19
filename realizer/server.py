@@ -10,14 +10,24 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import taskboard
 from .config import Settings
 from .pricing import active_model, estimate_session_cost, usd_per_second
+from .project_service import ProjectService
+from .projects import (
+    Project,
+    ProjectConflict,
+    ProjectError,
+    ProjectNotFound,
+    ProjectValidationError,
+)
 from .session import Engine, EngineError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -52,9 +62,163 @@ class AutoToggle(BaseModel):
     enabled: bool
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+class NewProject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = ""
+    script: str
+
+
+class ProjectPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: int
+    changes: dict[str, Any]
+
+
+class ProjectChat(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1)
+
+
+class PlanSceneRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    replace: bool = False
+
+
+class GenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int | None = None
+
+
+class AcceptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt: int | None = None
+    override_review: bool = False
+
+
+_TECHNICAL_PATH_KEYS = {"clip_path", "contact_sheet_path"}
+
+
+def _project_http_error(exc: ProjectError) -> HTTPException:
+    if isinstance(exc, ProjectNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ProjectConflict):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ProjectValidationError):
+        return HTTPException(status_code=422, detail=str(exc))
+    # Unexpected storage errors must not echo internal paths or raw exception text.
+    return HTTPException(status_code=500, detail="project operation failed")
+
+
+def _media_url(project_id: str, relative: str) -> str:
+    project = quote(project_id, safe="")
+    path = quote(relative.replace("\\", "/"), safe="/")
+    return f"/api/projects/{project}/media/{path}"
+
+
+def _confined_media_url(
+    service: ProjectService, project_id: str, recorded: str | None
+) -> str | None:
+    """Return an API URL only for a present file confined to the project."""
+    if not recorded:
+        return None
+    try:
+        path = service.store.media_path(project_id, str(recorded))
+        if not path.is_file():
+            return None
+        relative = path.relative_to(service.store.project_dir(project_id))
+    except (ProjectError, ValueError, OSError):
+        return None
+    return _media_url(project_id, relative.as_posix())
+
+
+def _clean_technical(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    return {key: item for key, item in value.items() if key not in _TECHNICAL_PATH_KEYS}
+
+
+def _clean_error(service: ProjectService, project_id: str, value: Any) -> Any:
+    """Keep failure messages useful without echoing absolute server paths."""
+    if not isinstance(value, str) or not value:
+        return value
+    for prefix, label in (
+        (str(service.store.project_dir(project_id)), "<project>"),
+        (str(service.store.data_dir), "<data>"),
+        (str(service.store.repo_root), "<repo>"),
+    ):
+        if prefix:
+            value = value.replace(prefix, label)
+    return value
+
+
+def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]:
+    """Serialize a project with media URLs and no filesystem paths."""
+    payload = project.model_dump(mode="json")
+    cover_url: str | None = None
+
+    for job_key in ("active_job", "last_job"):
+        job = payload.get(job_key)
+        if isinstance(job, dict):
+            job["error"] = _clean_error(service, project.id, job.get("error"))
+
+    for shot in payload["shots"]:
+        selected = shot.get("selected_attempt")
+        for attempt in shot["attempts"]:
+            recorded_clip = attempt.pop("clip", None)
+            recorded_sheet = attempt.pop("contact_sheet", None)
+            attempt["clip_url"] = _confined_media_url(
+                service, project.id, recorded_clip
+            )
+            attempt["contact_sheet_url"] = _confined_media_url(
+                service, project.id, recorded_sheet
+            )
+            attempt["technical"] = _clean_technical(attempt.get("technical"))
+            attempt["error"] = _clean_error(
+                service, project.id, attempt.get("error")
+            )
+            if (
+                cover_url is None
+                and selected is not None
+                and attempt.get("attempt") == selected
+                and attempt["contact_sheet_url"] is not None
+            ):
+                cover_url = attempt["contact_sheet_url"]
+        shot["selected_last_frame_url"] = (
+            _confined_media_url(
+                service, project.id, f"shots/{shot['id']}/selected-last.jpg"
+            )
+            if selected is not None
+            else None
+        )
+
+    master = payload.get("master")
+    if master is not None:
+        recorded_clip = master.pop("clip", None)
+        recorded_sheet = master.pop("contact_sheet", None)
+        master["url"] = _confined_media_url(service, project.id, recorded_clip)
+        master["poster_url"] = _confined_media_url(service, project.id, recorded_sheet)
+        master["technical"] = _clean_technical(master.get("technical"))
+        if master["poster_url"] is not None:
+            cover_url = master["poster_url"]
+
+    payload["cover_url"] = cover_url
+    return payload
+
+
+def create_app(
+    settings: Settings | None = None, *, project_service: ProjectService | None = None
+) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = Engine(settings)
+    service = (
+        project_service if project_service is not None else ProjectService(settings)
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -71,9 +235,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Realizer", version="0.1.0", lifespan=lifespan)
     app.state.engine = engine
+    app.state.project_service = service
 
     def _engine() -> Engine:
         return app.state.engine
+
+    def _projects() -> ProjectService:
+        return app.state.project_service
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -94,6 +262,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "budget_usd": settings.budget_usd,
             "usd_per_second": usd_per_second(settings),
         }
+
+    @app.get("/api/projects")
+    async def list_projects() -> dict:
+        try:
+            return {"projects": _projects().list_projects()}
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+
+    @app.post("/api/projects")
+    async def create_project(body: NewProject) -> dict:
+        try:
+            project = _projects().create_project(body.title, body.script)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.get("/api/projects/{project_id}")
+    async def get_project(project_id: str) -> dict:
+        try:
+            project = _projects().get_project(project_id)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.patch("/api/projects/{project_id}")
+    async def patch_project(project_id: str, body: ProjectPatch) -> dict:
+        try:
+            project = _projects().apply_changes(
+                project_id, body.changes, body.base_revision
+            )
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.post("/api/projects/{project_id}/chat")
+    async def chat_project(project_id: str, body: ProjectChat) -> dict:
+        try:
+            return await _projects().chat(project_id, body.message)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+
+    @app.post("/api/projects/{project_id}/plan-scene")
+    async def plan_scene(project_id: str, body: PlanSceneRequest | None = None) -> dict:
+        replace = body.replace if body is not None else False
+        try:
+            job = _projects().start_plan_scene(project_id, replace=replace)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"job": job.model_dump(mode="json")}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/plan")
+    async def plan_shot(project_id: str, shot_id: str) -> dict:
+        try:
+            job = _projects().start_plan_shot(project_id, shot_id)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"job": job.model_dump(mode="json")}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/generate")
+    async def generate_shot(
+        project_id: str, shot_id: str, body: GenerateRequest | None = None
+    ) -> dict:
+        seed = body.seed if body is not None else None
+        try:
+            job = _projects().start_generate(project_id, shot_id, seed=seed)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"job": job.model_dump(mode="json")}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/accept")
+    async def accept_shot(
+        project_id: str, shot_id: str, body: AcceptRequest | None = None
+    ) -> dict:
+        attempt = body.attempt if body is not None else None
+        override_review = body.override_review if body is not None else False
+        try:
+            project = _projects().accept(
+                project_id,
+                shot_id,
+                attempt=attempt,
+                override_review=override_review,
+            )
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.post("/api/projects/{project_id}/mix")
+    async def mix_project(project_id: str) -> dict:
+        try:
+            job = _projects().start_mix(project_id)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"job": job.model_dump(mode="json")}
+
+    @app.get("/api/projects/{project_id}/media/{path:path}")
+    async def project_media(project_id: str, path: str) -> FileResponse:
+        try:
+            media = _projects().store.media_path(project_id, path)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        if not media.is_file():
+            raise HTTPException(status_code=404, detail="media not found")
+        return FileResponse(
+            media,
+            media_type=TASK_MEDIA_TYPES.get(
+                media.suffix.lower(), "application/octet-stream"
+            ),
+        )
 
     @app.post("/api/sessions")
     async def create_session(body: NewSession) -> dict:
