@@ -1,0 +1,204 @@
+"""Static and route checks for the self-contained Studio frontend."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from realizer.config import Settings
+from realizer.server import create_app
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "web"
+
+
+def read_web(name: str) -> str:
+    return (WEB / name).read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def client(tmp_path: Path):
+    settings = Settings(
+        director="rule",
+        h3_provider="mock",
+        data_dir=str(tmp_path / "data"),
+    )
+    with TestClient(create_app(settings)) as test_client:
+        yield test_client
+
+
+def test_studio_page_and_fixed_asset_routes(client: TestClient):
+    studio = read_web("studio.html")
+
+    for path in ("/studio", "/studio/project-1"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.text == studio
+
+    css = client.get("/studio.css")
+    assert css.status_code == 200
+    assert css.headers["content-type"].startswith("text/css")
+    assert css.text == read_web("studio.css")
+
+    js = client.get("/studio.js")
+    assert js.status_code == 200
+    assert js.headers["content-type"].startswith("text/javascript")
+    assert js.text == read_web("studio.js")
+
+
+def test_studio_html_has_an_accessible_shell_and_no_javascript_state():
+    html = read_web("studio.html")
+
+    assert 'id="app"' in html
+    assert 'href="/studio.css"' in html
+    assert 'src="/studio.js"' in html
+    assert 'href="/studio"' in html
+    assert 'href="/tasks"' in html
+    assert "Realizer" in html
+    assert "Studio" in html
+    assert 'aria-live="polite"' in html
+    assert re.search(r'<div id="studio-state"[^>]*\bhidden\b', html)
+    assert "<noscript>" in html
+    assert "请启用 JavaScript" in html
+
+
+def test_existing_index_and_task_center_pages_are_unchanged(client: TestClient):
+    index = client.get("/")
+    tasks = client.get("/tasks")
+
+    assert index.status_code == 200
+    assert index.text == read_web("index.html")
+    assert tasks.status_code == 200
+    assert tasks.text == read_web("tasks.html")
+
+
+def test_project_list_and_create_use_the_project_api():
+    js = read_web("studio.js")
+
+    assert 'fetch("/api/projects"' in js
+    assert 'method: "POST"' in js
+    assert "JSON.stringify({ title, script })" in js
+    assert "renderProjectList" in js
+    assert "createProject" in js
+    assert "project-list" in js
+    assert "new-project" in js
+    assert "/studio/" in js
+    assert "encodeURIComponent" in js
+    assert "cover_url" in js
+
+
+def test_script_editor_loads_detail_and_saves_explicit_revisioned_changes():
+    js = read_web("studio.js")
+
+    assert "/api/projects/${encodeURIComponent(" in js
+    assert 'method: "PATCH"' in js
+    assert "base_revision" in js
+    assert "changes" in js
+    assert "project-title" in js
+    assert "project-script" in js
+    assert "保存剧本" in js
+    assert "loadProject" in js
+    assert "saveScript" in js
+    assert "revision" in js
+
+
+def test_scene_planning_has_replace_confirmation_job_status_and_polling():
+    js = read_web("studio.js")
+
+    assert "生成分镜" in js
+    assert "/plan-scene" in js
+    assert "startPlanScene" in js
+    assert "JSON.stringify({ replace })" in js
+    assert "window.confirm" in js
+    assert "归档" in js
+    assert "active_job" in js
+    assert "last_job" in js
+    assert "pollProjectJob" in js
+    assert "setTimeout" in js
+    assert "2000" in js
+    for status in ("queued", "running", "succeeded", "failed"):
+        assert status in js
+
+
+def test_script_stage_warns_about_stale_plans_and_summarizes_scenes_and_characters():
+    js = read_web("studio.js")
+
+    assert "scene_plan_stale" in js
+    assert "scene_plan" in js
+    assert "characters" in js
+    assert "scenes" in js
+    assert "renderSceneSummary" in js
+    assert "renderCharacterSummary" in js
+    assert "剧本已修改" in js
+    assert "替换现有分镜" in js
+
+
+def test_workspace_tabs_use_url_query_state_and_accessible_tab_semantics():
+    js = read_web("studio.js")
+
+    for tab in ("script", "shots", "production", "master"):
+        assert f'id: "{tab}"' in js
+    for label in ("剧本", "镜头设计", "视频制作", "成片"):
+        assert label in js
+    assert 'params.get("tab")' in js
+    assert 'params.set("tab"' in js
+    assert "history.pushState" in js
+    assert "history.replaceState" in js
+    assert '"popstate"' in js
+    assert '"tablist"' in js
+    assert '"tabpanel"' in js
+    assert "aria-selected" in js
+    assert "ArrowRight" in js
+    assert "ArrowLeft" in js
+    assert "renderPlaceholder" in js
+
+
+def test_dynamic_content_uses_safe_dom_and_same_origin_media():
+    js = read_web("studio.js")
+
+    assert "document.createElement" in js
+    assert "textContent" in js
+    assert "replaceChildren" in js
+    assert "sameOriginMediaUrl" in js
+    for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert unsafe not in js
+
+
+def test_studio_css_is_dark_responsive_and_has_focus_and_state_styles():
+    css = read_web("studio.css")
+
+    assert "color-scheme: dark" in css
+    assert "@media (max-width:" in css
+    assert ":focus-visible" in css
+    assert "prefers-reduced-motion" in css
+    for selector in (
+        ".project-card",
+        ".status-badge",
+        ".studio-tabs",
+        ".script-editor",
+        ".job-status",
+        ".scene-card",
+        ".character-card",
+    ):
+        assert selector in css
+
+
+def test_studio_javascript_has_valid_syntax():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available")
+
+    result = subprocess.run(
+        [node, "--check", str(WEB / "studio.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr

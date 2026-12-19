@@ -239,6 +239,22 @@ def create_app(
     async def index() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")
 
+    @app.get("/studio")
+    async def studio() -> FileResponse:
+        return FileResponse(WEB_DIR / "studio.html")
+
+    @app.get("/studio.css")
+    async def studio_css() -> FileResponse:
+        return FileResponse(WEB_DIR / "studio.css", media_type="text/css")
+
+    @app.get("/studio.js")
+    async def studio_js() -> FileResponse:
+        return FileResponse(WEB_DIR / "studio.js", media_type="text/javascript")
+
+    @app.get("/studio/{project_id}")
+    async def studio_workspace(project_id: str) -> FileResponse:
+        return FileResponse(WEB_DIR / "studio.html")
+
     @app.get("/api/health")
     async def health() -> dict:
         return {

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Realizer · Studio</title>
+    <link rel="stylesheet" href="/studio.css" />
+    <script src="/studio.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="brand" aria-label="Realizer / Studio">
+        <a class="brand-name" href="/studio">Realizer</a>
+        <span class="brand-divider" aria-hidden="true">/</span>
+        <h1>Studio</h1>
+      </div>
+      <nav class="header-nav" aria-label="主导航">
+        <a class="header-link" href="/tasks">任务中心</a>
+        <a class="header-link" href="/">返回创作台</a>
+      </nav>
+    </header>
+
+    <main id="app" class="studio-app">
+      <div id="studio-state" class="state state--loading" role="status" aria-live="polite" hidden>
+        <p class="state-title">正在加载 Studio…</p>
+        <p class="state-detail">正在准备项目工作区。</p>
+      </div>
+      <noscript>
+        <p class="state state--error">请启用 JavaScript 以创建和编辑 Studio 项目。</p>
+      </noscript>
+    </main>
+    <div id="studio-announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>
