@@ -260,6 +260,40 @@ def test_new_shot_requires_design_identity_fields(required_field: str):
     assert required_field in {error["loc"][0] for error in exc_info.value.errors()}
 
 
+@pytest.mark.parametrize(
+    ("derived_field", "value"),
+    [
+        ("effective_continuity", "hard_cut"),
+        ("first_frame_source", "shot_1"),
+        ("first_frame_attempt", 1),
+    ],
+)
+def test_added_shot_plan_rejects_derived_fields(derived_field: str, value: object):
+    payload = {
+        "add_shots": [
+            {
+                "id": "shot_3",
+                "scene_index": 0,
+                "beat": "A new beat",
+                "duration": 8,
+                "continuity": "hard_cut",
+                "plan": {
+                    "prompt": "Hold still",
+                    "effective_continuity": "hard_cut",
+                    derived_field: value,
+                },
+            }
+        ]
+    }
+
+    with pytest.raises(ValidationError) as exc_info:
+        ProjectChanges(**payload)
+
+    assert ("add_shots", 0, "plan", derived_field) in {
+        tuple(error["loc"]) for error in exc_info.value.errors()
+    }
+
+
 def test_new_shot_accepts_optional_design_plan_and_storyboard_fields():
     shot = NewShot(
         id="shot_3",
@@ -273,11 +307,11 @@ def test_new_shot_accepts_optional_design_plan_and_storyboard_fields():
         shot_design="Close-up",
         prompt_brief="A quiet moment",
         allow_static=True,
-        plan={"prompt": "Hold still", "effective_continuity": "hard_cut"},
+        plan={"prompt": "Hold still"},
         storyboard_prompt="Storyboard drawing",
     )
 
     assert shot.dialogue == ["Hello"]
     assert shot.plan is not None
-    assert shot.plan.duration == 6
+    assert shot.plan.duration is None
     assert shot.storyboard_prompt == "Storyboard drawing"

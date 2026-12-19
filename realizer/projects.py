@@ -233,7 +233,7 @@ class NewShot(BaseModel):
     continuity: ContinuityMode
     from_shot: str | None = None
     allow_static: bool = False
-    plan: ShotPromptPlan | None = None
+    plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
 
     @model_validator(mode="after")
