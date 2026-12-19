@@ -1,8 +1,8 @@
-"""Studio project orchestration, persistent jobs, production, and mixing.
+"""Studio project orchestration, chat previews, jobs, production, and mixing.
 
-Chat and HTTP routes intentionally live outside this task's scope. The service
-keeps project edits synchronous and runs jobs as asyncio tasks while persisting
-their observable state in project.json.
+HTTP routes intentionally live outside this module. The service keeps project
+edits synchronous and runs jobs as asyncio tasks while persisting observable
+state in project.json.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from .h3 import H3Error, build_h3, clamp_plan
 from .media import extract_last_frame
 from .project_store import ProjectStore
 from .projects import (
+    ChatMessage,
     Project,
     ProjectAttempt,
     ProjectChanges,
@@ -47,6 +48,7 @@ from .projects import (
     ProjectValidationError,
     ShotPromptPlan,
     apply_changes as apply_project_changes,
+    diff_changes,
 )
 from .scene import PlanShot
 from .studio import ShotQualityReport, inspect_clip
@@ -128,6 +130,102 @@ class ProjectService:
         candidate.updated_at = time.time()
         self.store.save(candidate)
         return candidate
+
+    async def chat(self, project_id: str, message: str) -> dict[str, Any]:
+        """Return a validated edit preview and persist only the conversation."""
+        lock = self._lock(project_id)
+        if lock.locked():
+            raise ProjectConflict(f"project {project_id} has an active job")
+        async with lock:
+            project = self.store.load(project_id)
+            self._ensure_no_active_job(project)
+            base_revision = project.revision
+            history = [item.model_dump(mode="json") for item in project.chat]
+            result = await self._get_director().edit_project(
+                self._chat_snapshot(project), message, history
+            )
+
+            try:
+                if not isinstance(result, dict) or set(result) != {"reply", "changes"}:
+                    raise ValueError(
+                        "edit_project result must contain exactly reply and changes"
+                    )
+                reply = result["reply"]
+                raw_changes = result["changes"]
+                if not isinstance(reply, str):
+                    raise ValueError("edit_project reply must be a string")
+                if not isinstance(raw_changes, dict):
+                    raise ValueError("edit_project changes must be an object")
+                changes = ProjectChanges.model_validate(raw_changes)
+            except (ValidationError, ValueError) as exc:
+                raise ProjectValidationError(f"invalid edit_project result: {exc}") from exc
+
+            # diff_changes applies to a deep copy and performs the same model and
+            # cross-reference validation as manual edits. Nothing is saved here.
+            diff = diff_changes(project, changes)
+            normalized_changes = changes.model_dump(mode="json", exclude_unset=True)
+
+            project.chat.extend(
+                [
+                    ChatMessage(role="user", content=message),
+                    ChatMessage(role="assistant", content=reply),
+                ]
+            )
+            project.updated_at = time.time()
+            self.store.save(project)
+            return {
+                "reply": reply,
+                "changes": normalized_changes,
+                "diff": diff,
+                "base_revision": base_revision,
+            }
+
+    @staticmethod
+    def _chat_snapshot(project: Project) -> dict[str, Any]:
+        """Expose editable project state without generated or server-owned fields."""
+        plan_fields = {
+            "prompt",
+            "mode",
+            "duration",
+            "ratio",
+            "resolution",
+            "hard_cut",
+            "rationale",
+        }
+        shot_fields = {
+            "id",
+            "scene_index",
+            "beat",
+            "characters",
+            "duration",
+            "dialogue",
+            "screen_text",
+            "shot_design",
+            "prompt_brief",
+            "continuity",
+            "from_shot",
+            "allow_static",
+            "storyboard_prompt",
+        }
+        shots = []
+        for shot in project.shots:
+            item = shot.model_dump(mode="json", include=shot_fields)
+            item["plan"] = (
+                shot.plan.model_dump(mode="json", include=plan_fields)
+                if shot.plan is not None
+                else None
+            )
+            shots.append(item)
+        return {
+            "title": project.title,
+            "script": project.script,
+            "scene_plan": (
+                project.scene_plan.model_dump(mode="json")
+                if project.scene_plan is not None
+                else None
+            ),
+            "shots": shots,
+        }
 
     # ------------------------------------------------------------------- jobs
 

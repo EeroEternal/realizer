@@ -27,6 +27,7 @@ from typing import Any, Protocol, Sequence
 
 from .config import Settings
 from .director import Director, RuleDirector, loads_json_object, parse_decision
+from .projects import ProjectChanges
 from .scene import ScriptPlan, ShotReview, parse_script_plan, parse_shot_review
 from .world import DirectorDecision, WorldState
 
@@ -236,6 +237,78 @@ The user message is a JSON object with a `task` field:
   unverified audio/dialogue content; those are handled in post-production.
   Accept only when the technical gate passed and the visual score is at least
   `policy.accept_score_min`.
+- `edit_project` — answer the user's `message` about the editable `project`
+  snapshot, using `history` for conversation context. You may answer a question
+  with empty `changes`, or propose whole-project edits with the bounded
+  `ProjectChanges` schema below. Never apply edits or access arbitrary files.
+  When revising video prompts or storyboards, load the relevant installed
+  prompt-writing skills first.
+
+## `edit_project` output shape
+
+Return ONLY one JSON object with exactly these two keys, no prose and no
+Markdown code fence:
+
+{
+  "reply": "a concise answer or summary in the user's language",
+  "changes": {
+    "title": "optional new title",
+    "script": "optional new screenplay",
+    "scene_plan": {
+      "title": "optional scene-plan title",
+      "logline": "optional logline",
+      "characters": ["optional FULL character replacement list"],
+      "scenes": ["optional FULL scene metadata replacement list"]
+    },
+    "shots": {
+      "shot_id": {
+        "scene_index": 0,
+        "beat": "...",
+        "characters": ["character_id"],
+        "duration": 8,
+        "dialogue": ["..."],
+        "screen_text": ["..."],
+        "shot_design": "...",
+        "prompt_brief": "...",
+        "continuity": "hard_cut|continue_previous|from_shot",
+        "from_shot": null,
+        "allow_static": false,
+        "plan": {
+          "prompt": "...",
+          "mode": "t2v|i2v|r2v",
+          "duration": 8,
+          "ratio": "16:9",
+          "resolution": "768P",
+          "hard_cut": true,
+          "rationale": "..."
+        },
+        "storyboard_prompt": "..."
+      }
+    },
+    "add_shots": ["full new shot designs, each with a unique id and scene_index"],
+    "remove_shots": ["existing shot_id"],
+    "shot_order": ["every current shot id exactly once"]
+  }
+}
+
+All `ProjectChanges` fields are optional; omitted fields stay unchanged. Shot
+updates are partial, while `scene_plan.characters` and `scene_plan.scenes` are
+full replacements. Use `{}` for `changes` when the user asks a question or no
+edit is needed. `add_shots` entries use the same fields as shot updates plus a
+new `id`; other shot ids are addressing keys, not editable fields. Respect
+character references, scene indexes, earlier-shot continuity, unique ids and
+complete shot ordering. Realizer validates every proposal against the current
+project before returning a preview.
+
+The Agent must not invent media or edit generated/server-owned state. Forbidden
+fields include `id` (except inside `add_shots`), `attempts`, `selected_attempt`,
+`status`, `stale`, `plan_stale`, `state_revision`, `scene_plan_stale`, `chat`,
+`revision`, `created_at`, `updated_at`, `active_job`, `last_job`, `master`,
+`continuity_warning`, `clip`, `contact_sheet`, `technical`, `technical_pass`,
+`review`, `accepted`, `error`, `first_frame`, `last_frame`, `reference_*`,
+`effective_continuity`, `first_frame_source` and `first_frame_attempt`. Do not
+output arbitrary filesystem paths. Only the editable fields shown above are
+allowed.
 
 ## `plan_shot` output shape
 
@@ -917,6 +990,62 @@ class AgentDirector:
                 )
                 prompt = self._message(payload, use_skills=True)
         raise AgentError(f"plan_scene failed: {self._warning(last_exc)}") from last_exc
+
+    async def edit_project(
+        self,
+        project: dict[str, Any],
+        message: str,
+        history: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Return a reply and bounded, unapplied whole-project edit proposal."""
+        payload = {
+            "task": "edit_project",
+            "project": project,
+            "message": message,
+            "history": history,
+        }
+        prompt = self._message(payload, use_skills=False)
+        last_exc: BaseException | None = None
+        for attempt in range(2):
+            try:
+                content = await self.runtime.run(
+                    prompt, timeout=self.settings.agent_timeout
+                )
+                text = content.strip()
+                if text.startswith("```"):
+                    text = text.split("```", 2)[1]
+                    if text.startswith("json"):
+                        text = text[4:]
+                start, end = text.find("{"), text.rfind("}")
+                if start == -1 or end == -1:
+                    raise ValueError("no JSON object in edit_project reply")
+                data = loads_json_object(text[start : end + 1])
+                if set(data) != {"reply", "changes"}:
+                    raise ValueError(
+                        "edit_project reply must contain exactly reply and changes"
+                    )
+                reply = data["reply"]
+                raw_changes = data["changes"]
+                if not isinstance(reply, str):
+                    raise ValueError("edit_project reply must be a string")
+                if not isinstance(raw_changes, dict):
+                    raise ValueError("edit_project changes must be an object")
+                changes = ProjectChanges.model_validate(raw_changes)
+                return {
+                    "reply": reply,
+                    "changes": changes.model_dump(mode="json", exclude_unset=True),
+                }
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 1:
+                    break
+                payload["correction"] = (
+                    "The previous reply was not a valid edit_project result: "
+                    f"{self._warning(exc)}. Return only one JSON object with exactly "
+                    "reply (string) and changes (a valid ProjectChanges object)."
+                )
+                prompt = self._message(payload, use_skills=False)
+        raise AgentError(f"edit_project failed: {self._warning(last_exc)}") from last_exc
 
     async def review_shot(
         self,

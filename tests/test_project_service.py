@@ -40,6 +40,9 @@ class FakeDirector:
         self.review = ShotReview(accepted=True, score=92, issues=[])
         self.review_error: Exception | None = None
         self.review_calls: list[dict] = []
+        self.edit_result: dict = {"reply": "No changes needed.", "changes": {}}
+        self.edit_error: Exception | None = None
+        self.edit_calls: list[tuple[dict, str, list[dict]]] = []
 
     async def plan_scene(self, script, *, constraints=None):
         self.scene_calls.append((script, constraints))
@@ -75,6 +78,12 @@ class FakeDirector:
         if self.review_error is not None:
             raise self.review_error
         return self.review
+
+    async def edit_project(self, project, message, history):
+        self.edit_calls.append((project, message, history))
+        if self.edit_error is not None:
+            raise self.edit_error
+        return self.edit_result
 
 
 class FakeH3:
@@ -1886,5 +1895,197 @@ def test_interrupted_remix_recovery_preserves_complete_report(tmp_path):
         listing = taskboard.list_tasks(store.data_dir, tmp_path)
         assert listing["errors"] == []
         assert [task["id"] for task in listing["tasks"]] == [planned.id]
+
+    asyncio.run(scenario())
+
+
+def test_chat_returns_preview_without_applying_and_uses_sanitized_snapshot(tmp_path):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        attempt = make_attempt(planned, "shot_1", 1)
+        attempt.accepted = True
+        planned.shots[0].attempts = [attempt]
+        planned.shots[0].selected_attempt = 1
+        planned.shots[0].status = "accepted"
+        store.save(planned)
+        before = store.load(project.id).model_dump()
+        director.edit_result = {
+            "reply": "Prepared a new title and design.",
+            "changes": {
+                "title": "Agent title",
+                "shots": {"shot_1": {"shot_design": "wide shot"}},
+            },
+        }
+
+        result = await service.chat(project.id, "Rename it and widen the first shot")
+
+        assert set(result) == {"reply", "changes", "diff", "base_revision"}
+        assert result == {
+            "reply": "Prepared a new title and design.",
+            "changes": {
+                "title": "Agent title",
+                "shots": {"shot_1": {"shot_design": "wide shot"}},
+            },
+            "diff": [
+                {"path": "title", "before": "Film", "after": "Agent title"},
+                {
+                    "path": "shots.shot_1.shot_design",
+                    "before": "close-up",
+                    "after": "wide shot",
+                },
+            ],
+            "base_revision": before["revision"],
+        }
+        snapshot, message, history = director.edit_calls[0]
+        assert message == "Rename it and widen the first shot"
+        assert history == []
+        assert set(snapshot) == {"title", "script", "scene_plan", "shots"}
+        assert snapshot["title"] == "Film"
+        assert snapshot["script"] == "Screenplay"
+        assert snapshot["scene_plan"]["characters"][0]["id"] == "wang"
+        shot_snapshot = snapshot["shots"][0]
+        assert shot_snapshot["id"] == "shot_1"
+        assert shot_snapshot["shot_design"] == "close-up"
+        assert shot_snapshot["plan"] == {
+            "prompt": "prompt: read the letter",
+            "mode": "t2v",
+            "duration": 6,
+            "ratio": "16:9",
+            "resolution": "768P",
+            "hard_cut": True,
+            "rationale": "fake rationale",
+        }
+        for forbidden in (
+            "attempts",
+            "selected_attempt",
+            "status",
+            "state_revision",
+            "plan_stale",
+            "stale",
+            "continuity_warning",
+        ):
+            assert forbidden not in shot_snapshot
+        assert "attempt-01.mp4" not in json.dumps(snapshot)
+
+        saved = store.load(project.id)
+        assert saved.revision == before["revision"]
+        assert saved.title == "Film"
+        assert saved.shots[0].shot_design == "close-up"
+        assert saved.shots[0].attempts[0].clip == "shots/shot_1/attempt-01.mp4"
+        assert saved.shots[0].selected_attempt == 1
+        assert saved.status == before["status"]
+        assert saved.model_dump(exclude={"chat", "updated_at"}) == {
+            key: value
+            for key, value in before.items()
+            if key not in {"chat", "updated_at"}
+        }
+        assert [(item.role, item.content) for item in saved.chat] == [
+            ("user", "Rename it and widen the first shot"),
+            ("assistant", "Prepared a new title and design."),
+        ]
+        assert saved.updated_at >= before["updated_at"]
+
+    asyncio.run(scenario())
+
+
+def test_chat_passes_stored_history_and_returns_empty_diff_for_questions(tmp_path):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+
+        first = await service.chat(project.id, "What is the title?")
+        director.edit_result = {"reply": "It is Film.", "changes": {}}
+        second = await service.chat(project.id, "Which title did I create?")
+
+        assert first["diff"] == []
+        assert second == {
+            "reply": "It is Film.",
+            "changes": {},
+            "diff": [],
+            "base_revision": 0,
+        }
+        history = director.edit_calls[1][2]
+        assert [(item["role"], item["content"]) for item in history] == [
+            ("user", "What is the title?"),
+            ("assistant", "No changes needed."),
+        ]
+        assert all(isinstance(item["at"], float) for item in history)
+        saved = store.load(project.id)
+        assert saved.revision == 0
+        assert len(saved.chat) == 4
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"shots": {"shot_1": {"status": "accepted", "attempts": []}}},
+        {"shots": {"shot_1": {"characters": ["unknown_character"]}}},
+    ],
+)
+def test_chat_and_manual_changes_share_validation_without_mutation(tmp_path, changes):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        before = store.load(project.id).model_dump()
+        director.edit_result = {"reply": "Invalid proposal", "changes": changes}
+
+        with pytest.raises(ProjectValidationError):
+            await service.chat(project.id, "Make this invalid edit")
+        assert store.load(project.id).model_dump() == before
+
+        with pytest.raises(ProjectValidationError):
+            service.apply_changes(project.id, changes, before["revision"])
+        assert store.load(project.id).model_dump() == before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "agent_result",
+    [
+        None,
+        {"reply": "Missing changes"},
+        {"reply": 42, "changes": {}},
+        {"reply": "Extra state", "changes": {}, "status": "accepted"},
+    ],
+)
+def test_chat_rejects_malformed_director_results_without_mutation(
+    tmp_path, agent_result
+):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        before = store.load(project.id).model_dump()
+        director.edit_result = agent_result
+
+        with pytest.raises(ProjectValidationError, match="edit_project"):
+            await service.chat(project.id, "Hello")
+
+        assert store.load(project.id).model_dump() == before
+
+    asyncio.run(scenario())
+
+
+def test_chat_rejects_active_job_without_calling_director(tmp_path):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        project.active_job = ProjectJob(
+            id="active-chat-test", kind="plan_scene", status="running"
+        )
+        store.save(project)
+        before = store.load(project.id).model_dump()
+
+        with pytest.raises(ProjectConflict, match="active job"):
+            await service.chat(project.id, "Edit while busy")
+
+        assert director.edit_calls == []
+        assert store.load(project.id).model_dump() == before
 
     asyncio.run(scenario())

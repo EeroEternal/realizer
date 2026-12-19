@@ -461,3 +461,118 @@ def test_agent_review_shot_passes_video_path_without_attachments(tmp_path: Path)
     assert '"technical"' in prompt
     assert '"video_path"' in prompt
     assert str(clip.resolve()) in prompt
+
+
+def test_agent_edit_project_parses_bounded_changes_and_context():
+    changes = {
+        "title": "New title",
+        "shots": {"shot_1": {"plan": {"prompt": "A revised video prompt"}}},
+    }
+    runtime = ScriptedRuntime(
+        [json.dumps({"reply": "I prepared the edits.", "changes": changes})]
+    )
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        runtime=runtime,
+    )
+    project = {
+        "title": "Old title",
+        "script": "A screenplay",
+        "scene_plan": None,
+        "shots": [{"id": "shot_1", "beat": "A beat", "plan": None}],
+    }
+    history = [{"role": "user", "content": "Earlier question", "at": 1.0}]
+
+    result = asyncio.run(
+        director.edit_project(project, "Rename it and revise the prompt", history)
+    )
+
+    assert result == {"reply": "I prepared the edits.", "changes": changes}
+    prompt = runtime.calls[0][0]
+    payload = json.loads(prompt[prompt.index("{") :])
+    assert payload["task"] == "edit_project"
+    assert payload["project"] == project
+    assert payload["message"] == "Rename it and revise the prompt"
+    assert payload["history"] == history
+
+
+def test_agent_edit_project_returns_empty_changes_for_questions():
+    runtime = ScriptedRuntime(
+        [json.dumps({"reply": "There are three shots.", "changes": {}})]
+    )
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        runtime=runtime,
+    )
+
+    result = asyncio.run(
+        director.edit_project({"title": "Film", "shots": []}, "How many shots?", [])
+    )
+
+    assert result == {"reply": "There are three shots.", "changes": {}}
+
+
+def test_agent_edit_project_retries_malformed_output():
+    runtime = ScriptedRuntime(
+        [
+            "not json",
+            json.dumps({"reply": "Corrected", "changes": {"script": "New script"}}),
+        ]
+    )
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        runtime=runtime,
+    )
+
+    result = asyncio.run(director.edit_project({}, "Replace the script", []))
+
+    assert result == {"reply": "Corrected", "changes": {"script": "New script"}}
+    assert len(runtime.calls) == 2
+    correction_prompt = runtime.calls[1][0]
+    correction = json.loads(correction_prompt[correction_prompt.index("{") :])
+    assert "correction" in correction
+    assert "edit_project" in correction["correction"]
+
+
+def test_agent_edit_project_rejects_forbidden_changes_after_retry():
+    forbidden = {
+        "reply": "Invalid",
+        "changes": {"shots": {"shot_1": {"status": "accepted", "attempts": []}}},
+    }
+    runtime = ScriptedRuntime([json.dumps(forbidden), json.dumps(forbidden)])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        runtime=runtime,
+    )
+
+    with pytest.raises(AgentError, match="edit_project failed"):
+        asyncio.run(director.edit_project({}, "Accept this shot", []))
+
+    assert len(runtime.calls) == 2
+
+
+def test_agent_edit_project_system_prompt_documents_schema_and_forbidden_fields():
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+    )
+
+    prompt = director.system_prompt
+    for expected in (
+        "edit_project",
+        "ProjectChanges",
+        "add_shots",
+        "remove_shots",
+        "shot_order",
+        "attempts",
+        "selected_attempt",
+        "status",
+        "revision",
+        "active_job",
+        "master",
+        "chat",
+        "effective_continuity",
+        "first_frame_source",
+        "first_frame_attempt",
+    ):
+        assert expected in prompt
