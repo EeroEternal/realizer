@@ -57,6 +57,7 @@ from .world import ShotPlan, WorldState
 log = logging.getLogger(__name__)
 
 _CONTINUITY_WARNING = "No previous accepted frame; treated as a hard cut."
+_CHAT_HISTORY_LIMIT = 20
 _H3_GENERATION_LOCK = asyncio.Lock()
 
 
@@ -140,7 +141,10 @@ class ProjectService:
             project = self.store.load(project_id)
             self._ensure_no_active_job(project)
             base_revision = project.revision
-            history = [item.model_dump(mode="json") for item in project.chat]
+            history = [
+                item.model_dump(mode="json")
+                for item in project.chat[-_CHAT_HISTORY_LIMIT:]
+            ]
             result = await self._get_director().edit_project(
                 self._chat_snapshot(project), message, history
             )

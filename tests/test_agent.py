@@ -20,6 +20,7 @@ from realizer.agent import (
 )
 from realizer.config import Settings
 from realizer.director import parse_decision
+from realizer.projects import ProjectChanges
 from realizer.session import Store
 from realizer.world import Shot, ShotPlan, WorldState
 
@@ -551,19 +552,72 @@ def test_agent_edit_project_rejects_forbidden_changes_after_retry():
     assert len(runtime.calls) == 2
 
 
-def test_agent_edit_project_system_prompt_documents_schema_and_forbidden_fields():
+def test_agent_edit_project_system_prompt_schema_matches_project_changes():
     director = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
     )
 
-    prompt = director.system_prompt
-    for expected in (
-        "edit_project",
-        "ProjectChanges",
-        "add_shots",
-        "remove_shots",
-        "shot_order",
+    section = director.system_prompt.split("## `edit_project` output shape", 1)[1].split(
+        "## `plan_shot` output shape", 1
+    )[0]
+    example, _ = json.JSONDecoder().raw_decode(section[section.index("{") :])
+    changes = example["changes"]
+    validated = ProjectChanges.model_validate(changes)
+
+    character = changes["scene_plan"]["characters"][0]
+    assert isinstance(character, dict)
+    assert set(character) == {
+        "id",
+        "name",
+        "gender",
+        "age",
+        "appearance",
+        "costume",
+        "notes",
+    }
+    scene = changes["scene_plan"]["scenes"][0]
+    assert isinstance(scene, dict)
+    assert set(scene) == {
+        "heading",
+        "location",
+        "time_of_day",
+        "weather",
+        "style",
+        "objects",
+    }
+
+    shot_fields = {
+        "scene_index",
+        "beat",
+        "characters",
+        "duration",
+        "dialogue",
+        "screen_text",
+        "shot_design",
+        "prompt_brief",
+        "continuity",
+        "from_shot",
+        "allow_static",
+        "plan",
+        "storyboard_prompt",
+    }
+    assert set(changes["shots"]["shot_id"]) == shot_fields
+    new_shot = changes["add_shots"][0]
+    assert isinstance(new_shot, dict)
+    assert set(new_shot) == shot_fields | {"id"}
+    for required in ("id", "scene_index", "beat", "duration", "continuity"):
+        assert new_shot[required] is not None
+    assert validated.add_shots[0].id == "new_shot"
+
+    prose = " ".join(section.split())
+    assert "each character object requires `id`" in prose
+    assert (
+        "Required `NewShot` fields: `id`, `scene_index`, `beat`, `duration`, "
+        "`continuity`." in prose
+    )
+    assert "`id` is forbidden at project level and inside `shots` update values" in prose
+    for forbidden in (
         "attempts",
         "selected_attempt",
         "status",
@@ -575,4 +629,4 @@ def test_agent_edit_project_system_prompt_documents_schema_and_forbidden_fields(
         "first_frame_source",
         "first_frame_attempt",
     ):
-        assert expected in prompt
+        assert forbidden in section

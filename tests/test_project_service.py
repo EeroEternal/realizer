@@ -9,6 +9,7 @@ import pytest
 
 import realizer.project_service as project_service_module
 from realizer import taskboard
+from realizer.agent import AgentDirector
 from realizer.config import Settings
 from realizer.h3 import TaskInfo
 from realizer.project_service import ProjectService
@@ -2087,5 +2088,164 @@ def test_chat_rejects_active_job_without_calling_director(tmp_path):
 
         assert director.edit_calls == []
         assert store.load(project.id).model_dump() == before
+
+    asyncio.run(scenario())
+
+
+def test_chat_whole_project_edit_project_integration_validates_all_operations(tmp_path):
+    class EditRuntime:
+        name = "edit-runtime"
+
+        def __init__(self, response):
+            self.response = response
+            self.prompts = []
+
+        def install(self, skill_names):
+            self.skill_names = list(skill_names)
+
+        async def run(self, prompt, *, files=(), timeout=300.0):
+            assert files == ()
+            self.prompts.append(prompt)
+            return self.response
+
+    async def scenario():
+        service, store, _ = make_service(tmp_path)
+        project = service.create_project("Film", "Original screenplay")
+        planned = await service.plan_scene(project.id)
+        before = store.load(project.id).model_dump()
+        changes = {
+            "title": "Revised film",
+            "script": "Revised screenplay",
+            "scene_plan": {
+                "characters": [
+                    {
+                        "id": "wang",
+                        "name": "Wang",
+                        "gender": "female",
+                        "age": "30",
+                        "appearance": "short hair and a red coat",
+                        "costume": "red coat",
+                        "notes": "determined",
+                    },
+                    {
+                        "id": "li",
+                        "name": "Li",
+                        "gender": "male",
+                        "age": "32",
+                        "appearance": "dark jacket",
+                        "costume": "dark jacket",
+                        "notes": "new arrival",
+                    },
+                ],
+                "scenes": [
+                    {
+                        "heading": "ROOM - DAWN",
+                        "location": "Room",
+                        "time_of_day": "dawn",
+                        "weather": "clear",
+                        "style": "naturalistic",
+                        "objects": ["desk", "phone"],
+                    }
+                ],
+            },
+            "shots": {"shot_2": {"characters": ["wang", "li"]}},
+            "add_shots": [
+                {
+                    "id": "shot_4",
+                    "scene_index": 0,
+                    "beat": "Li enters",
+                    "characters": ["li"],
+                    "duration": 5,
+                    "dialogue": [],
+                    "screen_text": [],
+                    "shot_design": "wide entrance shot",
+                    "prompt_brief": "Li enters the room",
+                    "continuity": "hard_cut",
+                    "from_shot": None,
+                    "allow_static": False,
+                    "plan": {
+                        "prompt": "Li enters through the door",
+                        "mode": "t2v",
+                        "duration": 5,
+                        "ratio": "16:9",
+                        "resolution": "768P",
+                        "hard_cut": True,
+                        "rationale": "introduce Li",
+                    },
+                    "storyboard_prompt": "Wide shot as Li enters",
+                }
+            ],
+            "remove_shots": ["shot_3"],
+            "shot_order": ["shot_4", "shot_1", "shot_2"],
+        }
+        runtime = EditRuntime(
+            json.dumps({"reply": "Whole-project proposal", "changes": changes})
+        )
+        service.director = AgentDirector(service.settings, runtime=runtime)
+
+        result = await service.chat(project.id, "Revise the cast, scene and shot list")
+
+        assert result["reply"] == "Whole-project proposal"
+        assert result["changes"] == changes
+        assert result["base_revision"] == planned.revision
+        paths = {entry["path"] for entry in result["diff"]}
+        assert {
+            "title",
+            "script",
+            "scene_plan.characters",
+            "scene_plan.scenes",
+            "shots.shot_2.characters",
+            "shots.shot_3",
+            "shots.shot_4",
+            "shot_order",
+        } <= paths
+        order = next(entry for entry in result["diff"] if entry["path"] == "shot_order")
+        assert order == {
+            "path": "shot_order",
+            "before": ["shot_1", "shot_2", "shot_3"],
+            "after": ["shot_4", "shot_1", "shot_2"],
+        }
+        payload = json.loads(runtime.prompts[0])
+        assert payload["task"] == "edit_project"
+        assert payload["history"] == []
+
+        saved = store.load(project.id)
+        assert saved.revision == planned.revision
+        assert saved.title == "Film"
+        assert saved.script == "Original screenplay"
+        assert [shot.id for shot in saved.shots] == ["shot_1", "shot_2", "shot_3"]
+        assert saved.model_dump(exclude={"chat", "updated_at"}) == {
+            key: value
+            for key, value in before.items()
+            if key not in {"chat", "updated_at"}
+        }
+        assert len(saved.chat) == 2
+
+    asyncio.run(scenario())
+
+
+def test_chat_sends_only_twenty_most_recent_messages(tmp_path):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        for index in range(12):
+            await service.chat(project.id, f"question {index}")
+
+        await service.chat(project.id, "current question")
+
+        history = director.edit_calls[-1][2]
+        assert len(history) == 20
+        assert [(item["role"], item["content"]) for item in history[:2]] == [
+            ("user", "question 2"),
+            ("assistant", "No changes needed."),
+        ]
+        assert history[-2]["content"] == "question 11"
+        assert history[-1]["role"] == "assistant"
+        contents = {item["content"] for item in history}
+        assert "question 0" not in contents
+        assert "question 1" not in contents
+        assert "current question" not in contents
+        assert len(store.load(project.id).chat) == 26
+        assert store.load(project.id).revision == 0
 
     asyncio.run(scenario())

@@ -257,25 +257,44 @@ Markdown code fence:
     "scene_plan": {
       "title": "optional scene-plan title",
       "logline": "optional logline",
-      "characters": ["optional FULL character replacement list"],
-      "scenes": ["optional FULL scene metadata replacement list"]
+      "characters": [
+        {
+          "id": "wang_miao",
+          "name": "王邈",
+          "gender": "female",
+          "age": "around 30",
+          "appearance": "...",
+          "costume": "...",
+          "notes": "..."
+        }
+      ],
+      "scenes": [
+        {
+          "heading": "出租屋·夜",
+          "location": "出租屋",
+          "time_of_day": "night",
+          "weather": "rain",
+          "style": "写实都市剧情",
+          "objects": ["笔记本电脑"]
+        }
+      ]
     },
     "shots": {
       "shot_id": {
         "scene_index": 0,
         "beat": "...",
-        "characters": ["character_id"],
+        "characters": ["wang_miao"],
         "duration": 8,
         "dialogue": ["..."],
         "screen_text": ["..."],
         "shot_design": "...",
         "prompt_brief": "...",
-        "continuity": "hard_cut|continue_previous|from_shot",
+        "continuity": "hard_cut",
         "from_shot": null,
         "allow_static": false,
         "plan": {
           "prompt": "...",
-          "mode": "t2v|i2v|r2v",
+          "mode": "t2v",
           "duration": 8,
           "ratio": "16:9",
           "resolution": "768P",
@@ -285,23 +304,55 @@ Markdown code fence:
         "storyboard_prompt": "..."
       }
     },
-    "add_shots": ["full new shot designs, each with a unique id and scene_index"],
-    "remove_shots": ["existing shot_id"],
-    "shot_order": ["every current shot id exactly once"]
+    "add_shots": [
+      {
+        "id": "new_shot",
+        "scene_index": 0,
+        "beat": "required new-shot beat",
+        "characters": ["wang_miao"],
+        "duration": 8,
+        "dialogue": [],
+        "screen_text": [],
+        "shot_design": "...",
+        "prompt_brief": "...",
+        "continuity": "hard_cut",
+        "from_shot": null,
+        "allow_static": false,
+        "plan": {
+          "prompt": "...",
+          "mode": "t2v",
+          "duration": 8,
+          "ratio": "16:9",
+          "resolution": "768P",
+          "hard_cut": true,
+          "rationale": "..."
+        },
+        "storyboard_prompt": "..."
+      }
+    ],
+    "remove_shots": ["old_shot"],
+    "shot_order": ["shot_id", "new_shot"]
   }
 }
 
-All `ProjectChanges` fields are optional; omitted fields stay unchanged. Shot
-updates are partial, while `scene_plan.characters` and `scene_plan.scenes` are
-full replacements. Use `{}` for `changes` when the user asks a question or no
-edit is needed. `add_shots` entries use the same fields as shot updates plus a
-new `id`; other shot ids are addressing keys, not editable fields. Respect
-character references, scene indexes, earlier-shot continuity, unique ids and
-complete shot ordering. Realizer validates every proposal against the current
-project before returning a preview.
+All top-level `ProjectChanges` fields are optional; omitted fields stay unchanged.
+Shot updates are partial, while `scene_plan.characters` and `scene_plan.scenes`
+are full replacements. When replacing characters, each character object requires
+`id` and uses the `PlanCharacter` fields shown above. Each scene replacement uses
+the `ProjectScene` fields shown above. Use `{}` for `changes` when the user asks
+a question or no edit is needed.
+
+`add_shots` entries are full `NewShot` objects, not partial shot updates.
+Required `NewShot` fields: `id`, `scene_index`, `beat`, `duration`, `continuity`.
+Their remaining fields are the optional shot fields shown above. Keys of `shots`
+address existing shots and are not editable fields. `id` is forbidden at project
+level and inside `shots` update values; it is required in each character object
+and each `add_shots` object. Respect character references, scene indexes,
+earlier-shot continuity, unique ids and complete shot ordering. Realizer
+validates every proposal against the current project before returning a preview.
 
 The Agent must not invent media or edit generated/server-owned state. Forbidden
-fields include `id` (except inside `add_shots`), `attempts`, `selected_attempt`,
+fields include `attempts`, `selected_attempt`,
 `status`, `stale`, `plan_stale`, `state_revision`, `scene_plan_stale`, `chat`,
 `revision`, `created_at`, `updated_at`, `active_job`, `last_job`, `master`,
 `continuity_warning`, `clip`, `contact_sheet`, `technical`, `technical_pass`,
