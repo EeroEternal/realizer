@@ -83,6 +83,11 @@ class ProjectService:
         base_revision: int,
     ) -> Project:
         """Validate and save an optimistic-concurrency-checked project edit."""
+        # Direct planning methods use the same per-project lock as persistent jobs.
+        # Reject while either path holds it; otherwise a synchronous edit could be
+        # overwritten when the planner saves the older in-memory document.
+        if self._lock(project_id).locked():
+            raise ProjectConflict(f"project {project_id} has an active job")
         project = self.store.load(project_id)
         self._ensure_no_active_job(project)
         if base_revision != project.revision:
@@ -100,11 +105,7 @@ class ProjectService:
         if candidate.revision == project.revision:
             return project
 
-        if project.status == "complete":
-            # Archive the still-complete persisted snapshot before changing its
-            # status. ProjectStore then removes the active task-center artifacts.
-            self.store.archive(project_id, "edit completed project")
-            candidate.master = None
+        self._archive_completed(project, candidate, "edit completed project")
         candidate.updated_at = time.time()
         self.store.save(candidate)
         return candidate
@@ -190,40 +191,45 @@ class ProjectService:
 
             try:
                 result = await operation(project)
-            except Exception as exc:
-                latest = self.store.load(project_id)
-                running = latest.active_job
-                if running is None or running.id != job_id:
-                    return
-                finished = running.model_copy(
+                active = result.active_job
+                if active is None or active.id != job_id:
+                    raise ProjectConflict(f"job {job_id} lost its active project state")
+                finished = active.model_copy(
                     update={
-                        "status": "failed",
+                        "status": "succeeded",
                         "finished_at": time.time(),
-                        "error": str(exc),
+                        "error": None,
                     }
                 )
-                latest.active_job = None
-                latest.last_job = finished
-                latest.revision += 1
-                latest.updated_at = finished.finished_at
-                self.store.save(latest)
-                return
+                result.active_job = None
+                result.last_job = finished
+                result.revision += 1
+                result.updated_at = finished.finished_at
+                self.store.save(result)
+            except Exception as exc:
+                # A terminal-success write can fail before os.replace. Reload the
+                # persisted running job and make one atomic failure-write attempt.
+                self._record_job_failure(project_id, job_id, exc)
 
-            active = result.active_job
-            if active is None or active.id != job_id:
-                raise ProjectConflict(f"job {job_id} lost its active project state")
-            finished = active.model_copy(
-                update={
-                    "status": "succeeded",
-                    "finished_at": time.time(),
-                    "error": None,
-                }
-            )
-            result.active_job = None
-            result.last_job = finished
-            result.revision += 1
-            result.updated_at = finished.finished_at
-            self.store.save(result)
+    def _record_job_failure(
+        self, project_id: str, job_id: str, exc: Exception
+    ) -> None:
+        latest = self.store.load(project_id)
+        running = latest.active_job
+        if running is None or running.id != job_id:
+            return
+        finished = running.model_copy(
+            update={
+                "status": "failed",
+                "finished_at": time.time(),
+                "error": str(exc),
+            }
+        )
+        latest.active_job = None
+        latest.last_job = finished
+        latest.revision += 1
+        latest.updated_at = finished.finished_at
+        self.store.save(latest)
 
     def _recover_interrupted_jobs(self) -> None:
         """Fail persisted unfinished jobs left by a previous server process."""
@@ -244,6 +250,16 @@ class ProjectService:
             project.revision += 1
             project.updated_at = finished_at
             self.store.save(project)
+
+    def _archive_completed(
+        self, persisted: Project, candidate: Project, reason: str
+    ) -> None:
+        """Archive a complete snapshot before any validated replacement is saved."""
+        if persisted.status != "complete":
+            return
+        self.store.archive(persisted.id, reason)
+        candidate.status = "scene_ready"
+        candidate.master = None
 
     @staticmethod
     def _ensure_no_active_job(project: Project) -> None:
@@ -420,6 +436,7 @@ class ProjectService:
             shot_context,
             first_frame,
         )
+        self._archive_completed(project, project, "replan completed shot")
         shot.plan = ShotPromptPlan(
             prompt=current_plan.prompt,
             mode=current_plan.mode,
@@ -435,12 +452,34 @@ class ProjectService:
             ),
         )
         shot.storyboard_prompt = decision.storyboard_prompt or current_plan.prompt
+        shot.continuity_warning = continuity_note
         shot.state_revision += 1
         shot.selected_attempt = None
         shot.stale = bool(shot.attempts)
         shot.plan_stale = False
         shot.status = "planned"
+        self._invalidate_frame_dependents(project, {shot.id})
         return project
+
+    @staticmethod
+    def _invalidate_frame_dependents(project: Project, source_ids: set[str]) -> None:
+        """Invalidate recorded frame users recursively after their source changes."""
+        invalidated = set(source_ids)
+        pending = list(source_ids)
+        while pending:
+            source_id = pending.pop()
+            for dependent in project.shots:
+                if dependent.id in invalidated or dependent.plan is None:
+                    continue
+                if dependent.plan.first_frame_source != source_id:
+                    continue
+                dependent.state_revision += 1
+                dependent.selected_attempt = None
+                dependent.status = "needs_plan"
+                dependent.plan_stale = True
+                dependent.stale = True
+                invalidated.add(dependent.id)
+                pending.append(dependent.id)
 
     @staticmethod
     def _find_shot(project: Project, shot_id: str) -> tuple[int, ProjectShot]:

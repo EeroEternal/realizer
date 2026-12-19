@@ -96,6 +96,7 @@ class ProjectShot(BaseModel):
     allow_static: bool = False
     plan: ShotPromptPlan | None = None
     storyboard_prompt: str | None = None
+    continuity_warning: str | None = None
     attempts: list[ProjectAttempt] = Field(default_factory=list)
     selected_attempt: int | None = None
     status: str = "needs_plan"
