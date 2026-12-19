@@ -436,10 +436,12 @@ async function pollProjectJob(generation) {
       jobStatus.replaceChildren(makeElement(
         "p",
         "",
-        `任务状态刷新失败：${error instanceof Error ? error.message : "未知错误"} 请点击“刷新”继续查看。`,
+        `任务状态刷新失败：${error instanceof Error ? error.message : "未知错误"} 将继续刷新状态；不会自动重试任务。`,
       ));
     }
-    stopJobPolling();
+    if (isJobActive()) {
+      pollTimer = window.setTimeout(() => { void pollProjectJob(generation); }, 2000);
+    }
     return;
   }
   if (!project || generation !== pollGeneration) return;
@@ -492,6 +494,12 @@ function renderWorkspaceShell(projectId) {
   jobStatus.setAttribute("aria-atomic", "true");
   jobStatus.append(makeElement("p", "", "正在读取任务状态…"));
 
+  const actionStatus = makeElement("p", "form-status workspace-action-status");
+  actionStatus.id = "script-status";
+  actionStatus.setAttribute("role", "status");
+  actionStatus.setAttribute("aria-live", "polite");
+  actionStatus.setAttribute("aria-atomic", "true");
+
   const layout = makeElement("div", "workspace-layout");
   const main = makeElement("div", "workspace-main");
   const tabs = makeElement("div", "studio-tabs");
@@ -529,7 +537,7 @@ function renderWorkspaceShell(projectId) {
     makeElement("p", "agent-placeholder", "Agent 对话、修改预览与确认应用将在后续阶段提供；当前不会自动修改项目。"),
   );
   layout.append(main, agent);
-  section.append(back, header, jobStatus, layout);
+  section.append(back, header, jobStatus, actionStatus, layout);
   app.replaceChildren(section);
   renderWorkspaceFromUrl();
 }
@@ -711,11 +719,7 @@ function renderScriptTab(panel) {
   const plan = makeButton("生成分镜", "button", () => { void startPlanScene(); });
   plan.id = "plan-scene";
   primaryActions.append(save, plan);
-  const status = makeElement("p", "form-status");
-  status.id = "script-status";
-  status.setAttribute("role", "status");
-  status.setAttribute("aria-live", "polite");
-  actions.append(primaryActions, status);
+  actions.append(primaryActions);
   form.append(titleField, scriptField, warnings, actions);
 
   const summary = makeElement("section", "summary-section");
@@ -751,6 +755,7 @@ function updateEditorControls() {
   const scriptInput = document.getElementById("project-script");
   const save = document.getElementById("script-save");
   const headerSave = document.getElementById("workspace-save");
+  const refresh = document.getElementById("workspace-refresh");
   const plan = document.getElementById("plan-scene");
   const busy = saving || planning;
   const script = scriptInput ? scriptInput.value : draftScript;
@@ -761,6 +766,7 @@ function updateEditorControls() {
   if (scriptInput) scriptInput.disabled = active || busy;
   if (save) save.disabled = active || busy || !scriptDirty;
   if (headerSave) headerSave.disabled = active || busy || !scriptDirty || activeTab !== "script";
+  if (refresh) refresh.disabled = busy;
   if (plan) {
     plan.textContent = hasPlan ? "重新生成分镜" : "生成分镜";
     plan.disabled = active || busy || scriptDirty || !script.trim();
@@ -906,15 +912,21 @@ async function saveScript() {
     draftTitle = asText(currentProject.title, "");
     draftScript = asText(currentProject.script, "");
     scriptDirty = false;
-    if (titleInput) titleInput.value = draftTitle;
-    if (scriptInput) scriptInput.value = draftScript;
+    const currentTitleInput = document.getElementById("project-title");
+    const currentScriptInput = document.getElementById("project-script");
+    if (currentTitleInput) currentTitleInput.value = draftTitle;
+    if (currentScriptInput) currentScriptInput.value = draftScript;
     updateWorkspaceHeader();
     renderScriptWarnings();
     renderPlanSummaries();
-    setFormStatus(status, `已保存 · 修订 r${currentProject.revision}`, "success");
+    setFormStatus(
+      document.getElementById("script-status"),
+      `已保存 · 修订 r${currentProject.revision}`,
+      "success",
+    );
     announce("剧本修改已保存。");
   } catch (error) {
-    showProjectError(error, status);
+    showProjectError(error, document.getElementById("script-status"));
   } finally {
     saving = false;
     updateEditorControls();
@@ -964,11 +976,15 @@ async function startPlanScene() {
     }
     currentProject.active_job = job;
     updateWorkspaceHeader();
-    setFormStatus(status, "分镜任务已提交；请等待任务完成，不要重复提交。", "success");
-    announce("分镜任务已提交。每 2 秒刷新一次状态。 ");
+    setFormStatus(
+      document.getElementById("script-status"),
+      "分镜任务已提交；请等待任务完成，不要重复提交。",
+      "success",
+    );
+    announce("分镜任务已提交。每 2 秒刷新一次状态。");
     startJobPolling();
   } catch (error) {
-    showProjectError(error, status);
+    showProjectError(error, document.getElementById("script-status"));
   } finally {
     planning = false;
     updateEditorControls();
@@ -989,6 +1005,7 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
     const project = projectFromPayload(payload);
     currentProject = project;
     if (!preserveEditor) {
+      setFormStatus(document.getElementById("script-status"), "");
       scriptDirty = false;
       draftTitle = asText(project.title, "");
       draftScript = asText(project.script, "");
@@ -1022,7 +1039,9 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
     }
     return null;
   } finally {
-    if (refresh && generation === detailRequestGeneration) refresh.disabled = false;
+    if (refresh && generation === detailRequestGeneration) {
+      refresh.disabled = saving || planning;
+    }
   }
 }
 

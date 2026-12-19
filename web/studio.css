@@ -577,6 +577,10 @@ textarea:focus-visible,
   color: #8f9baa;
 }
 
+.workspace-action-status {
+  margin: -6px 0 18px;
+}
+
 .workspace-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(240px, 300px);

@@ -202,3 +202,18 @@ def test_studio_javascript_has_valid_syntax():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_studio_javascript_behavioral_regressions():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available")
+
+    result = subprocess.run(
+        [node, "--test", str(ROOT / "tests" / "web_studio_behavior.test.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
