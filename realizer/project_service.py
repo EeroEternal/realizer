@@ -245,6 +245,8 @@ class ProjectService:
                 result.revision += 1
                 result.updated_at = finished.finished_at
                 self.store.save(result)
+                if finished.kind == "mix":
+                    self.store.write_report(result)
             except Exception as exc:
                 # A terminal-success write can fail before os.replace. Reload the
                 # persisted running job and make one atomic failure-write attempt.
@@ -257,10 +259,6 @@ class ProjectService:
         running = latest.active_job
         if running is None or running.id != job_id:
             return
-        if running.kind == "mix":
-            # _mix writes the derived report before terminal job finalization.
-            # Never leave a complete task-center entry behind a failed mix job.
-            (self.store.project_dir(project_id) / "report.json").unlink(missing_ok=True)
         finished = running.model_copy(
             update={
                 "status": "failed",
@@ -281,6 +279,13 @@ class ProjectService:
             job = project.active_job
             if job is None or job.status not in {"queued", "running"}:
                 continue
+            if job.kind == "mix" and project.status != "complete":
+                # Older mixes could publish before the terminal project save.
+                # A crash in that window must not leave a false complete entry;
+                # an already-complete re-mix instead retains its prior report.
+                (self.store.project_dir(project.id) / "report.json").unlink(
+                    missing_ok=True
+                )
             finished_at = time.time()
             project.last_job = job.model_copy(
                 update={
@@ -726,13 +731,8 @@ class ProjectService:
             result = await self._mix(project)
             result.revision += 1
             result.updated_at = time.time()
-            try:
-                self.store.save(result)
-            except Exception:
-                (self.store.project_dir(project_id) / "report.json").unlink(
-                    missing_ok=True
-                )
-                raise
+            self.store.save(result)
+            self.store.write_report(result)
             return result
 
     def _validate_mix(self, project: Project) -> None:
@@ -795,7 +795,6 @@ class ProjectService:
         )
         project.status = "complete"
         project.updated_at = time.time()
-        self.store.write_report(project)
         return project
 
     # ----------------------------------------------------------------- accept

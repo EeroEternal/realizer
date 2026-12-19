@@ -1763,3 +1763,128 @@ def test_direct_mix_save_failure_withdraws_task_center_report(tmp_path, monkeypa
         assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
 
     asyncio.run(scenario())
+
+
+def test_failed_direct_remix_preserves_prior_task_center_report(tmp_path, monkeypatch):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        completed = await service.mix(planned.id)
+        directory = store.project_dir(planned.id)
+        prior_report = (directory / "report.json").read_bytes()
+        original_save = store.save
+
+        def fail_remix_save(saved: Project):
+            if saved.status == "complete" and saved.revision > completed.revision:
+                raise OSError("simulated re-mix save failure")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_remix_save)
+        with pytest.raises(OSError, match="simulated re-mix save failure"):
+            await service.mix(planned.id)
+
+        assert store.load(planned.id).model_dump() == completed.model_dump()
+        assert (directory / "report.json").read_bytes() == prior_report
+        listing = taskboard.list_tasks(store.data_dir, tmp_path)
+        assert listing["errors"] == []
+        assert [task["id"] for task in listing["tasks"]] == [planned.id]
+
+    asyncio.run(scenario())
+
+
+def test_failed_queued_remix_preserves_prior_task_center_report(tmp_path, monkeypatch):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        first = service.start_mix(planned.id)
+        first_finished = await service.wait_for_job(planned.id, timeout=1)
+        assert first_finished.status == "succeeded"
+        completed = store.load(planned.id)
+        directory = store.project_dir(planned.id)
+        prior_report = (directory / "report.json").read_bytes()
+        original_save = store.save
+
+        def fail_second_terminal_save(saved: Project):
+            if (
+                saved.active_job is None
+                and saved.last_job is not None
+                and saved.last_job.kind == "mix"
+                and saved.last_job.status == "succeeded"
+                and saved.last_job.id != first.id
+            ):
+                raise OSError("simulated queued re-mix save failure")
+            original_save(saved)
+
+        monkeypatch.setattr(store, "save", fail_second_terminal_save)
+        second = service.start_mix(planned.id)
+        finished = await service.wait_for_job(planned.id, timeout=1)
+
+        assert second.id != first.id
+        assert finished.status == "failed"
+        assert finished.error == "simulated queued re-mix save failure"
+        saved = store.load(planned.id)
+        assert saved.status == "complete"
+        assert saved.master == completed.master
+        assert (directory / "report.json").read_bytes() == prior_report
+        listing = taskboard.list_tasks(store.data_dir, tmp_path)
+        assert listing["errors"] == []
+        assert [task["id"] for task in listing["tasks"]] == [planned.id]
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_mix_recovery_withdraws_noncomplete_report(tmp_path):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        planned.active_job = ProjectJob(
+            id="interrupted-mix", kind="mix", status="running"
+        )
+        store.save(planned)
+        directory = store.project_dir(planned.id)
+        (directory / "master.mp4").write_bytes(b"interrupted master")
+        (directory / "master.jpg").write_bytes(b"interrupted image")
+        published = planned.model_copy(deep=True)
+        published.status = "complete"
+        published.master = ProjectMaster(
+            clip="master.mp4", contact_sheet="master.jpg", technical={"passed": True}
+        )
+        store.write_report(published)
+        assert len(taskboard.list_tasks(store.data_dir, tmp_path)["tasks"]) == 1
+
+        restarted, _, _, _ = make_generation_service(tmp_path)
+
+        saved = restarted.get_project(planned.id)
+        assert saved.active_job is None
+        assert saved.last_job.id == "interrupted-mix"
+        assert saved.last_job.status == "failed"
+        assert saved.last_job.error == "interrupted by server restart"
+        assert saved.status == "scene_ready"
+        assert not (directory / "report.json").exists()
+        assert taskboard.list_tasks(store.data_dir, tmp_path)["tasks"] == []
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_remix_recovery_preserves_complete_report(tmp_path):
+    async def scenario():
+        service, store, planned, _ = await make_mix_ready_project(tmp_path)
+        await service.mix(planned.id)
+        completed = store.load(planned.id)
+        completed.active_job = ProjectJob(
+            id="interrupted-remix", kind="mix", status="running"
+        )
+        store.save(completed)
+        directory = store.project_dir(planned.id)
+        prior_report = (directory / "report.json").read_bytes()
+
+        restarted, _, _, _ = make_generation_service(tmp_path)
+
+        saved = restarted.get_project(planned.id)
+        assert saved.active_job is None
+        assert saved.last_job.id == "interrupted-remix"
+        assert saved.last_job.status == "failed"
+        assert saved.status == "complete"
+        assert (directory / "report.json").read_bytes() == prior_report
+        listing = taskboard.list_tasks(store.data_dir, tmp_path)
+        assert listing["errors"] == []
+        assert [task["id"] for task in listing["tasks"]] == [planned.id]
+
+    asyncio.run(scenario())
