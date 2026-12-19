@@ -337,6 +337,48 @@ def test_production_styles_cover_media_attempts_and_responsive_actions():
         assert selector in css
 
 
+def test_master_tab_summarizes_acceptance_and_starts_an_explicit_mix_job():
+    js = read_web("studio.js")
+
+    for symbol in (
+        "renderMasterTab",
+        "updateMasterControls",
+        "startMix",
+        "master-shot-summary",
+        "master-player",
+        "master-report-link",
+        "mix-project",
+    ):
+        assert symbol in js
+    assert "合成成片" in js
+    assert "/mix" in js
+    assert "poster_url" in js
+    assert "selected_attempt" in js
+    assert "state_revision" in js
+    assert "/tasks/${encodeURIComponent(" in js
+
+
+def test_master_styles_cover_summary_player_and_report():
+    css = read_web("studio.css")
+
+    for selector in (
+        ".master-summary",
+        ".master-shot-summary",
+        ".master-player",
+        ".master-actions",
+        ".master-report",
+    ):
+        assert selector in css
+
+
+def test_existing_index_links_to_studio(client: TestClient):
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert 'href="/studio"' in response.text
+    assert "Studio" in response.text
+
+
 def test_studio_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

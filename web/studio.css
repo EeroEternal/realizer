@@ -1242,6 +1242,105 @@ select.text-input:disabled {
   margin-top: 14px;
 }
 
+.master-stage {
+  min-width: 0;
+}
+
+.master-heading {
+  margin-bottom: 18px;
+}
+
+.master-summary,
+.master-output,
+.master-report {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid #2d3743;
+  border-radius: 10px;
+  background: #14171c;
+}
+
+.master-output,
+.master-report {
+  margin-top: 20px;
+}
+
+.master-summary h3,
+.master-output h3,
+.master-report h3 {
+  margin: 0;
+  color: #dfe4ea;
+}
+
+.master-shot-summary {
+  display: grid;
+  gap: 10px;
+  margin: 16px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.master-shot-item {
+  min-width: 0;
+  padding: 13px 14px;
+  border: 1px solid #28303a;
+  border-radius: 8px;
+  background: #101318;
+}
+
+.master-shot-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.master-shot-title {
+  min-width: 0;
+  color: #dfe4ea;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.master-shot-item p {
+  margin: 8px 0 0;
+}
+
+.master-actions {
+  margin-top: 18px;
+}
+
+.master-actions .button {
+  flex: 0 1 auto;
+}
+
+.master-player,
+.master-poster {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 14px;
+  border: 1px solid #2b3541;
+  border-radius: 8px;
+  background: #080a0d;
+}
+
+.master-player {
+  aspect-ratio: 16 / 9;
+}
+
+.master-poster {
+  max-height: 720px;
+  object-fit: contain;
+}
+
+.master-report .button {
+  display: inline-flex;
+  margin-top: 6px;
+  text-decoration: none;
+}
+
 @media (max-width: 1050px) {
   .list-layout,
   .workspace-layout {
@@ -1294,6 +1393,9 @@ select.text-input:disabled {
   .script-editor,
   .shot-card,
   .production-card,
+  .master-summary,
+  .master-output,
+  .master-report,
   .panel,
   .new-project-panel,
   .agent-panel {
@@ -1330,6 +1432,15 @@ select.text-input:disabled {
   }
 
   .production-actions .button {
+    width: 100%;
+  }
+
+  .master-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .master-actions .button {
     width: 100%;
   }
 

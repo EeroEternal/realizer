@@ -351,6 +351,66 @@ function makeProductionProject() {
   return { ...project, shots: [first, second, third] };
 }
 
+function acceptedMasterShot(id, overrides = {}) {
+  const attempt = productionAttempt({
+    accepted: true,
+    clip_url: `/api/projects/project-1/media/shots/${id}/attempt-01.mp4`,
+    contact_sheet_url: `/api/projects/project-1/media/shots/${id}/attempt-01.jpg`,
+  });
+  return {
+    id,
+    scene_index: 0,
+    beat: `Beat for ${id}`,
+    characters: ["wang_miao"],
+    duration: 6,
+    dialogue: [],
+    screen_text: [],
+    shot_design: `Design for ${id}`,
+    prompt_brief: `Brief for ${id}`,
+    continuity: "hard_cut",
+    from_shot: null,
+    allow_static: false,
+    plan: productionPlan(),
+    storyboard_prompt: `Storyboard for ${id}`,
+    continuity_warning: null,
+    attempts: [attempt],
+    selected_attempt: 1,
+    status: "accepted",
+    state_revision: 1,
+    plan_stale: false,
+    stale: false,
+    ...overrides,
+  };
+}
+
+function makeReadyMasterProject() {
+  const project = makeShotProject();
+  return {
+    ...project,
+    status: "scene_ready",
+    shots: [
+      acceptedMasterShot("shot_1", { beat: "Night <script>alert('x')</script>" }),
+      acceptedMasterShot("shot_2"),
+    ],
+    master: null,
+  };
+}
+
+function makeCompletedMasterProject() {
+  return {
+    ...makeReadyMasterProject(),
+    status: "complete",
+    revision: 4,
+    master: {
+      url: "/api/projects/project-1/media/master.mp4",
+      poster_url: "/api/projects/project-1/media/master.jpg",
+      technical: { passed: true, video_duration_s: 12 },
+      created_at: 180,
+    },
+    last_job: { id: "job-mix-1", kind: "mix", shot_id: null, status: "succeeded" },
+  };
+}
+
 async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
@@ -1278,4 +1338,82 @@ test("technical failure and replacing a dependent first frame cannot bypass conf
   const accepts = requests.filter((entry) => entry.path.endsWith("/shots/shot_1/accept"));
   assert.equal(accepts.length, 1);
   assert.deepEqual(JSON.parse(accepts[0].options.body), { attempt: 2, override_review: false });
+});
+
+test("master renders accepted shots, safe player poster, and a read-only task report link", async () => {
+  const harness = await makeWorkspace({
+    project: makeCompletedMasterProject(),
+    url: "http://realizer.test/studio/project-1?tab=master",
+  });
+  const { app } = harness;
+
+  assert.match(byId(app, "master-shot-summary").textContent, /2 \/ 2/);
+  assert.match(byId(app, "master-shot-shot_1").textContent, /Night <script>alert\('x'\)<\/script>/);
+  assert.match(byId(app, "master-shot-shot_1").textContent, /第 1 次/);
+  const player = byId(app, "master-player");
+  assert.equal(player.tagName, "VIDEO");
+  assert.equal(player.controls, true);
+  assert.equal(player.src, "http://realizer.test/api/projects/project-1/media/master.mp4");
+  assert.equal(player.poster, "http://realizer.test/api/projects/project-1/media/master.jpg");
+  const report = byId(app, "master-report-link");
+  assert.equal(report.href, "/tasks/project-1");
+  assert.match(report.textContent, /报告/);
+  assert.match(byId(app, "master-report").textContent, /只读/);
+  assert.equal(byId(app, "mix-project").disabled, false);
+  assert.match(byId(app, "mix-project").textContent, /重新合成成片/);
+});
+
+test("master refuses mix until every shot has a current accepted selected attempt", async () => {
+  const project = makeReadyMasterProject();
+  project.shots[1] = acceptedMasterShot("shot_2", {
+    attempts: [],
+    selected_attempt: null,
+    status: "reviewed",
+  });
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=master",
+  });
+  const { app, context, requests } = harness;
+
+  assert.match(byId(app, "master-shot-summary").textContent, /1 \/ 2/);
+  assert.equal(byId(app, "mix-project").disabled, true);
+  assert.equal(byId(app, "master-report-link"), null);
+  await context.startMix();
+  assert.equal(requests.some((entry) => entry.path.endsWith("/mix")), false);
+  assert.match(byId(app, "script-status").textContent, /当前已接受/);
+});
+
+test("mix is click-triggered and polling reveals the master without generation or acceptance", async () => {
+  const project = makeReadyMasterProject();
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=master",
+  });
+  const { app, requests, timers } = harness;
+  assert.equal(requests.some((entry) => entry.path.endsWith("/mix")), false);
+
+  harness.setFetch(async () => jsonResponse({
+    job: { id: "job-mix-1", kind: "mix", shot_id: null, status: "queued" },
+  }));
+  byId(app, "mix-project").dispatch("click");
+  await settle();
+
+  const mixes = requests.filter((entry) => entry.path.endsWith("/mix"));
+  assert.equal(mixes.length, 1);
+  assert.equal(mixes[0].options.method, "POST");
+  assert.equal(timers.size, 1);
+  assert.equal(byId(app, "mix-project").disabled, true);
+  assert.equal(byId(app, "chat-input").disabled, true);
+
+  harness.setFetch(async () => jsonResponse({ project: makeCompletedMasterProject() }));
+  await harness.runNextTimer();
+
+  assert.equal(timers.size, 0);
+  assert.ok(byId(app, "master-player"));
+  assert.ok(byId(app, "master-report-link"));
+  assert.equal(byId(app, "mix-project").disabled, false);
+  assert.equal(requests.filter((entry) => entry.path.endsWith("/mix")).length, 1);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/generate")), false);
+  assert.equal(requests.some((entry) => entry.path.endsWith("/accept")), false);
 });

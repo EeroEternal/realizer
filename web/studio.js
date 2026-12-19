@@ -44,6 +44,7 @@ let planningShotId = "";
 let savingProductionShotId = "";
 let generatingShotId = "";
 let acceptingAttemptKey = "";
+let mixing = false;
 let chatSending = false;
 let chatApplying = false;
 let pendingChat = null;
@@ -431,7 +432,7 @@ function isJobActive(project = currentProject) {
 function isWorkspaceBusy() {
   return saving || planning || Boolean(savingShotId) || Boolean(planningShotId)
     || Boolean(savingProductionShotId) || Boolean(generatingShotId)
-    || Boolean(acceptingAttemptKey) || chatSending || chatApplying;
+    || Boolean(acceptingAttemptKey) || mixing || chatSending || chatApplying;
 }
 
 function jobKindLabel(kind) {
@@ -638,6 +639,8 @@ function renderActivePanel() {
     renderShotsTab(panel);
   } else if (activeTab === "production") {
     renderProductionTab(panel);
+  } else if (activeTab === "master") {
+    renderMasterTab(panel);
   } else {
     renderPlaceholder(panel, activeTab);
   }
@@ -815,6 +818,7 @@ function updateEditorControls() {
   }
   updateShotControls();
   updateProductionControls();
+  updateMasterControls();
   updateChatControls();
 }
 
@@ -2297,6 +2301,238 @@ async function acceptAttempt(shotId, attemptNo, forceReviewOverride = false) {
   }
 }
 
+function currentAcceptedAttempt(shot) {
+  if (!shot || shot.selected_attempt === null || shot.selected_attempt === undefined) return null;
+  const attempts = Array.isArray(shot.attempts) ? shot.attempts : [];
+  return attempts.find((attempt) => (
+    Number(record(attempt)?.attempt) === Number(shot.selected_attempt)
+    && record(attempt)?.accepted === true
+    && Number(attempt.state_revision) === Number(shot.state_revision)
+  )) || null;
+}
+
+function masterShotProblem(shot) {
+  if (!record(shot.plan)) return "需要当前提示词";
+  if (shot.plan_stale) return "提示词已过期，请重新规划";
+  if (shot.stale) return "结果已过期，请接受当前版本";
+  if (!currentAcceptedAttempt(shot)) return "尚未接受当前生成版本";
+  return "";
+}
+
+function getMasterReadiness() {
+  const shots = currentProject && Array.isArray(currentProject.shots)
+    ? currentProject.shots.filter((shot) => record(shot)?.id)
+    : [];
+  const acceptedCount = shots.filter((shot) => currentAcceptedAttempt(shot)).length;
+  const pending = shots.filter((shot) => masterShotProblem(shot));
+  return {
+    shots,
+    acceptedCount,
+    ready: shots.length > 0 && pending.length === 0,
+    pending,
+  };
+}
+
+function hasUnsavedProjectEdits() {
+  return scriptDirty || hasDirtyShots() || hasDirtyProduction();
+}
+
+function renderMasterTab(panel) {
+  const readiness = getMasterReadiness();
+  const container = makeElement("div", "master-stage");
+  const heading = makeElement("div", "shots-heading master-heading");
+  heading.append(makeElement("h3", "", "成片"));
+  container.append(heading);
+
+  const summary = makeElement("section", "master-summary");
+  summary.id = "master-shot-summary";
+  summary.setAttribute("aria-labelledby", "master-summary-title");
+  const summaryHeading = makeElement("div", "summary-header");
+  const summaryTitle = makeElement("h3", "", "已接受镜头");
+  summaryTitle.id = "master-summary-title";
+  summaryHeading.append(
+    summaryTitle,
+    makeElement("span", "summary-count", `${readiness.acceptedCount} / ${readiness.shots.length} 已接受`),
+  );
+  summary.append(
+    summaryHeading,
+    makeElement(
+      "p",
+      "panel-description",
+      "合成只使用每个镜头当前已接受的版本。请逐镜检查并手动接受；系统不会自动接受或重拍。",
+    ),
+  );
+  const list = makeElement("ul", "master-shot-summary");
+  if (readiness.shots.length === 0) {
+    list.append(makeElement("li", "empty-summary", "暂无镜头。请先在剧本页生成分镜。"));
+  }
+  for (const shot of readiness.shots) {
+    const accepted = currentAcceptedAttempt(shot);
+    const problem = masterShotProblem(shot);
+    const item = makeElement("li", "master-shot-item");
+    item.id = `master-shot-${shot.id}`;
+    const itemHeading = makeElement("div", "master-shot-heading");
+    itemHeading.append(
+      makeElement("strong", "master-shot-title", `${shot.id} · ${asText(shot.beat, "未命名镜头")}`),
+      makeElement(
+        "span",
+        `status-badge ${problem ? "is-warning" : "is-success"}`,
+        accepted && !problem ? `已接受 · 第 ${asText(accepted.attempt)} 次` : "待完成",
+      ),
+    );
+    item.append(itemHeading);
+    item.append(makeElement(
+      "p",
+      problem ? "inline-warning" : "field-hint",
+      problem || `当前版本已接受，时长 ${asText(record(shot.plan)?.duration, shot.duration)} 秒，可用于合成。`,
+    ));
+    list.append(item);
+  }
+  summary.append(list);
+  const readinessText = readiness.ready
+    ? "所有镜头均已就绪，可以手动合成或重新合成成片。"
+    : (readiness.shots.length === 0
+      ? "至少需要一个镜头才能合成。"
+      : `还有 ${readiness.pending.length} 个镜头未满足合成条件。`);
+  summary.append(makeElement("p", readiness.ready ? "field-hint" : "inline-warning", readinessText));
+  container.append(summary);
+
+  const actions = makeElement("div", "form-actions master-actions");
+  const mixButton = makeButton(
+    record(currentProject.master) ? "重新合成成片" : "合成成片",
+    "button button--primary",
+    () => { void startMix(); },
+  );
+  mixButton.id = "mix-project";
+  actions.append(mixButton);
+  container.append(
+    actions,
+    makeElement("p", "field-hint", "点击后只提交一个 mix 任务，并每 2 秒刷新状态；不会触发生成、接受或自动重试。"),
+  );
+
+  const master = record(currentProject.master);
+  if (master) {
+    const output = makeElement("section", "master-output");
+    output.setAttribute("aria-labelledby", "master-output-title");
+    const outputTitle = makeElement("h3", "", "当前成片");
+    outputTitle.id = "master-output-title";
+    output.append(outputTitle);
+    const clipUrl = sameOriginMediaUrl(master.url);
+    const posterUrl = sameOriginMediaUrl(master.poster_url);
+    if (clipUrl) {
+      const player = makeElement("video", "master-player");
+      player.id = "master-player";
+      player.controls = true;
+      player.playsInline = true;
+      player.setAttribute("playsinline", "");
+      player.preload = "metadata";
+      player.src = clipUrl;
+      if (posterUrl) player.poster = posterUrl;
+      player.setAttribute("aria-label", `${asText(currentProject.title, currentProject.id)} 成片`);
+      output.append(player);
+    } else if (posterUrl) {
+      const poster = makeElement("img", "master-poster");
+      poster.src = posterUrl;
+      poster.alt = `${asText(currentProject.title, currentProject.id)} 成片海报`;
+      poster.loading = "lazy";
+      output.append(poster, makeElement("p", "inline-warning", "成片视频地址不可用；请检查媒体文件或重新合成。"));
+    } else {
+      output.append(makeElement("p", "inline-warning", "成片媒体地址不可用；请检查媒体文件或重新合成。"));
+    }
+    output.append(makeElement("p", "field-hint", `成片生成时间：${formatDate(master.created_at)}`));
+    const technical = makeElement("details", "technical-details");
+    technical.append(
+      makeElement("summary", "", "成片技术检查"),
+      makeElement("pre", "", formatDiffValue(master.technical)),
+    );
+    output.append(technical);
+    container.append(output);
+  } else {
+    container.append(makeState("尚未合成", "接受全部镜头后，点击“合成成片”生成视频、海报与任务中心报告。", "empty"));
+  }
+
+  if (currentProject.status === "complete") {
+    const report = makeElement("section", "master-report");
+    report.id = "master-report";
+    const reportLink = makeElement("a", "button button--secondary", "在任务中心查看报告 →");
+    reportLink.id = "master-report-link";
+    reportLink.href = `/tasks/${encodeURIComponent(currentProjectId)}`;
+    report.append(
+      makeElement("h3", "", "完成记录"),
+      makeElement("p", "panel-description", "合成已写入兼容 report.json。任务中心是只读历史视图；继续编辑请留在 Studio。"),
+      reportLink,
+    );
+    container.append(report);
+  }
+
+  panel.replaceChildren(container);
+  updateMasterControls();
+}
+
+function updateMasterControls() {
+  const button = document.getElementById("mix-project");
+  if (!button || !currentProject) return;
+  const readiness = getMasterReadiness();
+  const active = isJobActive();
+  const busy = isWorkspaceBusy();
+  const unsaved = hasUnsavedProjectEdits();
+  button.disabled = active || busy || unsaved || !readiness.ready;
+  button.title = active
+    ? "项目任务运行中，请等待完成。"
+    : (busy
+      ? "正在提交操作，请稍候。"
+      : (unsaved
+        ? "请先保存剧本、镜头设计和制作提示词。"
+        : (!readiness.ready
+          ? "每个镜头都需要当前提示词和当前已接受版本，且结果不能过期。"
+          : "手动启动一次成片合成任务；不会自动生成、接受或重拍。")));
+}
+
+async function startMix() {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (hasUnsavedProjectEdits()) {
+    setFormStatus(status, "请先保存剧本、镜头设计和制作提示词，再合成成片。", "error");
+    return;
+  }
+  const readiness = getMasterReadiness();
+  if (!readiness.ready) {
+    setFormStatus(status, "合成需要至少一个镜头，并且每个镜头都有当前提示词和当前已接受版本，结果未过期。", "error");
+    updateMasterControls();
+    return;
+  }
+
+  const projectId = currentProjectId;
+  mixing = true;
+  setFormStatus(status, "正在提交成片合成任务…");
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}/mix`, {
+      method: "POST",
+    });
+    if (projectId !== currentProjectId) return;
+    const body = record(payload);
+    const job = body ? record(body.job) : null;
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("成片合成任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(
+      document.getElementById("script-status"),
+      "成片合成任务已提交；请等待任务完成，不要重复提交。不会自动生成、接受或重拍镜头。",
+      "success",
+    );
+    announce("成片合成任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    mixing = false;
+    updateEditorControls();
+  }
+}
+
 function showProjectError(error, statusElement) {
   const message = error instanceof Error ? error.message : "未知错误";
   setFormStatus(statusElement, `操作失败：${message}`, "error");
@@ -2457,6 +2693,7 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
       }
       if (activeTab === "shots") renderShotsTab(tabPanels.get("shots"));
       if (activeTab === "production") renderProductionTab(tabPanels.get("production"));
+      if (activeTab === "master") renderMasterTab(tabPanels.get("master"));
       updateWorkspaceHeader();
       renderScriptWarnings();
       renderPlanSummaries();
@@ -2509,6 +2746,7 @@ async function openWorkspace(projectId) {
   savingProductionShotId = "";
   generatingShotId = "";
   acceptingAttemptKey = "";
+  mixing = false;
   chatSending = false;
   chatApplying = false;
   pendingChat = null;
