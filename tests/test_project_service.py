@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
 
 import pytest
@@ -396,6 +397,37 @@ def test_job_finalization_save_failure_is_retried_as_failed(tmp_path, monkeypatc
         saved = service.get_project(project.id)
         assert saved.active_job is None
         assert saved.last_job == finished
+
+    asyncio.run(scenario())
+
+
+def test_job_failure_redacts_paths_and_logs_raw_details(
+    tmp_path, monkeypatch, caplog
+):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Film", "A screenplay")
+        executable = "/usr/local/bin/ffprobe"
+        temporary = "/var/tmp/realizer-abc123.mp4"
+
+        async def fail_scene(*args, **kwargs):
+            raise RuntimeError(
+                f"Command '['{executable}', '-i', '{temporary}']' failed"
+            )
+
+        monkeypatch.setattr(director, "plan_scene", fail_scene)
+        with caplog.at_level(logging.ERROR, logger="realizer.project_service"):
+            service.start_plan_scene(project.id)
+            finished = await service.wait_for_job(project.id, timeout=1)
+
+        assert finished.status == "failed"
+        assert executable not in finished.error
+        assert temporary not in finished.error
+        assert "<path>" in finished.error
+        saved = service.get_project(project.id)
+        assert saved.last_job == finished
+        assert executable in caplog.text
+        assert temporary in caplog.text
 
     asyncio.run(scenario())
 
@@ -1091,7 +1123,7 @@ def test_start_generate_enforces_one_active_job_per_project(tmp_path):
         with pytest.raises(ProjectConflict, match="active job"):
             service.start_plan_scene(project.id)
         with pytest.raises(ProjectConflict, match="active job"):
-            service.accept(project.id, "shot_1")
+            await service.accept(project.id, "shot_1")
 
         h3.wait_release.set()
         finished = await service.wait_for_job(project.id, timeout=1)
@@ -1159,7 +1191,7 @@ def test_accept_current_attempt_sets_selection_status_and_last_frame(
         write_attempt_media(store, planned, attempt)
         service.store.save(planned)
 
-        result = service.accept(project.id, "shot_1")
+        result = await service.accept(project.id, "shot_1")
 
         shot = result.shots[0]
         assert result.revision == planned.revision + 1
@@ -1172,6 +1204,49 @@ def test_accept_current_attempt_sets_selection_status_and_last_frame(
         )
         assert selected_last.read_bytes() == b"selected last frame"
         assert service.get_project(project.id).model_dump() == result.model_dump()
+
+    asyncio.run(scenario())
+
+
+def test_accept_offloads_extraction_and_holds_the_project_lock(
+    tmp_path, monkeypatch, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project, _, _ = await make_replacement_project(service, store)
+        extract = project_service_module.extract_last_frame
+        started = threading.Event()
+        release = threading.Event()
+        seen: dict[str, threading.Thread] = {}
+
+        def blocking_extract(clip, out):
+            seen["thread"] = threading.current_thread()
+            started.set()
+            if not release.wait(timeout=2):
+                raise RuntimeError("test did not release extraction")
+            return extract(clip, out)
+
+        monkeypatch.setattr(
+            project_service_module, "extract_last_frame", blocking_extract
+        )
+        loop_thread = threading.current_thread()
+        task = asyncio.create_task(
+            service.accept(project.id, "shot_1", attempt=2)
+        )
+        try:
+            await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
+            assert seen["thread"] is not loop_thread
+
+            with pytest.raises(ProjectConflict, match="active job"):
+                await service.accept(project.id, "shot_1", attempt=2)
+            with pytest.raises(ProjectConflict, match="active job"):
+                service.start_plan_shot(project.id, "shot_1")
+        finally:
+            release.set()
+
+        result = await asyncio.wait_for(task, timeout=2)
+        assert result.shots[0].selected_attempt == 2
+        assert service.get_project(project.id).shots[0].selected_attempt == 2
 
     asyncio.run(scenario())
 
@@ -1197,9 +1272,9 @@ def test_accept_rejects_stale_and_technical_failed_attempts(
         before = service.get_project(project.id).model_dump()
 
         with pytest.raises(ProjectConflict, match="stale|current"):
-            service.accept(project.id, "shot_1", attempt=1)
+            await service.accept(project.id, "shot_1", attempt=1)
         with pytest.raises(ProjectConflict, match="technical"):
-            service.accept(project.id, "shot_1", attempt=2, override_review=True)
+            await service.accept(project.id, "shot_1", attempt=2, override_review=True)
 
         assert service.get_project(project.id).model_dump() == before
         assert not (
@@ -1236,10 +1311,10 @@ def test_accept_review_rejection_or_low_score_requires_override(
         service.store.save(planned)
 
         with pytest.raises(ProjectConflict, match="override_review"):
-            service.accept(project.id, "shot_1", attempt=1)
+            await service.accept(project.id, "shot_1", attempt=1)
         assert service.get_project(project.id).shots[0].selected_attempt is None
 
-        result = service.accept(
+        result = await service.accept(
             project.id, "shot_1", attempt=1, override_review=True
         )
         assert result.shots[0].selected_attempt == 1
@@ -1284,7 +1359,7 @@ def test_accept_different_upstream_attempt_recursively_invalidates_dependents(
         service.store.save(planned)
         old_revisions = {shot.id: shot.state_revision for shot in planned.shots}
 
-        result = service.accept(project.id, "shot_1", attempt=2)
+        result = await service.accept(project.id, "shot_1", attempt=2)
 
         assert result.shots[0].selected_attempt == 2
         assert result.shots[0].attempts[0].accepted is False
@@ -1299,7 +1374,7 @@ def test_accept_different_upstream_attempt_recursively_invalidates_dependents(
             assert dependent.stale is True
             assert dependent.attempts[0].state_revision == old_revisions[dependent.id]
 
-        again = service.accept(project.id, "shot_1", attempt=2)
+        again = await service.accept(project.id, "shot_1", attempt=2)
         assert [
             shot.state_revision for shot in again.shots
         ] == [shot.state_revision for shot in result.shots]
@@ -1347,7 +1422,7 @@ def test_accept_extraction_failure_preserves_selection_and_selected_frame(
             project_service_module, "extract_last_frame", fail_extraction
         )
         with pytest.raises(RuntimeError, match="frame decode failed"):
-            service.accept(project.id, "shot_1", attempt=2)
+            await service.accept(project.id, "shot_1", attempt=2)
 
         assert service.get_project(project.id).model_dump() == before
         assert selected_last.read_bytes() == b"old selected frame"
@@ -1372,7 +1447,7 @@ def test_accept_save_failure_preserves_selection_and_selected_frame(
 
         monkeypatch.setattr(store, "save", fail_replacement_save)
         with pytest.raises(OSError, match="project save failed"):
-            service.accept(project.id, "shot_1", attempt=2)
+            await service.accept(project.id, "shot_1", attempt=2)
 
         assert service.get_project(project.id).model_dump() == before
         assert selected_last.read_bytes() == b"old selected frame"
@@ -1403,6 +1478,31 @@ def test_direct_generate_review_failure_bumps_revision_and_retains_attempt(tmp_p
         assert attempt.technical_pass is True
         assert attempt.technical["passed"] is True
         assert "review offline" in attempt.error
+
+
+def test_direct_generate_redacts_absolute_paths_in_attempt_error(tmp_path):
+    async def scenario():
+        director = FakeDirector()
+        executable = "/opt/tools/ffprobe"
+        temporary = "/var/tmp/realizer-review-abc.mp4"
+        director.review_error = RuntimeError(
+            f"review failed at {executable} for {temporary}"
+        )
+        service, _, _, _ = make_generation_service(tmp_path, director=director)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        with pytest.raises(RuntimeError, match="review failed"):
+            await service.generate(project.id, "shot_1")
+
+        attempt = service.get_project(project.id).shots[0].attempts[0]
+        assert attempt.error is not None
+        assert executable not in attempt.error
+        assert temporary not in attempt.error
+        assert "<path>" in attempt.error
+
+    asyncio.run(scenario())
 
 
 async def make_mix_ready_project(tmp_path: Path):
@@ -1691,7 +1791,7 @@ def test_accept_after_completion_archives_and_withdraws_active_master(
         old_project_json = (directory / "project.json").read_bytes()
         old_report = (directory / "report.json").read_bytes()
 
-        result = service.accept(planned.id, "shot_1", attempt=2)
+        result = await service.accept(planned.id, "shot_1", attempt=2)
 
         assert result.status == "scene_ready"
         assert result.master is None

@@ -8,6 +8,7 @@ models.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Literal
 
@@ -31,6 +32,24 @@ class ProjectConflict(ProjectError):
 
 class ProjectValidationError(ProjectError):
     """Raised when a project operation has invalid input or state."""
+
+
+_QUOTED_ABSOLUTE_PATH = re.compile(r"""(['"])(?:[A-Za-z]:[\\/]|/)[^'"]*\1""")
+_FILE_URI = re.compile(
+    r"file:(?://)?(?:[A-Za-z]:[\\/]|/)[^\s'\"<>|,;]+", re.IGNORECASE
+)
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/)[^\s'\"<>|,;]+"
+)
+
+
+def redact_absolute_paths(value: str) -> str:
+    """Replace absolute filesystem paths so errors can be exposed to clients."""
+    if not isinstance(value, str) or not value:
+        return value
+    value = _QUOTED_ABSOLUTE_PATH.sub("<path>", value)
+    value = _FILE_URI.sub("<path>", value)
+    return _ABSOLUTE_PATH.sub("<path>", value)
 
 
 class ProjectScene(BaseModel):

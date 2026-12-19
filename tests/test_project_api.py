@@ -184,7 +184,7 @@ class FakeProjectService:
         self._record("start_mix", project_id)
         return ProjectJob(id="mix-job", kind="mix")
 
-    def accept(
+    async def accept(
         self,
         project_id: str,
         shot_id: str,
@@ -199,6 +199,7 @@ class FakeProjectService:
             attempt=attempt,
             override_review=override_review,
         )
+        await asyncio.sleep(0)
         return self.store.load(project_id)
 
 
@@ -323,13 +324,20 @@ def test_detail_scrubs_filesystem_paths_from_job_and_attempt_errors(
 ):
     project = make_project()
     directory = fake_service.store.project_dir(project.id)
+    executable = "/usr/local/bin/ffprobe"
+    temporary = "/var/tmp/realizer-abc123.mp4"
     project.last_job = ProjectJob(
         id="job-1",
         kind="generate",
         status="failed",
-        error=f"inspection failed: {directory}/shots/shot_1/attempt-01.mp4",
+        error=(
+            f"Command '['{executable}', '-i', '{directory}/shots/shot_1/"
+            f"attempt-01.mp4']' failed; temp output: {temporary}"
+        ),
     )
-    project.shots[0].attempts[0].error = f"missing {directory}/missing.mp4"
+    project.shots[0].attempts[0].error = (
+        f"inspection failed at {executable} for {temporary}"
+    )
     fake_service.store.save(project)
     write_project_media(fake_service.store, project)
 
@@ -338,8 +346,10 @@ def test_detail_scrubs_filesystem_paths_from_job_and_attempt_errors(
     assert response.status_code == 200
     detail = response.json()["project"]
     assert str(tmp_path) not in response.text
-    assert "<project>" in detail["last_job"]["error"]
-    assert "<project>" in detail["shots"][0]["attempts"][0]["error"]
+    assert executable not in response.text
+    assert temporary not in response.text
+    assert "<path>" in detail["last_job"]["error"]
+    assert "<path>" in detail["shots"][0]["attempts"][0]["error"]
 
 
 def test_detail_nulls_missing_media_urls(
@@ -528,6 +538,15 @@ def test_job_routes_start_work_and_return_the_job(
 
 
 @pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("start_plan_scene", "/api/projects/project-1/plan-scene"),
+        ("start_plan_shot", "/api/projects/project-1/shots/shot_1/plan"),
+        ("start_generate", "/api/projects/project-1/shots/shot_1/generate"),
+        ("start_mix", "/api/projects/project-1/mix"),
+    ],
+)
+@pytest.mark.parametrize(
     ("error", "status"),
     [
         (ProjectNotFound("project not found: missing"), 404),
@@ -538,12 +557,14 @@ def test_job_routes_start_work_and_return_the_job(
 def test_job_routes_map_project_errors(
     client: TestClient,
     fake_service: FakeProjectService,
+    method: str,
+    path: str,
     error: Exception,
     status: int,
 ):
-    fake_service.errors["start_plan_scene"] = error
+    fake_service.errors[method] = error
 
-    response = client.post("/api/projects/project-1/plan-scene")
+    response = client.post(path)
 
     assert response.status_code == status
     assert response.json()["detail"] == str(error)
@@ -671,3 +692,21 @@ def test_create_app_builds_a_default_project_service(tmp_path: Path):
     app = create_app(make_settings(tmp_path))
 
     assert isinstance(app.state.project_service, ProjectService)
+
+
+def test_existing_session_and_shot_routes_are_unchanged(client: TestClient):
+    created = client.post(
+        "/api/sessions", json={"location": "Room", "style": "noir"}
+    )
+    assert created.status_code == 200
+    session_id = created.json()["session"]["id"]
+    assert created.json()["shots"] == []
+
+    detail = client.get(f"/api/sessions/{session_id}")
+    assert detail.status_code == 200
+    assert detail.json()["session"]["id"] == session_id
+
+    assert client.get("/api/sessions/missing").status_code == 404
+    assert client.post("/api/shots/missing/retry").status_code == 404
+    assert client.get("/api/shots/missing/clip").status_code == 404
+    assert client.get("/api/shots/missing/frame").status_code == 404

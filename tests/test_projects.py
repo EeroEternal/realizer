@@ -15,6 +15,7 @@ from realizer.projects import (
     ShotPromptPlan,
     apply_changes,
     diff_changes,
+    redact_absolute_paths,
 )
 
 
@@ -778,3 +779,27 @@ def test_diff_changes_returns_only_editable_path_before_after_entries():
     assert project.title == "Test project"
     assert project.shots[0].plan is not None
     assert project.shots[0].plan.prompt == "shot_1 original prompt"
+
+
+def test_redact_absolute_paths_removes_unix_windows_quoted_and_file_paths():
+    message = (
+        "ffprobe '/usr/local/bin/ffprobe' failed for '/var/tmp/my clip.mp4'; "
+        "also C:\\Users\\me\\clip.mp4 and file:///tmp/secret.mp4"
+    )
+
+    redacted = redact_absolute_paths(message)
+
+    for path in (
+        "/usr/local/bin/ffprobe",
+        "/var/tmp/my clip.mp4",
+        "C:\\Users\\me\\clip.mp4",
+        "/tmp/secret.mp4",
+    ):
+        assert path not in redacted
+    assert "<path>" in redacted
+
+
+def test_redact_absolute_paths_leaves_urls_and_relative_fragments():
+    message = "see https://example.com/api/v1, 1/2, 2026/12/19, and/or"
+
+    assert redact_absolute_paths(message) == message

@@ -27,6 +27,7 @@ from .projects import (
     ProjectError,
     ProjectNotFound,
     ProjectValidationError,
+    redact_absolute_paths,
 )
 from .session import Engine, EngineError
 
@@ -143,18 +144,11 @@ def _clean_technical(value: Any) -> Any:
     return {key: item for key, item in value.items() if key not in _TECHNICAL_PATH_KEYS}
 
 
-def _clean_error(service: ProjectService, project_id: str, value: Any) -> Any:
+def _clean_error(value: Any) -> Any:
     """Keep failure messages useful without echoing absolute server paths."""
     if not isinstance(value, str) or not value:
         return value
-    for prefix, label in (
-        (str(service.store.project_dir(project_id)), "<project>"),
-        (str(service.store.data_dir), "<data>"),
-        (str(service.store.repo_root), "<repo>"),
-    ):
-        if prefix:
-            value = value.replace(prefix, label)
-    return value
+    return redact_absolute_paths(value)
 
 
 def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]:
@@ -165,7 +159,7 @@ def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]
     for job_key in ("active_job", "last_job"):
         job = payload.get(job_key)
         if isinstance(job, dict):
-            job["error"] = _clean_error(service, project.id, job.get("error"))
+            job["error"] = _clean_error(job.get("error"))
 
     for shot in payload["shots"]:
         selected = shot.get("selected_attempt")
@@ -179,9 +173,7 @@ def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]
                 service, project.id, recorded_sheet
             )
             attempt["technical"] = _clean_technical(attempt.get("technical"))
-            attempt["error"] = _clean_error(
-                service, project.id, attempt.get("error")
-            )
+            attempt["error"] = _clean_error(attempt.get("error"))
             if (
                 cover_url is None
                 and selected is not None
@@ -338,7 +330,7 @@ def create_app(
         attempt = body.attempt if body is not None else None
         override_review = body.override_review if body is not None else False
         try:
-            project = _projects().accept(
+            project = await _projects().accept(
                 project_id,
                 shot_id,
                 attempt=attempt,

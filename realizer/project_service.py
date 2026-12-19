@@ -49,6 +49,7 @@ from .projects import (
     ShotPromptPlan,
     apply_changes as apply_project_changes,
     diff_changes,
+    redact_absolute_paths,
 )
 from .scene import PlanShot
 from .studio import ShotQualityReport, inspect_clip
@@ -352,6 +353,7 @@ class ProjectService:
             except Exception as exc:
                 # A terminal-success write can fail before os.replace. Reload the
                 # persisted running job and make one atomic failure-write attempt.
+                log.exception("project %s job %s failed", project_id, job_id)
                 self._record_job_failure(project_id, job_id, exc)
 
     def _record_job_failure(
@@ -365,7 +367,7 @@ class ProjectService:
             update={
                 "status": "failed",
                 "finished_at": time.time(),
-                "error": str(exc),
+                "error": redact_absolute_paths(str(exc)),
             }
         )
         latest.active_job = None
@@ -744,7 +746,7 @@ class ProjectService:
             return project
         except Exception as exc:
             if attempt_record is not None:
-                attempt_record.error = str(exc)
+                attempt_record.error = redact_absolute_paths(str(exc))
             shot.status = "failed"
             project.updated_at = time.time()
             self.store.save(project)
@@ -901,7 +903,7 @@ class ProjectService:
 
     # ----------------------------------------------------------------- accept
 
-    def accept(
+    async def accept(
         self,
         project_id: str,
         shot_id: str,
@@ -909,75 +911,86 @@ class ProjectService:
         attempt: int | None = None,
         override_review: bool = False,
     ) -> Project:
-        if self._lock(project_id).locked():
+        lock = self._lock(project_id)
+        if lock.locked():
             raise ProjectConflict(f"project {project_id} has an active job")
-        project = self.store.load(project_id)
-        self._ensure_no_active_job(project)
-        _, shot = self._find_shot(project, shot_id)
-        if attempt is None:
-            if not shot.attempts:
-                raise ProjectNotFound(f"shot {shot_id} has no attempts")
-            attempt_no = shot.attempts[-1].attempt
-        else:
-            attempt_no = attempt
-        selected = next(
-            (item for item in shot.attempts if item.attempt == attempt_no), None
-        )
-        if selected is None:
-            raise ProjectNotFound(f"attempt not found for shot {shot_id}: {attempt_no}")
-        if selected.state_revision != shot.state_revision:
-            raise ProjectConflict(
-                f"attempt {attempt_no} is stale; generate against the current shot state"
+        async with lock:
+            project = self.store.load(project_id)
+            self._ensure_no_active_job(project)
+            _, shot = self._find_shot(project, shot_id)
+            if attempt is None:
+                if not shot.attempts:
+                    raise ProjectNotFound(f"shot {shot_id} has no attempts")
+                attempt_no = shot.attempts[-1].attempt
+            else:
+                attempt_no = attempt
+            selected = next(
+                (item for item in shot.attempts if item.attempt == attempt_no), None
             )
-        if not selected.technical_pass:
-            raise ProjectConflict(
-                f"attempt {attempt_no} failed the technical gate and cannot be accepted"
+            if selected is None:
+                raise ProjectNotFound(
+                    f"attempt not found for shot {shot_id}: {attempt_no}"
+                )
+            if selected.state_revision != shot.state_revision:
+                raise ProjectConflict(
+                    f"attempt {attempt_no} is stale; generate against the "
+                    "current shot state"
+                )
+            if not selected.technical_pass:
+                raise ProjectConflict(
+                    f"attempt {attempt_no} failed the technical gate and "
+                    "cannot be accepted"
+                )
+            review = selected.review
+            review_blocked = (
+                review.get("accepted") is not True
+                or float(review.get("score", 0.0)) < self.score_threshold
             )
-        review = selected.review
-        review_blocked = (
-            review.get("accepted") is not True
-            or float(review.get("score", 0.0)) < self.score_threshold
-        )
-        if review_blocked and not override_review:
-            raise ProjectConflict(
-                f"attempt {attempt_no} was rejected or scored below "
-                f"{self.score_threshold}; override_review=True is required"
-            )
+            if review_blocked and not override_review:
+                raise ProjectConflict(
+                    f"attempt {attempt_no} was rejected or scored below "
+                    f"{self.score_threshold}; override_review=True is required"
+                )
 
-        directory = self.store.project_dir(project.id)
-        recorded_clip = Path(selected.clip)
-        clip = recorded_clip if recorded_clip.is_absolute() else directory / recorded_clip
-        shot_dir = directory / "shots" / shot.id
-        selected_last = shot_dir / "selected-last.jpg"
-        temporary_frame = shot_dir / f"selected-last-{uuid.uuid4().hex}.tmp.jpg"
-        persisted = project.model_copy(deep=True)
-        previous_attempt = shot.selected_attempt
-        try:
-            # Never let a partial decode touch the frame used by the current selection.
-            extract_last_frame(clip, temporary_frame)
-            self._archive_completed(project, project, "accept after completion")
-            for item in shot.attempts:
-                item.accepted = item.attempt == selected.attempt
-            shot.selected_attempt = selected.attempt
-            shot.status = "accepted"
-            shot.stale = False
-            if previous_attempt != selected.attempt:
-                self._invalidate_frame_dependents(project, {shot.id})
-            project.revision += 1
-            project.updated_at = time.time()
-            # Save first: a metadata failure leaves the previous frame untouched.
-            self.store.save(project)
-        except Exception:
-            temporary_frame.unlink(missing_ok=True)
-            raise
-        try:
-            temporary_frame.replace(selected_last)
-        except Exception:
-            # The old frame is still in place; restore its matching metadata too.
-            temporary_frame.unlink(missing_ok=True)
-            self.store.save(persisted)
-            raise
-        return project
+            directory = self.store.project_dir(project.id)
+            recorded_clip = Path(selected.clip)
+            clip = (
+                recorded_clip
+                if recorded_clip.is_absolute()
+                else directory / recorded_clip
+            )
+            shot_dir = directory / "shots" / shot.id
+            selected_last = shot_dir / "selected-last.jpg"
+            temporary_frame = shot_dir / f"selected-last-{uuid.uuid4().hex}.tmp.jpg"
+            persisted = project.model_copy(deep=True)
+            previous_attempt = shot.selected_attempt
+            try:
+                # Never let a partial decode touch the frame used by the
+                # current selection; ffmpeg runs outside the event loop.
+                await asyncio.to_thread(extract_last_frame, clip, temporary_frame)
+                self._archive_completed(project, project, "accept after completion")
+                for item in shot.attempts:
+                    item.accepted = item.attempt == selected.attempt
+                shot.selected_attempt = selected.attempt
+                shot.status = "accepted"
+                shot.stale = False
+                if previous_attempt != selected.attempt:
+                    self._invalidate_frame_dependents(project, {shot.id})
+                project.revision += 1
+                project.updated_at = time.time()
+                # Save first: a metadata failure leaves the previous frame untouched.
+                self.store.save(project)
+            except Exception:
+                temporary_frame.unlink(missing_ok=True)
+                raise
+            try:
+                temporary_frame.replace(selected_last)
+            except Exception:
+                # The old frame is still in place; restore its matching metadata too.
+                temporary_frame.unlink(missing_ok=True)
+                self.store.save(persisted)
+                raise
+            return project
 
     @staticmethod
     def _invalidate_frame_dependents(project: Project, source_ids: set[str]) -> None:
