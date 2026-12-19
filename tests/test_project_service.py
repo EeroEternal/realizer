@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
+import realizer.project_service as project_service_module
 from realizer.config import Settings
+from realizer.h3 import TaskInfo
 from realizer.project_service import ProjectService
 from realizer.project_store import ProjectStore
 from realizer.projects import (
@@ -20,7 +22,8 @@ from realizer.projects import (
     ProjectNotFound,
     ProjectValidationError,
 )
-from realizer.scene import PlanCharacter, PlanScene, PlanShot, ScriptPlan
+from realizer.scene import PlanCharacter, PlanScene, PlanShot, ScriptPlan, ShotReview
+from realizer.studio import ShotQualityReport
 from realizer.world import DirectorDecision, ShotPlan
 
 
@@ -33,6 +36,9 @@ class FakeDirector:
         self.scene_release: asyncio.Event | None = None
         self.shot_started: asyncio.Event | None = None
         self.shot_release: asyncio.Event | None = None
+        self.review = ShotReview(accepted=True, score=92, issues=[])
+        self.review_error: Exception | None = None
+        self.review_calls: list[dict] = []
 
     async def plan_scene(self, script, *, constraints=None):
         self.scene_calls.append((script, constraints))
@@ -62,6 +68,50 @@ class FakeDirector:
             ),
             storyboard_prompt=f"storyboard: {intent}",
         )
+
+    async def review_shot(self, **kwargs):
+        self.review_calls.append(kwargs)
+        if self.review_error is not None:
+            raise self.review_error
+        return self.review
+
+
+class FakeH3:
+    def __init__(self, *, wait_error: Exception | None = None):
+        self.wait_error = wait_error
+        self.plans: list[ShotPlan] = []
+        self.seeds: list[int | None] = []
+        self.wait_calls = 0
+        self.active = 0
+        self.max_active = 0
+        self.wait_started: asyncio.Event | None = None
+        self.wait_release: asyncio.Event | None = None
+
+    async def create(self, plan: ShotPlan, *, seed: int | None = None):
+        self.plans.append(plan.model_copy(deep=True))
+        self.seeds.append(seed)
+        return f"fake-task-{len(self.plans)}"
+
+    async def wait(self, task_id: str):
+        self.wait_calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.wait_release is not None:
+                assert self.wait_started is not None
+                self.wait_started.set()
+                await self.wait_release.wait()
+            if self.wait_error is not None:
+                raise self.wait_error
+            return TaskInfo(id=task_id, status="succeeded", url=f"fake://{task_id}")
+        finally:
+            self.active -= 1
+
+    async def download(self, url: str, dest: str | Path):
+        path = Path(dest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fake generated video")
+        return path
 
 
 def make_script_plan(title: str = "Planned film") -> ScriptPlan:
@@ -134,6 +184,56 @@ def make_service(tmp_path: Path, director: FakeDirector | None = None):
     return service, store, service.director
 
 
+def fake_inspect(
+    clip_path: str | Path,
+    *,
+    name: str,
+    contact_sheet_out: str | Path | None = None,
+    **kwargs,
+):
+    del kwargs
+    contact_sheet = Path(contact_sheet_out) if contact_sheet_out else None
+    if contact_sheet is not None:
+        contact_sheet.parent.mkdir(parents=True, exist_ok=True)
+        contact_sheet.write_bytes(b"fake contact sheet")
+    return ShotQualityReport(
+        name=name,
+        clip_path=str(clip_path),
+        contact_sheet_path=str(contact_sheet) if contact_sheet else None,
+        width=640,
+        height=360,
+        video_duration_s=6.0,
+        audio_duration_s=6.0,
+        av_sync_drift_s=0.0,
+        mean_luma=100.0,
+        motion_score=2.0,
+        seam_psnr_db=30.0,
+        passed=True,
+        notes=[],
+        lighting={"mean_luma": [100.0]},
+    )
+
+
+def make_generation_service(
+    tmp_path: Path,
+    *,
+    director: FakeDirector | None = None,
+    h3: FakeH3 | None = None,
+    inspector=None,
+):
+    settings = Settings(h3_provider="mock", data_dir=str(tmp_path / "data"))
+    store = ProjectStore(settings, repo_root=tmp_path)
+    h3 = h3 or FakeH3()
+    service = ProjectService(
+        settings,
+        store=store,
+        director=director or FakeDirector(),
+        h3_factory=lambda settings: h3,
+        inspector=inspector or fake_inspect,
+    )
+    return service, store, service.director, h3
+
+
 def accept_shot(project: Project, shot_id: str, *, attempt: int = 1) -> None:
     shot = next(item for item in project.shots if item.id == shot_id)
     shot.attempts = [
@@ -150,6 +250,52 @@ def accept_shot(project: Project, shot_id: str, *, attempt: int = 1) -> None:
     shot.selected_attempt = attempt
     shot.status = "accepted"
     shot.stale = False
+
+
+def make_attempt(
+    project: Project,
+    shot_id: str,
+    attempt: int,
+    *,
+    state_revision: int | None = None,
+    technical_pass: bool = True,
+    review: dict | None = None,
+) -> ProjectAttempt:
+    shot = next(item for item in project.shots if item.id == shot_id)
+    return ProjectAttempt(
+        attempt=attempt,
+        seed=1000 + attempt,
+        clip=f"shots/{shot_id}/attempt-{attempt:02}.mp4",
+        contact_sheet=f"shots/{shot_id}/attempt-{attempt:02}.jpg",
+        state_revision=shot.state_revision if state_revision is None else state_revision,
+        technical={"passed": technical_pass},
+        technical_pass=technical_pass,
+        review=review or ShotReview(accepted=True, score=90).model_dump(mode="json"),
+    )
+
+
+def write_attempt_media(store: ProjectStore, project: Project, attempt: ProjectAttempt):
+    directory = store.project_dir(project.id)
+    clip = directory / attempt.clip
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"fake generated video")
+    if attempt.contact_sheet:
+        (directory / attempt.contact_sheet).write_bytes(b"fake contact sheet")
+    return clip
+
+
+@pytest.fixture
+def fake_last_frame(monkeypatch):
+    def extract(clip, out):
+        assert Path(clip).is_file()
+        out = Path(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"selected last frame")
+        return out
+
+    monkeypatch.setattr(
+        project_service_module, "extract_last_frame", extract, raising=False
+    )
 
 
 def test_create_get_and_list_projects_delegate_to_store(tmp_path):
@@ -694,3 +840,393 @@ def test_plan_shot_archives_completed_project_and_removes_active_master(tmp_path
     assert archived["status"] == "complete"
     assert archived["master"]["clip"] == "master.mp4"
     assert service.get_project(project.id).model_dump() == result.model_dump()
+
+
+def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path):
+    async def scenario():
+        service, _, director, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        expected_revision = planned.shots[0].state_revision
+
+        result = await service.generate(project.id, "shot_1", seed=4242)
+
+        shot = result.shots[0]
+        assert result.revision == planned.revision + 1
+        assert shot.status == "reviewed"
+        assert shot.selected_attempt is None
+        assert len(shot.attempts) == 1
+        attempt = shot.attempts[0]
+        assert attempt.attempt == 1
+        assert attempt.seed == 4242
+        assert attempt.state_revision == expected_revision
+        assert attempt.clip == "shots/shot_1/attempt-01.mp4"
+        assert attempt.contact_sheet == "shots/shot_1/attempt-01.jpg"
+        assert attempt.technical["passed"] is True
+        assert attempt.technical["has_audio"] is True
+        assert attempt.technical_pass is True
+        assert attempt.review == director.review.model_dump(mode="json")
+        assert attempt.accepted is False
+        assert attempt.error is None
+        assert len(h3.plans) == 1
+        assert h3.seeds == [4242]
+        assert h3.wait_calls == 1
+        assert h3.plans[0].mode == "t2v"
+        assert h3.plans[0].first_frame is None
+        assert h3.plans[0].hard_cut is True
+        assert len(director.review_calls) == 1
+        review_call = director.review_calls[0]
+        assert review_call["attempt"] == 1
+        assert review_call["shot_context"]["continuity"] == "hard_cut"
+        assert review_call["first_frame"] is None
+        assert service.get_project(project.id).model_dump() == result.model_dump()
+
+    asyncio.run(scenario())
+
+
+def test_generate_requires_current_plan(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        planned.shots[0].plan_stale = True
+        service.store.save(planned)
+
+        with pytest.raises(ProjectValidationError, match="re-plan"):
+            await service.generate(project.id, "shot_1")
+        with pytest.raises(ProjectValidationError, match="re-plan"):
+            service.start_generate(project.id, "shot_1")
+
+        saved = service.get_project(project.id)
+        assert saved.active_job is None
+        assert saved.shots[0].attempts == []
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("source_problem", ["changed", "missing"])
+def test_generate_job_with_invalid_recorded_source_requires_replan(
+    tmp_path, source_problem
+):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        selected_last = (
+            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+        )
+        selected_last.write_bytes(b"first accepted frame")
+        service.store.save(planned)
+        planned = await service.plan_shot(project.id, "shot_2")
+        assert planned.shots[1].plan.first_frame_attempt == 1
+
+        if source_problem == "changed":
+            accept_shot(planned, "shot_1", attempt=2)
+            write_attempt_media(store, planned, planned.shots[0].attempts[0])
+            selected_last.write_bytes(b"different accepted frame")
+        else:
+            selected_last.unlink()
+        service.store.save(planned)
+
+        started = service.start_generate(project.id, "shot_2")
+        finished = await service.wait_for_job(project.id, timeout=1)
+
+        assert started.kind == "generate"
+        assert finished.status == "failed"
+        assert "re-plan" in finished.error
+        saved = service.get_project(project.id)
+        assert saved.active_job is None
+        assert saved.shots[1].status == "failed"
+        assert saved.shots[1].attempts == []
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_generate_h3_failure_fails_job_without_retry(tmp_path):
+    async def scenario():
+        h3 = FakeH3(wait_error=RuntimeError("H3 offline"))
+        service, _, director, _ = make_generation_service(tmp_path, h3=h3)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        service.start_generate(project.id, "shot_1")
+        finished = await service.wait_for_job(project.id, timeout=1)
+
+        assert finished.status == "failed"
+        assert "H3 offline" in finished.error
+        assert service.get_project(project.id).shots[0].status == "failed"
+        assert service.get_project(project.id).shots[0].attempts == []
+        assert len(h3.plans) == 1
+        assert h3.wait_calls == 1
+        assert director.review_calls == []
+
+    asyncio.run(scenario())
+
+
+def test_generate_review_failure_retains_saved_media_and_technical(tmp_path):
+    async def scenario():
+        director = FakeDirector()
+        director.review_error = RuntimeError("review offline")
+        service, store, _, h3 = make_generation_service(tmp_path, director=director)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        service.start_generate(project.id, "shot_1")
+        finished = await service.wait_for_job(project.id, timeout=1)
+
+        assert finished.status == "failed"
+        assert "review offline" in finished.error
+        shot = service.get_project(project.id).shots[0]
+        assert shot.status == "failed"
+        assert shot.selected_attempt is None
+        assert len(shot.attempts) == 1
+        attempt = shot.attempts[0]
+        assert attempt.technical["passed"] is True
+        assert attempt.technical_pass is True
+        assert attempt.review == {}
+        assert "review offline" in attempt.error
+        assert attempt.accepted is False
+        directory = store.project_dir(project.id)
+        assert (directory / attempt.clip).read_bytes() == b"fake generated video"
+        assert (directory / attempt.contact_sheet).read_bytes() == b"fake contact sheet"
+        assert len(h3.plans) == 1
+        assert h3.wait_calls == 1
+        assert len(director.review_calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_start_generate_enforces_one_active_job_per_project(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        h3.wait_started = asyncio.Event()
+        h3.wait_release = asyncio.Event()
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        started = service.start_generate(project.id, "shot_1")
+        await asyncio.wait_for(h3.wait_started.wait(), timeout=1)
+        assert service.get_project(project.id).active_job.status == "running"
+        with pytest.raises(ProjectConflict, match="active job"):
+            service.start_generate(project.id, "shot_1")
+        with pytest.raises(ProjectConflict, match="active job"):
+            service.start_plan_scene(project.id)
+
+        h3.wait_release.set()
+        finished = await service.wait_for_job(project.id, timeout=1)
+
+        assert started.kind == "generate"
+        assert started.shot_id == "shot_1"
+        assert finished.status == "succeeded"
+        assert service.get_project(project.id).shots[0].status == "reviewed"
+        assert len(service.get_project(project.id).shots[0].attempts) == 1
+
+    asyncio.run(scenario())
+
+
+def test_generate_h3_is_serialized_globally(tmp_path):
+    async def scenario():
+        h3 = FakeH3()
+        h3.wait_started = asyncio.Event()
+        h3.wait_release = asyncio.Event()
+        service1, _, _, _ = make_generation_service(tmp_path, h3=h3)
+        service2, _, _, _ = make_generation_service(tmp_path, h3=h3)
+        project1 = service1.create_project("One", "Screenplay")
+        project2 = service2.create_project("Two", "Screenplay")
+        await service1.plan_scene(project1.id)
+        await service1.plan_shot(project1.id, "shot_1")
+        await service2.plan_scene(project2.id)
+        await service2.plan_shot(project2.id, "shot_1")
+
+        service1.start_generate(project1.id, "shot_1")
+        await asyncio.wait_for(h3.wait_started.wait(), timeout=1)
+        service2.start_generate(project2.id, "shot_1")
+        try:
+            await asyncio.sleep(0.05)
+            assert len(h3.plans) == 1
+            assert h3.active == 1
+        finally:
+            h3.wait_release.set()
+            finished = await asyncio.gather(
+                service1.wait_for_job(project1.id, timeout=1),
+                service2.wait_for_job(project2.id, timeout=1),
+            )
+
+        assert [job.status for job in finished] == ["succeeded", "succeeded"]
+        assert len(h3.plans) == 2
+        assert h3.wait_calls == 2
+        assert h3.max_active == 1
+
+    asyncio.run(scenario())
+
+
+def test_accept_current_attempt_sets_selection_status_and_last_frame(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        attempt = make_attempt(planned, "shot_1", 1)
+        planned.shots[0].attempts = [attempt]
+        planned.shots[0].status = "reviewed"
+        planned.shots[0].stale = True
+        write_attempt_media(store, planned, attempt)
+        service.store.save(planned)
+
+        result = service.accept(project.id, "shot_1")
+
+        shot = result.shots[0]
+        assert result.revision == planned.revision + 1
+        assert shot.selected_attempt == 1
+        assert shot.status == "accepted"
+        assert shot.stale is False
+        assert shot.attempts[0].accepted is True
+        selected_last = (
+            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+        )
+        assert selected_last.read_bytes() == b"selected last frame"
+        assert service.get_project(project.id).model_dump() == result.model_dump()
+
+    asyncio.run(scenario())
+
+
+def test_accept_rejects_stale_and_technical_failed_attempts(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        shot = planned.shots[0]
+        old = make_attempt(
+            planned, "shot_1", 1, state_revision=shot.state_revision - 1
+        )
+        failed = make_attempt(planned, "shot_1", 2, technical_pass=False)
+        shot.attempts = [old, failed]
+        shot.status = "reviewed"
+        write_attempt_media(store, planned, old)
+        write_attempt_media(store, planned, failed)
+        service.store.save(planned)
+        before = service.get_project(project.id).model_dump()
+
+        with pytest.raises(ProjectConflict, match="stale|current"):
+            service.accept(project.id, "shot_1", attempt=1)
+        with pytest.raises(ProjectConflict, match="technical"):
+            service.accept(project.id, "shot_1", attempt=2, override_review=True)
+
+        assert service.get_project(project.id).model_dump() == before
+        assert not (
+            store.project_dir(project.id) / "shots" / "shot_1" / "selected-last.jpg"
+        ).exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        ShotReview(accepted=False, score=95, issues=["wrong action"]),
+        ShotReview(accepted=True, score=59),
+    ],
+)
+def test_accept_review_rejection_or_low_score_requires_override(
+    tmp_path, fake_last_frame, review
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        planned = await service.plan_shot(project.id, "shot_1")
+        attempt = make_attempt(
+            planned,
+            "shot_1",
+            1,
+            review=review.model_dump(mode="json"),
+        )
+        planned.shots[0].attempts = [attempt]
+        planned.shots[0].status = "reviewed"
+        write_attempt_media(store, planned, attempt)
+        service.store.save(planned)
+
+        with pytest.raises(ProjectConflict, match="override_review"):
+            service.accept(project.id, "shot_1", attempt=1)
+        assert service.get_project(project.id).shots[0].selected_attempt is None
+
+        result = service.accept(
+            project.id, "shot_1", attempt=1, override_review=True
+        )
+        assert result.shots[0].selected_attempt == 1
+        assert result.shots[0].status == "accepted"
+        assert result.shots[0].attempts[0].accepted is True
+
+    asyncio.run(scenario())
+
+
+def test_accept_different_upstream_attempt_recursively_invalidates_dependents(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        service.store.save(planned)
+
+        planned = await service.plan_shot(project.id, "shot_2")
+        accept_shot(planned, "shot_2")
+        write_attempt_media(store, planned, planned.shots[1].attempts[0])
+        service.store.save(planned)
+        planned = service.apply_changes(
+            project.id,
+            ProjectChanges(
+                shots={
+                    "shot_3": {"continuity": "from_shot", "from_shot": "shot_2"}
+                }
+            ),
+            planned.revision,
+        )
+        planned = await service.plan_shot(project.id, "shot_3")
+        accept_shot(planned, "shot_3")
+        write_attempt_media(store, planned, planned.shots[2].attempts[0])
+
+        replacement = make_attempt(planned, "shot_1", 2)
+        planned.shots[0].attempts.append(replacement)
+        planned.shots[0].status = "reviewed"
+        write_attempt_media(store, planned, replacement)
+        service.store.save(planned)
+        old_revisions = {shot.id: shot.state_revision for shot in planned.shots}
+
+        result = service.accept(project.id, "shot_1", attempt=2)
+
+        assert result.shots[0].selected_attempt == 2
+        assert result.shots[0].attempts[0].accepted is False
+        assert result.shots[0].attempts[1].accepted is True
+        for index, source_id in ((1, "shot_1"), (2, "shot_2")):
+            dependent = result.shots[index]
+            assert dependent.plan.first_frame_source == source_id
+            assert dependent.state_revision == old_revisions[dependent.id] + 1
+            assert dependent.selected_attempt is None
+            assert dependent.status == "needs_plan"
+            assert dependent.plan_stale is True
+            assert dependent.stale is True
+            assert dependent.attempts[0].state_revision == old_revisions[dependent.id]
+
+        again = service.accept(project.id, "shot_1", attempt=2)
+        assert [
+            shot.state_revision for shot in again.shots
+        ] == [shot.state_revision for shot in result.shots]
+
+    asyncio.run(scenario())

@@ -1,8 +1,8 @@
-"""Studio project orchestration, persistent jobs, and Agent planning.
+"""Studio project orchestration, persistent jobs, planning, and generation.
 
-Generation, acceptance, mixing, chat, and HTTP routes intentionally live outside
-this task's scope.  The service keeps project edits synchronous and runs planning
-jobs as asyncio tasks while persisting their observable state in project.json.
+Mixing, chat, and HTTP routes intentionally live outside this task's scope. The
+service keeps project edits synchronous and runs jobs as asyncio tasks while
+persisting their observable state in project.json.
 """
 
 from __future__ import annotations
@@ -18,9 +18,16 @@ from typing import Any
 from pydantic import ValidationError
 
 from .agent import AgentDirector
-from .agent_film import AgentFilmRunner
+from .agent_film import (
+    AgentFilmRunner,
+    _create_task,
+    _review_policy,
+    _technical_pass,
+    _technical_payload,
+)
 from .config import Settings
-from .h3 import build_h3
+from .h3 import H3Error, build_h3, clamp_plan
+from .media import extract_last_frame
 from .project_store import ProjectStore
 from .projects import (
     Project,
@@ -37,11 +44,13 @@ from .projects import (
     apply_changes as apply_project_changes,
 )
 from .scene import PlanShot
-from .world import WorldState
+from .studio import inspect_clip
+from .world import ShotPlan, WorldState
 
 log = logging.getLogger(__name__)
 
 _CONTINUITY_WARNING = "No previous accepted frame; treated as a hard cut."
+_H3_GENERATION_LOCK = asyncio.Lock()
 
 
 class ProjectService:
@@ -54,13 +63,16 @@ class ProjectService:
         store: ProjectStore | None = None,
         director: Any | None = None,
         h3_factory: Callable[[Settings], Any] | None = None,
+        inspector: Callable[..., Any] | None = None,
+        score_threshold: float = 60.0,
     ) -> None:
         self.settings = settings
         self.store = store or ProjectStore(settings)
         self.director = director
-        # Kept as an injection seam for the later generation task; no H3 client is
-        # constructed for scene/shot planning.
         self.h3_factory = h3_factory or build_h3
+        self.inspector = inspector or inspect_clip
+        self.score_threshold = float(score_threshold)
+        self._h3: Any | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._recover_interrupted_jobs()
@@ -128,6 +140,17 @@ class ProjectService:
             shot_id=shot_id,
             validate=lambda project: self._find_shot(project, shot_id),
             operation=lambda project: self._plan_shot(project, shot_id),
+        )
+
+    def start_generate(
+        self, project_id: str, shot_id: str, *, seed: int | None = None
+    ) -> ProjectJob:
+        return self._start_job(
+            project_id,
+            kind="generate",
+            shot_id=shot_id,
+            validate=lambda project: self._validate_generate(project, shot_id),
+            operation=lambda project: self._generate(project, shot_id, seed=seed),
         )
 
     async def wait_for_job(self, project_id: str, timeout: float = 300) -> ProjectJob:
@@ -459,6 +482,269 @@ class ProjectService:
         shot.plan_stale = False
         shot.status = "planned"
         self._invalidate_frame_dependents(project, {shot.id})
+        return project
+
+    # --------------------------------------------------------------- generate
+
+    async def generate(
+        self, project_id: str, shot_id: str, *, seed: int | None = None
+    ) -> Project:
+        async with self._lock(project_id):
+            project = self.store.load(project_id)
+            self._ensure_no_active_job(project)
+            result = await self._generate(project, shot_id, seed=seed)
+            result.revision += 1
+            result.updated_at = time.time()
+            self.store.save(result)
+            return result
+
+    def _validate_generate(self, project: Project, shot_id: str) -> None:
+        _, shot = self._find_shot(project, shot_id)
+        if shot.plan is None or shot.plan_stale:
+            raise ProjectValidationError(
+                f"shot {shot_id} needs a current plan; re-plan this shot before generating"
+            )
+
+    async def _generate(
+        self, project: Project, shot_id: str, *, seed: int | None = None
+    ) -> Project:
+        shot_index, shot = self._find_shot(project, shot_id)
+        self._validate_generate(project, shot_id)
+        assert shot.plan is not None
+        shot.status = "generating"
+        project.updated_at = time.time()
+        self.store.save(project)
+        attempt_record: ProjectAttempt | None = None
+        try:
+            first_frame = self._recorded_first_frame(project, shot)
+            plan = clamp_plan(
+                ShotPlan(
+                    prompt=shot.plan.prompt,
+                    mode=shot.plan.mode,
+                    first_frame=str(first_frame) if first_frame else None,
+                    duration=shot.plan.duration,
+                    ratio=shot.plan.ratio,
+                    resolution=shot.plan.resolution,
+                    hard_cut=shot.plan.hard_cut,
+                    rationale=shot.plan.rationale,
+                ),
+                self.settings,
+            )
+            attempt_no = max(
+                (item.attempt for item in shot.attempts), default=0
+            ) + 1
+            attempt_seed = (
+                int(seed)
+                if seed is not None
+                else 1101 + shot_index * 100 + attempt_no
+            )
+            directory = self.store.project_dir(project.id)
+            shot_dir = directory / "shots" / shot.id
+            clip_relative = f"shots/{shot.id}/attempt-{attempt_no:02}.mp4"
+            sheet_relative = f"shots/{shot.id}/attempt-{attempt_no:02}.jpg"
+
+            async with _H3_GENERATION_LOCK:
+                h3 = self._get_h3()
+                task = await _create_task(
+                    h3,
+                    plan,
+                    seed=attempt_seed,
+                    provider=self.settings.h3_provider,
+                )
+                info = await h3.wait(task)
+                if info.status != "succeeded" or not info.url:
+                    raise H3Error(info.error or f"task {task}: {info.status}")
+                clip = await h3.download(info.url, directory / clip_relative)
+
+            attempt_record = ProjectAttempt(
+                attempt=attempt_no,
+                seed=attempt_seed,
+                clip=clip_relative,
+                contact_sheet=sheet_relative,
+                state_revision=shot.state_revision,
+            )
+            shot.attempts.append(attempt_record)
+            # Once a clip exists, persist its attempt before any later stage can fail.
+            self.store.save(project)
+            report = await asyncio.to_thread(
+                self.inspector,
+                clip,
+                name=f"attempt-{attempt_no:02}",
+                contact_sheet_out=shot_dir / f"attempt-{attempt_no:02}.jpg",
+                anchor_first_frame=plan.first_frame,
+                min_seam_psnr=self.settings.seam_psnr_warn,
+                allow_silent=True,
+                allow_static=shot.allow_static,
+            )
+            attempt_record.technical = _technical_payload(report)
+            attempt_record.technical_pass = _technical_pass(
+                report, plan, self.settings
+            )
+            # Review failure must leave the saved clip and technical inspection visible.
+            self.store.save(project)
+            contact_sheet = (
+                Path(report.contact_sheet_path)
+                if report.contact_sheet_path
+                else None
+            )
+            if contact_sheet is None:
+                raise RuntimeError("inspect_clip returned no contact sheet")
+            review = await self._get_director().review_shot(
+                video_path=clip,
+                shot_context=self._generation_shot_context(project, shot),
+                plan_prompt=plan.prompt,
+                storyboard_prompt=shot.storyboard_prompt or plan.prompt,
+                technical=attempt_record.technical,
+                contact_sheet=contact_sheet,
+                first_frame=first_frame,
+                policy=_review_policy(self.score_threshold),
+                attempt=attempt_no,
+            )
+            attempt_record.review = review.model_dump(mode="json")
+            attempt_record.error = None
+            shot.status = "reviewed"
+            return project
+        except Exception as exc:
+            if attempt_record is not None:
+                attempt_record.error = str(exc)
+            shot.status = "failed"
+            project.updated_at = time.time()
+            self.store.save(project)
+            raise
+
+    def _recorded_first_frame(
+        self, project: Project, shot: ProjectShot
+    ) -> Path | None:
+        assert shot.plan is not None
+        plan = shot.plan
+        if plan.first_frame_source is None:
+            if (
+                plan.effective_continuity != "hard_cut"
+                or plan.mode != "t2v"
+                or not plan.hard_cut
+            ):
+                raise ProjectConflict(
+                    f"shot {shot.id} has inconsistent continuity; re-plan this shot"
+                )
+            return None
+
+        source = next(
+            (item for item in project.shots if item.id == plan.first_frame_source),
+            None,
+        )
+        accepted = self._accepted_attempt(source)
+        if (
+            accepted is None
+            or accepted.attempt != plan.first_frame_attempt
+            or plan.effective_continuity not in {"continue_previous", "from_shot"}
+            or plan.mode != "i2v"
+            or plan.hard_cut
+        ):
+            raise ProjectConflict(
+                f"shot {shot.id}'s recorded first-frame source changed or is missing; "
+                "re-plan this shot"
+            )
+        first_frame = (
+            self.store.project_dir(project.id)
+            / "shots"
+            / source.id
+            / "selected-last.jpg"
+        )
+        if not first_frame.is_file():
+            raise ProjectConflict(
+                f"shot {shot.id}'s recorded first frame is missing; re-plan this shot"
+            )
+        return first_frame
+
+    def _generation_shot_context(
+        self, project: Project, shot: ProjectShot
+    ) -> dict[str, Any]:
+        assert shot.plan is not None
+        assert project.scene_plan is not None
+        scene = project.scene_plan.scenes[shot.scene_index]
+        context: dict[str, Any] = {
+            "shot_id": shot.id,
+            "scene_heading": scene.heading,
+            "beat": shot.beat,
+            "characters": list(shot.characters),
+            "duration": shot.duration,
+            "dialogue": list(shot.dialogue),
+            "screen_text": list(shot.screen_text),
+            "shot_design": shot.shot_design,
+            "prompt_brief": shot.prompt_brief,
+            "continuity": shot.plan.effective_continuity,
+            "from_shot": shot.from_shot,
+            "prompt_feedback": None,
+        }
+        if shot.continuity_warning:
+            context["continuity_note"] = shot.continuity_warning
+        return context
+
+    def _get_h3(self) -> Any:
+        if self._h3 is None:
+            self._h3 = self.h3_factory(self.settings)
+        return self._h3
+
+    # ----------------------------------------------------------------- accept
+
+    def accept(
+        self,
+        project_id: str,
+        shot_id: str,
+        *,
+        attempt: int | None = None,
+        override_review: bool = False,
+    ) -> Project:
+        if self._lock(project_id).locked():
+            raise ProjectConflict(f"project {project_id} has an active job")
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        _, shot = self._find_shot(project, shot_id)
+        if attempt is None:
+            if not shot.attempts:
+                raise ProjectNotFound(f"shot {shot_id} has no attempts")
+            attempt_no = shot.attempts[-1].attempt
+        else:
+            attempt_no = attempt
+        selected = next(
+            (item for item in shot.attempts if item.attempt == attempt_no), None
+        )
+        if selected is None:
+            raise ProjectNotFound(f"attempt not found for shot {shot_id}: {attempt_no}")
+        if selected.state_revision != shot.state_revision:
+            raise ProjectConflict(
+                f"attempt {attempt_no} is stale; generate against the current shot state"
+            )
+        if not selected.technical_pass:
+            raise ProjectConflict(
+                f"attempt {attempt_no} failed the technical gate and cannot be accepted"
+            )
+        review = selected.review
+        review_blocked = (
+            review.get("accepted") is not True
+            or float(review.get("score", 0.0)) < self.score_threshold
+        )
+        if review_blocked and not override_review:
+            raise ProjectConflict(
+                f"attempt {attempt_no} was rejected or scored below "
+                f"{self.score_threshold}; override_review=True is required"
+            )
+
+        directory = self.store.project_dir(project.id)
+        recorded_clip = Path(selected.clip)
+        clip = recorded_clip if recorded_clip.is_absolute() else directory / recorded_clip
+        extract_last_frame(clip, directory / "shots" / shot.id / "selected-last.jpg")
+        previous_attempt = shot.selected_attempt
+        for item in shot.attempts:
+            item.accepted = item.attempt == selected.attempt
+        shot.selected_attempt = selected.attempt
+        shot.status = "accepted"
+        shot.stale = False
+        if previous_attempt != selected.attempt:
+            self._invalidate_frame_dependents(project, {shot.id})
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
         return project
 
     @staticmethod
