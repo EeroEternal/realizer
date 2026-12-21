@@ -25,12 +25,15 @@ DIRECTIONS = {
     "framing": "Hold the specified composition and camera path without unintended reframing.",
     "continuity": "Start exactly on the supplied frame and carry its lighting and poses into the action.",
     "lighting": "Keep the exposure stable and shadow direction consistent as the subject moves.",
+    "setting": "Restore the specified location, layout, background landmarks and props.",
     "wardrobe": "Maintain the specified costume, fabric and color throughout the shot.",
 }
 
 
 class VisionReview(Spec):
     correction: str | None = None
+    costume: Score | None = None
+    setting: Score | None = None
     identity: Score | None
     physics: Score
     acting: Score | None
@@ -46,11 +49,23 @@ async def review_frames(
     sheet: Path,
     anchor: Path | None,
     references: dict[str, Path] | None = None,
+    brief: str | None = None,
 ) -> VisionReview:
-    content = [{"type": "text", "text": project.prompt(shot)}]
+    content = [{"type": "text", "text": brief or project.prompt(shot)}]
     strict = shot.min_identity is not None
+    costumes, scene = project.visual_targets(shot)
+    images = {}
+
+    def add_image(path, label):
+        # A selected still may supply multiple references. Send its pixels only once.
+        if path in images:
+            images[path]["text"] += "; " + label
+            return
+        images[path] = {"type": "text", "text": label}
+        content.extend([images[path], {"type": "image_url", "image_url": {"url": to_media_url(str(path))}}])
+
     for name in shot.cast:
-        if references and name in references:
+        if references and name in references and not project.actors[name].portraits:
             content.append(
                 {"type": "text", "text": f"First selected solo take of {name}, compare across cuts"}
             )
@@ -58,13 +73,27 @@ async def review_frames(
                 {"type": "image_url", "image_url": {"url": to_media_url(str(references[name]))}}
             )
         for portrait in project.actors[name].portraits:
-            content.append({"type": "text", "text": f"Reference for {name}"})
-            content.append({"type": "image_url", "image_url": {"url": to_media_url(str(portrait))}})
+            add_image(portrait, f"Reference for {name}")
+        if name in costumes:
+            add_image(costumes[name].image, f"Costume reference for {name}")
+    if scene:
+        add_image(scene.image, "Set reference: compare the room layout, furniture, surfaces and props")
     if anchor:
         content.append({"type": "text", "text": "Expected opening frame"})
         content.append({"type": "image_url", "image_url": {"url": to_media_url(str(anchor))}})
     content.append({"type": "text", "text": "Candidate, six frames in reading order"})
     content.append({"type": "image_url", "image_url": {"url": to_media_url(str(sheet))}})
+    options = {}
+    if settings.studio_vision_schema and settings.llm_base_url == "http://127.0.0.1:18084/v1":
+        schema = VisionReview.model_json_schema()
+        schema["properties"]["correction"] = {"enum": [None, *DIRECTIONS] if shot.retakes else [None]}
+        schema["properties"]["reason"]["maxLength"] = 300
+        for key, enabled in (("costume", costumes), ("setting", scene)):
+            if enabled:
+                schema["required"].append(key)
+            else:
+                del schema["properties"][key]
+        options["schema"] = schema
     answer = await complete_chat(
         settings,
         [
@@ -77,6 +106,8 @@ async def review_frames(
                     "(composition and brief), continuity (match opening frame), and a short string reason. "
                     "Use null for identity without reference images, acting without cast, continuity without anchor. "
                     "Do not infer sound. Penalize missing subjects, inconsistent shadows and visible artifacts."
+                    + (" Score costume 0-100 against the labeled costume images, comparing fabric, pattern, cut and color. Use the lowest match among referenced actors. Return null if obscured." if costumes else "")
+                    + (" Score setting 0-100 against the set reference. Check layout, materials and enduring props, allowing camera movement. Return null if not visible." if scene else "")
                     + (
                         " Include correction: the single most useful change for a retake, choosing one of "
                         + ", ".join(DIRECTIONS)
@@ -95,17 +126,20 @@ async def review_frames(
             },
             {"role": "user", "content": content},
         ],
+        **options,
     )
     review = VisionReview.model_validate_json(answer[answer.index("{") : answer.rindex("}") + 1])
     required = {
         "identity": any(project.actors[n].portraits or n in (references or {}) for n in shot.cast),
+        "costume": bool(costumes),
+        "setting": scene is not None,
         "acting": bool(shot.cast),
         "continuity": anchor is not None,
     }
     for key, applicable in required.items():
         if not applicable:
             setattr(review, key, None)
-        elif key == "identity" and strict:
+        elif key in ("costume", "setting") or (key == "identity" and strict):
             continue  # An obscured face rejects this take, without aborting the batch.
         elif getattr(review, key) is None:
             raise ValueError(f"missing review dimension: {key}")
@@ -136,7 +170,7 @@ def grade(
     else:
         values = vision.model_dump(exclude={"reason", "correction"})
         values["av"] = av
-        weights = WEIGHTS
+        weights = {**WEIGHTS, "costume": 15, "setting": 15}
         reasons.append(vision.reason)
     present = [k for k, v in values.items() if v is not None]
     total = sum(weights[k] * values[k] for k in present) / sum(weights[k] for k in present)

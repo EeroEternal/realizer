@@ -100,6 +100,8 @@ class Settings(BaseModel):
     # Send the previous clip's last frame to the director so it can correct a
     # text state that has drifted away from the picture.
     llm_vision: bool = True
+    studio_vision_model: str = "realizer-vision"
+    studio_vision_schema: bool = False
     # After each clip, ask the director whether the new frame contradicts the
     # recorded world state. Runs in the background; LLM tokens only.
     llm_drift_check: bool = True
@@ -119,7 +121,7 @@ class Settings(BaseModel):
     seam_psnr_warn: float = 25.0
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         try:  # optional: lets a local .env work without exporting anything
             from dotenv import load_dotenv
 
@@ -161,6 +163,8 @@ class Settings(BaseModel):
             llm_model=_env("REALIZER_LLM_MODEL", default="gpt-4o-mini"),
             llm_timeout=_env_float("REALIZER_LLM_TIMEOUT", 60.0),
             llm_reasoning_effort=_env("REALIZER_LLM_REASONING_EFFORT"),
+            studio_vision_schema=_env_bool("REALIZER_STUDIO_VISION_SCHEMA", False),
+            studio_vision_model=_env("REALIZER_STUDIO_VISION_MODEL", default="realizer-vision"),
             llm_vision=_env_bool("REALIZER_LLM_VISION", True),
             llm_drift_check=_env_bool("REALIZER_LLM_DRIFT_CHECK", True),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),

@@ -200,7 +200,15 @@ class RuleDirector:
         return DirectorDecision(patch=patch, plan=plan, source=self.name)
 
 
-async def complete_chat(settings: Settings, messages: list[dict]) -> str:
+async def complete_chat(
+    settings: Settings, messages: list[dict], *, schema: dict | None = None
+) -> str:
+    options = {}
+    if schema is not None:
+        options["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "screenplay", "schema": schema},
+        }
     async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
         response = await client.post(
             settings.llm_base_url.rstrip("/") + "/chat/completions",
@@ -212,6 +220,7 @@ async def complete_chat(settings: Settings, messages: list[dict]) -> str:
                 "model": settings.llm_model,
                 "messages": messages,
                 "temperature": 0.4,
+                **options,
                 **(
                     {"reasoning_effort": settings.llm_reasoning_effort}
                     if settings.llm_reasoning_effort

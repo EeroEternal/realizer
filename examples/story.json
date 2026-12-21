@@ -1,0 +1,29 @@
+{
+  "title": "Last Ferry — Two Cups",
+  "actors": {
+    "Lin": {"appearance": "Adult ferry pilot with short dark curls", "costume": "Yellow raincoat"},
+    "Wei": {"appearance": "Lin's older brother, a retired cook"}
+  },
+  "scenes": {
+    "pier": {"title": "候船", "setting": "Covered harbor pier, dawn mist, warm light from the water."},
+    "kitchen": {"title": "那杯茶", "setting": "A memory of a sunlit kitchen, a cup of tea beside a window."},
+    "arrival": {"title": "相认", "setting": "At the water's edge, a ferry approaches in the distance."}
+  },
+  "story": {
+    "facts": {"ferry": "out of sight"},
+    "relationships": {"Lin": {"Wei": "has not seen her brother for years"}}
+  },
+  "shots": [
+    {"scene":"pier", "cast":{"Lin":{}}, "prompt":"From behind, Lin walks down the pier.", "takes":1},
+    {"scene":"kitchen", "prompt":"Close-up of sugar cubes by a cup of tea. No faces.", "takes":1,
+     "updates":{"facts":{"memory":"Wei always took two sugars"}}},
+    {"scene":"pier", "cast":{"Lin":{}}, "resume_scene":true, "takes":1,
+     "requires":{"facts":{"memory":"Wei always took two sugars"}},
+     "prompt":"Lin slows and turns to the sound of a ferry horn.",
+     "updates":{"facts":{"ferry":"arriving"}}},
+    {"scene":"arrival", "cast":{"Lin":{}}, "takes":1,
+     "requires":{"facts":{"ferry":"arriving"}},
+     "prompt":"Close-up of Lin recognizing Wei off camera. She slowly smiles.",
+     "updates":{"relationships":{"Lin":{"Wei":"has recognized her brother on the ferry"}}}}
+  ]
+}

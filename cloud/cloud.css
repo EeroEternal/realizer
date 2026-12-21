@@ -1,0 +1,45 @@
+html[data-cloud] :is(#write,#review,#pin,#compose,#finish,#redo,#watch,#project,#boardDownload,.reference){display:none}
+html[data-cloud] #settings{background:#b9f6c9}
+html[data-cloud] #status{overflow-wrap:anywhere}
+html[data-cloud] .candidate a{font-size:13px}
+html[data-cloud] #takes{max-height:270px;overflow:auto}
+html[data-cloud] .candidate{padding:9px 0}
+html[data-cloud] #dialogBody small{white-space:pre-line;overflow-wrap:anywhere}
+html[data-cloud] .bar{flex-wrap:wrap}
+html[data-cloud] #dialogBody progress{width:100%;accent-color:var(--mint)}
+html[data-cloud] .runLog{display:grid;gap:7px;max-height:30vh;overflow:auto}
+html[data-cloud] #dialogBody details p{font-size:12px;white-space:pre-line}
+#library{color:var(--mint);border-color:#41664c}
+#dialogBody .group{overflow-wrap:anywhere}
+#dialogBody input[type=file]{max-width:100%;min-width:0}
+#dialogBody>.group .row{flex-wrap:wrap}
+.mobileTools{display:none}
+@media(max-width:740px){
+  html[data-cloud] body{padding-bottom:calc(66px + env(safe-area-inset-bottom))}
+  html[data-cloud] header{padding:10px 4vw}
+  html[data-cloud] main{padding:0 4vw}
+  html[data-cloud] header:not(.toolsOpen)>button:not(#library):not(.mobileTools){display:none}
+  html[data-cloud] .mobileTools{display:block;order:0}
+  html[data-cloud] header.toolsOpen::after{content:"";flex-basis:100%;height:0;order:1}
+  html[data-cloud] header.toolsOpen>button:not(#library):not(.mobileTools){order:2;flex:1;padding-inline:7px}
+  html[data-cloud] .bar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+  html[data-cloud] #title{grid-column:1/3;grid-row:1;min-width:0;text-overflow:ellipsis}
+  html[data-cloud] .bar .spacer{display:none}
+  html[data-cloud] #history{grid-column:3;grid-row:1;border:0;background:transparent;color:var(--muted)}
+  html[data-cloud] button{min-height:40px;font-size:13px;padding-inline:9px}
+  html[data-cloud] .bar button{padding-inline:4px}
+  html[data-cloud] nav{position:fixed;inset:auto 0 0;z-index:10;padding:4px 4vw calc(4px + env(safe-area-inset-bottom));background:#17191cf7;border-top:1px solid var(--edge)}
+  html[data-cloud] nav button{height:48px;padding:0 4px;border-bottom:0;border-radius:9px}
+  html[data-cloud] nav button.active{background:#243b2e}
+  html[data-cloud] :is(input:not([type=checkbox]),select,textarea){font-size:16px;min-width:0;max-width:100%}
+  html[data-cloud] .editor{scroll-margin:12px}
+  html[data-cloud] .editor #fields{padding:14px}
+  html[data-cloud] .editor .row label{min-width:100px}
+  html[data-cloud] dialog{width:96vw;max-height:92dvh}
+  html[data-cloud] #dialogBody{padding:14px}
+  html[data-cloud] #dialogBody>.row>label{min-width:102px}
+  html[data-cloud] #dialogBody .row button{white-space:normal}
+  html[data-cloud] #dialogBody>.row button{min-width:80px}
+  html[data-cloud] .transport.boards{gap:6px}
+  html[data-cloud] #fields small{overflow-wrap:anywhere}
+}

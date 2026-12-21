@@ -17,6 +17,7 @@ from .film_previs_bob import render as render_bob_previs
 from .film_project import Project, Shot
 from .film_review import DIRECTIONS, grade, review_frames
 from .film_wardrobe import inspect_wardrobe
+from .film_writer import Production, write_project
 from .h3 import H3Error, MockH3, OmniClient, clamp_plan
 from .media import MediaError, extract_last_frame
 from .studio import ShotQualityReport, inspect_clip
@@ -155,7 +156,7 @@ async def choose(
         del samples
         anchor = Path(plan.first_frame) if plan.first_frame else None
         review = (
-            await review_frames(settings, project, shot, sheet, anchor, solo)
+            await review_frames(settings, project, shot, sheet, anchor, solo, plan.prompt)
             if vision and report.passed and not failures
             else None
         )
@@ -169,8 +170,21 @@ async def choose(
                 failures.append("insufficient facial detail for identity review")
             elif review.identity < shot.min_identity:
                 failures.append(f"identity {review.identity} below {shot.min_identity}")
+        if review:
+            costumes, scene = project.visual_targets(shot)
+            for key, refs, fix in (
+                ("costume", costumes.values(), "wardrobe"),
+                ("setting", [scene] if scene else [], "setting"),
+            ):
+                minimum = max((r.minimum for r in refs if r.minimum is not None), default=None)
+                value = getattr(review, key)
+                if minimum is not None and (value is None or value < minimum):
+                    take["correction"] = fix
+                    failures.append(f"{key} {value if value is not None else 'unverified'} below {minimum:g}")
         take.update(grade(report, review, require_seam=enforce, seam_db=settings.seam_psnr_warn))
         take["review"] = "vision" if review else "technical"
+        if review:
+            take["review_model"] = settings.llm_model
         if failures:
             take["eligible"] = False
             take["notes"].extend(failures)
@@ -204,6 +218,7 @@ async def produce(
     vision: bool = False,
     blender: str | None = None,
     bob: str | None = None,
+    reuse: dict[int, dict] | None = None,
 ) -> Path:
     provider = settings.h3_provider
     if provider not in ("mock", "omni"):
@@ -212,6 +227,11 @@ async def produce(
         raise ValueError("choose --bob or --blender, not both")
     if not vision and any(shot.min_identity is not None for shot in project.shots):
         raise ValueError("min_identity requires --vision or --local-vision")
+    if not vision:
+        for shot in project.shots:
+            costumes, scene = project.visual_targets(shot)
+            if any(r.minimum is not None for r in [*costumes.values(), scene] if r):
+                raise ValueError("fixed reference thresholds require visual review")
     if vision and not settings.llm_vision:
         raise ValueError("vision disabled by settings")
     if vision and not settings.llm_api_key and settings.llm_base_url == Settings().llm_base_url:
@@ -235,8 +255,11 @@ async def produce(
         save(output / "report.json", report)
 
     client = MockH3(settings, delay=0) if provider == "mock" else OmniClient(settings)
-    previous, picks = None, []
+    picks = []
     wardrobes, solo = {}, {}
+    anchors = project.anchor_shots()
+    state = project.story
+    report["story"] = state.model_dump()
     try:
         for i, shot in enumerate(project.shots):
             folder = output / f"shot-{i + 1:03}"
@@ -247,14 +270,15 @@ async def produce(
                 stage = preview(shot, folder, blender, engine="blender")
             else:
                 stage = None
-            anchor = previous if shot.continue_previous else shot.first_frame
+            source = anchors[i]
+            anchor = Path(report["shots"][source - 1]["last_frame"]) if source else shot.first_frame
             if shot.portrait_of is not None:
                 anchor = project.actors[shot.portrait_of].portraits[0]
             if shot.use_previs:
                 anchor = stage
             plan = clamp_plan(
                 ShotPlan(
-                    prompt=project.prompt(shot),
+                    prompt=project.prompt(shot, state),
                     duration=shot.duration,
                     mode="i2v" if anchor else "t2v",
                     first_frame=str(anchor) if anchor else None,
@@ -262,35 +286,65 @@ async def produce(
                 settings,
             )
             record = {
+                "scene": shot.scene,
+                "anchor_shot": source,
+                "story_before": state.model_dump(),
                 "plan": plan.model_dump(mode="json"),
                 "seed_base": project.seed + 12 * i,
                 "takes": [],
                 "previs": str(stage) if stage else None,
             }
             if vision:
-                record["solo_references"] = {n: str(solo[n]) for n in shot.cast if n in solo}
+                record["solo_references"] = {n: str(solo[n]) for n in shot.cast if n in solo and not project.actors[n].portraits}
             report["shots"].append(record)
-            pick = await choose(
-                project,
-                shot,
-                client,
-                plan,
-                folder,
-                settings,
-                vision,
-                record,
-                checkpoint,
-                wardrobes,
-                solo,
+            if reuse and i in reuse:
+                # Rebuild the timeline from server-owned, already graded takes.
+                prior = reuse[i]
+                record.update(
+                    takes=prior["takes"],
+                    selected=prior["selected"],
+                    reused=True,
+                    seed_base=prior["seed_base"],
+                )
+                winner = next(t for t in record["takes"] if t["name"] == record["selected"])
+                if not winner["eligible"]:
+                    raise MediaError("cannot reuse a rejected take")
+                pick = ShotQualityReport(**winner["inspection"])
+                if vision and len(shot.cast) == 1 and pick.contact_sheet_path:
+                    solo.setdefault(next(iter(shot.cast)), Path(pick.contact_sheet_path))
+                for actor, evidence in winner.get("wardrobe", {}).items():
+                    wardrobes.setdefault(actor, Path(evidence["strip"]))
+            else:
+                pick = await choose(
+                    project,
+                    shot,
+                    client,
+                    plan,
+                    folder,
+                    settings,
+                    vision,
+                    record,
+                    checkpoint,
+                    wardrobes,
+                    solo,
+                )
+            previous = await asyncio.to_thread(
+                extract_last_frame, pick.clip_path, folder / "selected-last.jpg"
             )
-            previous = extract_last_frame(pick.clip_path, folder / "selected-last.jpg")
             record["last_frame"] = str(previous)
+            state = state.advance(shot.updates)
+            report["story"] = state.model_dump()
+            record["story_after"] = report["story"]
             picks.append(pick)
             checkpoint()
         master = output / "master.mp4"
         report["timeline"] = await asyncio.to_thread(mix, project, picks, master)
-        final = inspect_clip(
-            master, name="master", contact_sheet_out=output / "master.jpg", allow_static=True
+        final = await asyncio.to_thread(
+            inspect_clip,
+            master,
+            name="master",
+            contact_sheet_out=output / "master.jpg",
+            allow_static=True,
         )
         report["master"] = asdict(final)
         if not final.passed or abs(final.video_duration_s - report["timeline"]["frames"] / 24) > 1 / 24:
@@ -307,7 +361,18 @@ async def produce(
 
 def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("project", type=Path)
+    source = cli.add_mutually_exclusive_group(required=True)
+    source.add_argument("project", type=Path, nargs="?")
+    source.add_argument("--idea", help="write a new project from a premise")
+    cli.add_argument(
+        "--writer",
+        choices=["local", "cpu", "configured"],
+        help="local port 18084 (default), CPU port 18085 or configured LLM",
+    )
+    cli.add_argument("--shots", type=int, help="number of scripted shots (default 4)")
+    cli.add_argument("--duration", type=int, help="seconds per generated shot")
+    cli.add_argument("--takes", type=int, help="initial candidates per shot (default 1)")
+    cli.add_argument("--retakes", type=int, help="maximum extra attempts per shot (default 1)")
     cli.add_argument("--out", type=Path, required=True, help="new output directory")
     cli.add_argument("--provider", choices=["mock", "omni"], default="mock")
     reviewers = cli.add_mutually_exclusive_group()
@@ -325,10 +390,63 @@ def main() -> int:
         help="Bob executable for 3D previs (auto-detected if omitted)",
     )
     previs_exec.add_argument("--blender", help="Blender executable or Python with bpy installed")
-    cli.add_argument("--previs-only", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--previs-only", action="store_true")
+    mode.add_argument(
+        "--plan-only", action="store_true", help="validate and export story without filming"
+    )
     args = cli.parse_args()
-    project = Project.load(args.project)
-    if args.previs_only:
+    limits = {
+        key: getattr(args, key) for key in Production.model_fields if getattr(args, key) is not None
+    }
+    if args.idea is not None:
+        if args.out.exists():
+            cli.error("output directory already exists")
+        try:
+            budget = Production(**limits)
+            if args.writer == "configured":
+                writer = Settings.from_env()
+                if not writer.llm_api_key and writer.llm_base_url == Settings().llm_base_url:
+                    cli.error("configure an LLM endpoint or API key for --writer configured")
+            else:
+                cpu = args.writer == "cpu"
+                writer = Settings(
+                    llm_base_url=f"http://127.0.0.1:{18085 if cpu else 18084}/v1",
+                    llm_model="realizer-writer" if cpu else "realizer-vision",
+                    llm_timeout=240,
+                )
+            script, project = asyncio.run(
+                write_project(
+                    args.idea, budget, writer, structured=args.writer in (None, "local", "cpu")
+                )
+            )
+        except (ValueError, RuntimeError) as exc:
+            cli.error(str(exc))
+        args.out.mkdir(parents=True, exist_ok=False)
+        save(
+            args.out / "brief.json",
+            {"idea": args.idea, "writer": writer.llm_model, "limits": budget.model_dump()},
+        )
+        save(args.out / "screenplay.json", script.model_dump(mode="json"))
+        save(args.out / "project.json", project.model_dump(mode="json", exclude_defaults=True))
+        outline = project.outline()
+        save(args.out / "outline.json", outline)
+        print(args.out / "project.json")
+        print(
+            f"Maximum video requests: {sum(s['max_generations'] for s in outline['shots'])}", flush=True
+        )
+        if args.plan_only:
+            return 0
+        args.out = args.out / "film"
+    else:
+        if args.writer or limits:
+            cli.error("writer and shot options require --idea")
+        project = Project.load(args.project)
+    if args.plan_only:
+        args.out.mkdir(parents=True, exist_ok=False)
+        save(args.out / "outline.json", project.outline())
+        print(args.out / "outline.json")
+    elif args.previs_only:
         args.out.mkdir(parents=True, exist_ok=False)
         if args.bob:
             executable, engine = args.bob, "bob"

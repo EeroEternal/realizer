@@ -19,7 +19,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install -e ".[dev,media,studio]"
+          pip install -e ".[dev,media,studio,cast]"
 
       - name: Test
         run: pytest -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cloud studio
+        run: |
+          node cloud/build.mjs
+          node --check cloud/public/cloud.js
+          node --test cloud/*.test.mjs

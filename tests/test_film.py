@@ -563,3 +563,4 @@ def test_bob_previs_validation_and_integration(tmp_path):
     assert data["shots"][0]["previs"] == str(shot_dir / "start.png")
     assert data["shots"][0]["plan"]["mode"] == "i2v"
     assert data["shots"][0]["plan"]["first_frame"] == str(shot_dir / "start.png")
+

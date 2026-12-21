@@ -11,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FilePath,
+    TypeAdapter,
     ValidationInfo,
     model_validator,
 )
@@ -31,11 +32,51 @@ class Spec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_strip_whitespace=True)
 
 
+View = Literal["front", "screen_left", "screen_right"]
+
+
+class ActorProfile(Spec):
+    appearance: str = Field(min_length=1)
+    costume: str = ""
+    views: dict[View, Asset] = Field(min_length=1)
+
+
+class VisualReference(Spec):
+    image: Asset
+    minimum: float | None = Field(default=None, ge=0, le=100)
+
+
 class Actor(Spec):
+    costume_reference: VisualReference | None = None
     appearance: str = Field(min_length=1)
     costume: str = ""
     portraits: list[Asset] = Field(default_factory=list, max_length=4)
     lines: dict[str, Asset] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_profile(cls, value, info: ValidationInfo):
+        if not isinstance(value, dict) or "profile" not in value:
+            return value
+        fields = value.copy()
+        if "portraits" in fields:
+            raise ValueError("choose profile or portraits")
+        path = TypeAdapter(Asset).validate_python(fields.pop("profile"), context=info.context)
+        try:
+            profile = ActorProfile.model_validate_json(path.read_bytes(), context={"base": path.parent})
+        except OSError as exc:
+            raise ValueError(f"cannot read actor profile {path}") from exc
+        views = profile.views.copy()
+        first = fields.pop("primary_view", "front" if "front" in views else next(iter(views)))
+        if not isinstance(first, str) or first not in views:
+            raise ValueError(f"missing profile view {first}")
+        portraits = [views.pop(first), *views.values()]
+        return {
+            "appearance": profile.appearance,
+            "costume": profile.costume,
+            "portraits": portraits,
+            **fields,
+        }
 
 
 Unit = Annotated[float, Field(ge=0, le=1)]
@@ -73,6 +114,7 @@ class Camera(Spec):
 
 
 class Track(Spec):
+    pan: float = Field(default=0, ge=-1, le=1)
     kind: Literal["dialogue", "foley", "ambience", "effects", "music", "reverb"]
     file: Asset
     start_s: float = Field(default=0, ge=0)
@@ -86,7 +128,82 @@ class ColorGrade(Spec):
     split_tone: float = Field(default=0, ge=-0.3, le=0.3)
 
 
+Text = Annotated[str, Field(min_length=1)]
+
+
+class Scene(Spec):
+    title: Text
+    setting: Text
+
+
+class Story(Spec):
+    facts: dict[Text, Text] = Field(default_factory=dict)
+    relationships: dict[Text, dict[Text, Text]] = Field(default_factory=dict)
+
+    def validate_people(self, actors: dict[str, Actor]) -> None:
+        for person, others in self.relationships.items():
+            if person not in actors or not others:
+                raise ValueError(f"unknown actor or empty relationship for {person}")
+            for other in others:
+                if other == person or other not in actors:
+                    raise ValueError(f"invalid relationship {person} -> {other}")
+
+    def check(self, expected: Story, number: int) -> None:
+        for key, value in expected.facts.items():
+            if self.facts.get(key) != value:
+                raise ValueError(f"shot {number} requires {key}={value}, got {self.facts.get(key)!r}")
+        for person, others in expected.relationships.items():
+            for other, value in others.items():
+                if self.relationships.get(person, {}).get(other) != value:
+                    raise ValueError(f"shot {number} requires relationship {person} -> {other}={value}")
+
+    def advance(self, updates: Story) -> Story:
+        state = self.model_copy(deep=True)
+        state.facts.update(updates.facts)
+        for person, others in updates.relationships.items():
+            state.relationships.setdefault(person, {}).update(others)
+        return state
+
+
+ProfileId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
+
+
+class Delivery(Spec):
+    emotion: Literal["natural", "soft", "urgent", "joy", "sad"] = "natural"
+    speed: float = Field(default=1, ge=0.7, le=1.4)
+
+
+class SceneAudio(Spec):
+    ambience: Literal["off", "room", "rain", "wind"] = "off"
+    effect: Literal["off", "steps", "tick", "knock", "click"] = "off"
+    offset: float = Field(default=0, ge=0, lt=15)
+    level: float = Field(default=-10, ge=-45, le=0)
+    intensity: Literal["quiet", "normal", "rise"] = "normal"
+
+
+class Speech(Delivery):
+    actor: Text
+    text: Text = Field(max_length=120, pattern=r"[一-鿿]")
+    start: float = Field(default=0.3, ge=0, lt=15)
+    align: bool = False
+
+
+class Sound(Spec):
+    profiles: dict[Text, ProfileId] = Field(default_factory=dict)
+    animate_lips: bool = False
+    voices: dict[Text, Annotated[int, Field(ge=0, le=173)]] = Field(default_factory=dict)
+    music: Literal["off", "warm", "mystery", "bright"] = "off"
+    music_db: float = Field(default=-16, ge=-45, le=0)
+    original_db: float | None = Field(default=-18, ge=-60, le=0)
+
+
 class Shot(Spec):
+    acoustics: SceneAudio = Field(default_factory=SceneAudio)
+    dialogue: list[Speech] = Field(default_factory=list, max_length=8)
+    scene: Text | None = None
+    resume_scene: bool = False
+    requires: Story = Field(default_factory=Story)
+    updates: Story = Field(default_factory=Story)
     lighting: str | None = Field(default=None, min_length=1)
     max_luma_jump: float | None = Field(default=None, ge=0, le=255)
     min_identity: float | None = Field(default=None, ge=0, le=100)
@@ -107,6 +224,12 @@ class Shot(Spec):
 
 
 class Project(Spec):
+    sound: Sound = Field(default_factory=Sound)
+    scene_references: dict[Text, VisualReference] = Field(default_factory=dict)
+    scenes: dict[Text, Scene] = Field(default_factory=dict)
+    story: Story = Field(default_factory=Story)
+    duck_music: bool = False
+    export_dialogue: bool = False
     color_grade: ColorGrade | None = None
     title: str = Field(min_length=1)
     actors: dict[str, Actor] = Field(default_factory=dict)
@@ -120,14 +243,31 @@ class Project(Spec):
 
     @model_validator(mode="after")
     def check_cast(self):
+        if (self.sound.voices.keys() | self.sound.profiles.keys()) - self.actors.keys():
+            raise ValueError("voice for unknown actor")
+        if self.scene_references.keys() - self.scenes.keys():
+            raise ValueError("reference for an unknown scene")
         solo = set()
+        seen_scenes = set()
+        state = self.story
+        state.validate_people(self.actors)
         for i, shot in enumerate(self.shots):
+            if (self.scenes or shot.scene is not None) and shot.scene not in self.scenes:
+                raise ValueError(f"shot {i + 1}: missing or unknown scene {shot.scene!r}")
+            if shot.resume_scene and (not shot.scene or shot.scene not in seen_scenes):
+                raise ValueError(f"shot {i + 1}: no earlier shot in this scene")
+            seen_scenes.add(shot.scene)
+            shot.requires.validate_people(self.actors)
+            shot.updates.validate_people(self.actors)
+            state.check(shot.requires, i + 1)
+            state = state.advance(shot.updates)
             if i == 0 and shot.continue_previous:
                 raise ValueError("first shot cannot continue a previous shot")
             if (
                 sum(
                     [
                         shot.continue_previous,
+                        shot.resume_scene,
                         shot.first_frame is not None,
                         shot.portrait_of is not None,
                         shot.use_previs,
@@ -136,6 +276,13 @@ class Project(Spec):
                 > 1
             ):
                 raise ValueError(f"shot {i + 1}: only one first-frame source is supported")
+            if shot.acoustics.effect != "off" and shot.acoustics.offset >= shot.duration:
+                raise ValueError("音效起点超出镜头")
+            if len({line.start for line in shot.dialogue}) != len(shot.dialogue):
+                raise ValueError(f"第 {i + 1} 镜台词起点重复")
+            for line in shot.dialogue:
+                if line.actor not in shot.cast or line.start >= shot.duration:
+                    raise ValueError(f"shot {i+1}: invalid speaker or dialogue start")
             for name, role in shot.cast.items():
                 if name not in self.actors:
                     raise ValueError(f"unknown actor {name}")
@@ -157,12 +304,61 @@ class Project(Spec):
                 raise ValueError("imported clips cannot request retakes")
         return self
 
-    def prompt(self, shot: Shot) -> str:
+    def visual_targets(self, shot: Shot):
+        costumes = {
+            name: self.actors[name].costume_reference
+            for name in shot.cast if self.actors[name].costume_reference
+        }
+        return costumes, self.scene_references.get(shot.scene)
+
+    def anchor_shots(self) -> list[int | None]:
+        """One-based source shot numbers for last-frame transitions."""
+        latest = {}
+        anchors = []
+        for number, shot in enumerate(self.shots, 1):
+            anchor = number - 1 if shot.continue_previous else None
+            if shot.resume_scene:
+                anchor = latest[shot.scene]
+            anchors.append(anchor)
+            if shot.scene:
+                latest[shot.scene] = number
+        return anchors
+
+    def outline(self) -> dict:
+        state = self.story
+        shots = []
+        for number, (shot, anchor) in enumerate(zip(self.shots, self.anchor_shots()), 1):
+            shots.append(
+                {
+                    "shot": number,
+                    "scene": shot.scene,
+                    "anchor_shot": anchor,
+                    "prompt": self.prompt(shot, state),
+                    "updates": shot.updates.model_dump(),
+                    "max_generations": 0 if shot.sources else shot.takes + shot.retakes,
+                }
+            )
+            state = state.advance(shot.updates)
+        return {"title": self.title, "shots": shots, "planned_final_story": state.model_dump()}
+
+    def prompt(self, shot: Shot, state: Story | None = None) -> str:
+        state = self.story if state is None else state
         camera = shot.camera
         parts = [shot.prompt, f"{camera.lens_mm:g}mm lens, {camera.movement}."]
+        if shot.scene:
+            parts.append(f"Setting: {self.scenes[shot.scene].setting}")
+        for key, value in state.facts.items():
+            parts.append(f"Story context before this shot: {key} = {value}")
+        for person, others in state.relationships.items():
+            for other, value in others.items():
+                if person in shot.cast or other in shot.cast:
+                    parts.append(f"Relationship context: {person} toward {other}: {value}")
         if shot.lighting:
             parts.append(f"Lighting: {shot.lighting}")
         for name in shot.cast:
             actor = self.actors[name]
             parts.append(f"{name}: {actor.appearance}. {actor.costume}")
+        for line in shot.dialogue:
+            parts.append(f'At {line.start:g}s, {line.actor} speaks Mandarin ({line.emotion}, {line.speed:g}x): “{line.text}”. '
+                         'Match visible lip movements to the words. No on-screen text.')
         return "\n".join(parts)
