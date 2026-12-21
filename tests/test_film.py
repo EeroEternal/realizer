@@ -493,3 +493,73 @@ def test_retake_uses_best_review_without_changing_brief(tmp_path, monkeypatch):
     ]
     assert [t["revised_from"] for t in shot["takes"][2:]] == ["take-01", "take-03"]
     assert shot["selected"] == "take-04"
+
+
+def test_bob_previs_script_and_fov():
+    from realizer.film_previs_bob import build_pipe, lens_mm_to_vfov
+
+    assert 23.0 < lens_mm_to_vfov(50, 672, 384) < 23.5
+    assert 32.5 < lens_mm_to_vfov(35, 672, 384) < 33.0
+    script = build_pipe(
+        {
+            "camera": {
+                "lens_mm": 35,
+                "start": [0, -7, 1.5],
+                "end": [0, -5, 1.5],
+                "target": [0, 0, 1],
+            },
+            "cast": {"Lin": {"start": [-1, 0, 0], "end": [0, 0, 0]}},
+        }
+    )
+    assert "progress = 0.0" in script
+    assert "cast_0_lin = join(" in script
+    assert "render(size=(672, 384)" in script
+
+
+def test_bob_previs_validation_and_integration(tmp_path):
+    from realizer.film_previs_bob import find_bob
+
+    project = Project(
+        title="previs",
+        actors={"Lin": {"appearance": "pilot"}},
+        shots=[
+            {
+                "prompt": "pier",
+                "cast": {"Lin": {"start": [-1, 0, 0], "end": [0, 0, 0]}},
+                "camera": {"lens_mm": 35, "start": [0, -7, 1.5], "end": [0, -5, 1.5]},
+                "use_previs": True,
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="use_previs needs --bob or --blender"):
+        asyncio.run(film.produce(project, tmp_path / "missing", Settings(h3_provider="mock")))
+    with pytest.raises(ValueError, match="not both"):
+        asyncio.run(
+            film.produce(
+                project,
+                tmp_path / "both",
+                Settings(h3_provider="mock"),
+                blender="blender",
+                bob="auto",
+            )
+        )
+    try:
+        bob_bin = find_bob()
+    except FileNotFoundError:
+        pytest.skip("bob executable not available")
+    out = tmp_path / "bob-run"
+    master = asyncio.run(
+        film.produce(project, out, Settings(h3_provider="mock"), bob=bob_bin)
+    )
+    assert master.exists()
+    shot_dir = out / "shot-001"
+    for name in ("stage.pipe", "stage.glb", "start.png", "middle.png", "end.png"):
+        assert (shot_dir / name).is_file()
+    start_img = Image.open(shot_dir / "start.png")
+    end_img = Image.open(shot_dir / "end.png")
+    assert start_img.size == (672, 384)
+    assert np.mean(np.abs(np.asarray(start_img, dtype=float) - np.asarray(end_img, dtype=float))) > 1.0
+    data = json.loads((out / "report.json").read_text())
+    assert data["shots"][0]["previs"] == str(shot_dir / "start.png")
+    assert data["shots"][0]["plan"]["mode"] == "i2v"
+    assert data["shots"][0]["plan"]["first_frame"] == str(shot_dir / "start.png")
