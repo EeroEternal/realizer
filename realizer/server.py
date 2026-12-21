@@ -70,6 +70,12 @@ class NewProject(BaseModel):
     script: str
 
 
+class ImportTask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=200)
+
+
 class ProjectPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -285,6 +291,14 @@ def create_app(
     async def create_project(body: NewProject) -> dict:
         try:
             project = _projects().create_project(body.title, body.script)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.post("/api/projects/import")
+    async def import_project(body: ImportTask) -> dict:
+        try:
+            project = _projects().import_task(body.task_id)
         except ProjectError as exc:
             raise _project_http_error(exc) from exc
         return {"project": _project_detail(_projects(), project)}

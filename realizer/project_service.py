@@ -37,6 +37,7 @@ from .film_project import Shot as FilmShot
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import extract_last_frame
 from .project_store import ProjectStore, _atomic_write_json
+from .task_import import import_task as import_task_from_report
 from .projects import (
     ChatMessage,
     Project,
@@ -111,6 +112,10 @@ class ProjectService:
 
     def create_project(self, title: str, script: str) -> Project:
         return self.store.create_project(title, script)
+
+    def import_task(self, task_id: str) -> Project:
+        """Import an existing task report/media as a new editable Studio project."""
+        return import_task_from_report(self.store, task_id)
 
     def get_project(self, project_id: str) -> Project:
         return self.store.load(project_id)

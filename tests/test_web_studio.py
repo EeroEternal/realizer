@@ -379,6 +379,15 @@ def test_existing_index_links_to_studio(client: TestClient):
     assert "Studio" in response.text
 
 
+def test_studio_task_import_ui_is_wired():
+    script = (WEB / "studio.js").read_text(encoding="utf-8")
+    assert "/api/projects/import" in script
+    assert "/api/film-tasks" in script
+    assert "import-task-select" in script
+    assert "import-task-submit" in script
+    assert "导入已有 Task" in script
+
+
 def test_studio_javascript_has_valid_syntax():
     node = shutil.which("node")
     if node is None:

@@ -308,10 +308,38 @@ function renderProjectList() {
   form.append(titleField, scriptField, submit, status);
   form.addEventListener("submit", createProject);
 
-  layout.append(projectsSection, form);
+  const importPanel = makeElement("div", "new-project-panel import-panel");
+  importPanel.append(
+    makeElement("h2", "", "导入已有 Task"),
+    makeElement(
+      "p",
+      "panel-description",
+      "把一个已有 task 的剧本、分镜、生成结果和 review 复制成一个可继续编辑的 Studio 项目；不会修改原 task。",
+    ),
+  );
+  const importField = makeElement("div", "field");
+  const importLabel = makeElement("label", "", "选择 Task");
+  importLabel.htmlFor = "import-task-select";
+  const importSelect = makeElement("select", "text-input");
+  importSelect.id = "import-task-select";
+  importSelect.disabled = true;
+  const importButton = makeElement("button", "button button--primary", "导入为 Studio 项目");
+  importButton.type = "button";
+  importButton.id = "import-task-submit";
+  importButton.disabled = true;
+  const importStatus = makeElement("p", "form-status");
+  importStatus.id = "import-task-status";
+  importStatus.setAttribute("role", "status");
+  importStatus.setAttribute("aria-live", "polite");
+  importField.append(importLabel, importSelect);
+  importPanel.append(importField, importButton, importStatus);
+  importButton.addEventListener("click", importTaskFromExisting);
+
+  layout.append(projectsSection, form, importPanel);
   section.append(heading, layout);
   app.replaceChildren(section);
   void loadProjects();
+  void loadImportCandidates();
 }
 
 async function loadProjects() {
@@ -411,6 +439,74 @@ async function createProject(event) {
       titleInput.disabled = false;
       scriptInput.disabled = false;
     }
+  }
+}
+
+async function loadImportCandidates() {
+  const select = document.getElementById("import-task-select");
+  const submit = document.getElementById("import-task-submit");
+  const status = document.getElementById("import-task-status");
+  if (!select || !submit || !status) return;
+  try {
+    const response = await fetch("/api/film-tasks", {
+      headers: { Accept: "application/json" },
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      const body = record(payload);
+      throw new Error(asText(body?.detail, `HTTP ${response.status}`));
+    }
+    const tasks = Array.isArray(record(payload)?.tasks) ? record(payload).tasks : [];
+    select.replaceChildren();
+    if (tasks.length === 0) {
+      const option = makeElement("option", "", "暂无可导入的 Task");
+      option.value = "";
+      select.append(option);
+      select.disabled = true;
+      submit.disabled = true;
+      return;
+    }
+    for (const task of tasks) {
+      const id = asText(task?.id, "");
+      if (!id) continue;
+      const option = makeElement("option", "", `${asText(task?.title, id)} · ${id} · ${asText(task?.status, "unknown")}`);
+      option.value = id;
+      select.append(option);
+    }
+    select.disabled = false;
+    submit.disabled = false;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "未知错误";
+    setFormStatus(status, `无法读取已有 Task：${message}`, "error");
+  }
+}
+
+async function importTaskFromExisting() {
+  const select = document.getElementById("import-task-select");
+  const submit = document.getElementById("import-task-submit");
+  const status = document.getElementById("import-task-status");
+  if (!select || !submit || !status) return;
+  const taskId = select.value;
+  if (!taskId) {
+    setFormStatus(status, "请先选择一个已有 Task。", "error");
+    return;
+  }
+  submit.disabled = true;
+  select.disabled = true;
+  setFormStatus(status, "正在导入 Task…");
+  try {
+    const payload = await apiRequest("/api/projects/import", {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskId }),
+    });
+    const project = projectFromPayload(payload);
+    announce(`已从 Task ${taskId} 导入项目 ${asText(project.title, project.id)}。`);
+    window.location.assign(`/studio/${encodeURIComponent(project.id)}?tab=script`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "未知错误";
+    setFormStatus(status, `导入失败：${message}`, "error");
+    submit.disabled = false;
+    select.disabled = false;
   }
 }
 

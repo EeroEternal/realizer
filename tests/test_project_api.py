@@ -148,6 +148,10 @@ class FakeProjectService:
         self._record("create_project", title, script)
         return self.store.create_project(title, script)
 
+    def import_task(self, task_id: str) -> Project:
+        self._record("import_task", task_id)
+        return self.store.create_project("Imported", "Imported script")
+
     def get_project(self, project_id: str) -> Project:
         self._record("get_project", project_id)
         return self.store.load(project_id)
@@ -265,6 +269,17 @@ def test_create_and_list_projects_use_the_service(
         "accepted_count",
         "cover_url",
     }
+
+
+def test_import_task_uses_service_and_returns_new_project(
+    client: TestClient, fake_service: FakeProjectService
+):
+    response = client.post("/api/projects/import", json={"task_id": "legacy-task"})
+    assert response.status_code == 200
+    payload = response.json()["project"]
+    assert payload["title"] == "Imported"
+    assert payload["script"] == "Imported script"
+    assert ("import_task", "legacy-task") in fake_service.calls
 
 
 def test_detail_returns_full_state_and_confined_media_urls(

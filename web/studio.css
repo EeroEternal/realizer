@@ -1483,3 +1483,16 @@ select.text-input:disabled {
     transform: none;
   }
 }
+
+.import-panel {
+  position: static;
+  margin-top: 16px;
+}
+
+.import-panel .text-input {
+  width: 100%;
+}
+
+.import-panel .form-status {
+  margin-bottom: 0;
+}
