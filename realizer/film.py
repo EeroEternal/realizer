@@ -12,6 +12,8 @@ from pathlib import Path
 
 from .config import Settings
 from .film_mix import mix
+from .film_previs_bob import find_bob
+from .film_previs_bob import render as render_bob_previs
 from .film_project import Project, Shot
 from .film_review import DIRECTIONS, grade, review_frames
 from .film_wardrobe import inspect_wardrobe
@@ -27,15 +29,18 @@ def save(path: Path, payload: dict) -> None:
     tmp.replace(path)
 
 
-def preview(shot: Shot, folder: Path, executable: str) -> Path:
+def preview(shot: Shot, folder: Path, executable: str, *, engine: str = "auto") -> Path:
+    payload = {
+        "out": str(folder.resolve()),
+        **shot.model_dump(mode="json", include={"camera", "cast", "duration"}),
+    }
     job = folder / "previs.json"
-    save(
-        job,
-        {
-            "out": str(folder.resolve()),
-            **shot.model_dump(mode="json", include={"camera", "cast", "duration"}),
-        },
+    save(job, payload)
+    use_bob = engine == "bob" or (
+        engine == "auto" and "bob" in Path(executable).name.lower()
     )
+    if use_bob:
+        return render_bob_previs(payload, executable)
     script = Path(__file__).with_name("film_previs.py")
     if "python" in Path(executable).name.lower():
         cmd = [executable, str(script), str(job)]
@@ -198,18 +203,21 @@ async def produce(
     *,
     vision: bool = False,
     blender: str | None = None,
+    bob: str | None = None,
 ) -> Path:
     provider = settings.h3_provider
     if provider not in ("mock", "omni"):
         raise ValueError("Film Studio V2 supports mock and omni only")
+    if blender and bob:
+        raise ValueError("choose --bob or --blender, not both")
     if not vision and any(shot.min_identity is not None for shot in project.shots):
         raise ValueError("min_identity requires --vision or --local-vision")
     if vision and not settings.llm_vision:
         raise ValueError("vision disabled by settings")
     if vision and not settings.llm_api_key and settings.llm_base_url == Settings().llm_base_url:
         raise ValueError("set REALIZER_LLM_API_KEY or configure a local vision model")
-    if not blender and any(shot.use_previs for shot in project.shots):
-        raise ValueError("use_previs needs --blender")
+    if not (blender or bob) and any(shot.use_previs for shot in project.shots):
+        raise ValueError("use_previs needs --bob or --blender")
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     settings = settings.model_copy(update={"data_dir": str(output / "cache")})
@@ -233,7 +241,12 @@ async def produce(
         for i, shot in enumerate(project.shots):
             folder = output / f"shot-{i + 1:03}"
             folder.mkdir()
-            stage = preview(shot, folder, blender) if blender else None
+            if bob:
+                stage = preview(shot, folder, bob, engine="bob")
+            elif blender:
+                stage = preview(shot, folder, blender, engine="blender")
+            else:
+                stage = None
             anchor = previous if shot.continue_previous else shot.first_frame
             if shot.portrait_of is not None:
                 anchor = project.actors[shot.portrait_of].portraits[0]
@@ -304,16 +317,32 @@ def main() -> int:
     reviewers.add_argument(
         "--vision", action="store_true", help="send references and sheets to configured LLM"
     )
-    cli.add_argument("--blender", help="Blender executable or Python with bpy installed")
+    previs_exec = cli.add_mutually_exclusive_group()
+    previs_exec.add_argument(
+        "--bob",
+        nargs="?",
+        const="auto",
+        help="Bob executable for 3D previs (auto-detected if omitted)",
+    )
+    previs_exec.add_argument("--blender", help="Blender executable or Python with bpy installed")
     cli.add_argument("--previs-only", action="store_true")
     args = cli.parse_args()
     project = Project.load(args.project)
     if args.previs_only:
         args.out.mkdir(parents=True, exist_ok=False)
+        if args.bob:
+            executable, engine = args.bob, "bob"
+        elif args.blender:
+            executable, engine = args.blender, "blender"
+        else:
+            try:
+                executable, engine = find_bob(), "bob"
+            except FileNotFoundError:
+                executable, engine = "blender", "blender"
         for i, shot in enumerate(project.shots, 1):
             folder = args.out / f"shot-{i:03}"
             folder.mkdir()
-            print(preview(shot, folder, args.blender or "blender"))
+            print(preview(shot, folder, executable, engine=engine))
     else:
         settings = Settings.from_env() if args.vision or args.provider == "omni" else Settings()
         if args.local_vision:
@@ -335,6 +364,7 @@ def main() -> int:
                     settings,
                     vision=args.vision or args.local_vision,
                     blender=args.blender,
+                    bob=args.bob,
                 )
             )
         )

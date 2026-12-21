@@ -80,13 +80,18 @@ uv run --extra studio realizer-film examples/film.json --provider omni --out dat
 
 对比度和伽马的默认值为 1，饱和度默认为 1，设为 0 可去色。分离色调 `split_tone` 范围为 −0.3 至 0.3，正值使暗部偏蓝、高光偏红，负值反向，默认 0。省略整个配置可跳过调色。
 
-## Blender 预演
+## 3D 预演（Bob / Blender）
 
 ```bash
-uv run --extra studio realizer-film examples/film.json --previs-only --out data/ferry-layout
+uv run --extra studio realizer-film examples/film.json --previs-only --bob --out data/ferry-layout
 ```
 
-默认调用 blender，也可用 `--blender /path/to/python` 指向已安装 bpy 的 Python。camera 的 start、end、target 和演员的 start、end 使用 Blender 三维坐标。每镜输出 stage.blend 和首、中、尾三张 PNG，角色用几何体表示。正式生成时附加 `--blender blender` 可一并渲染预演。仅在 use_previs 为真时将预演首帧传给生成端，完整三维轨迹不会传入 H3。
+支持使用 **Bob**（推荐，单文件零依赖、毫秒级启动）或 **Blender** 渲染 3D 预演：
+- `--bob [PATH]`：使用 Bob 渲染；省略路径时自动按 `REALIZER_BOB_BIN`、`PATH` 中的 `bob`、`~/github/bob/dist/bob-linux-x86_64` 顺序查找。每镜输出 `stage.pipe`、`stage.glb` 和首、中、尾三张 PNG（`start.png`、`middle.png`、`end.png`）。
+- `--blender PATH`：使用 Blender 或已安装 `bpy` 的 Python，每镜输出 `stage.blend` 和三张 PNG。
+- `--previs-only` 未指定引擎时，会优先自动使用 Bob，找不到再回退到 `blender`。
+
+`camera` 的 `start`、`end`、`target` 和演员的 `start`、`end` 使用 Z-up 三维坐标，角色用几何体表示。正式生成时附加 `--bob`（或 `--blender blender`）可一并渲染预演。仅在 `use_previs` 为真时将预演首帧传给生成端，完整三维轨迹不会传入 H3。
 
 ## 声音与导出
 
