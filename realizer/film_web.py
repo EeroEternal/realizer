@@ -212,20 +212,23 @@ def revision_plan(project, report, change: Revision):
     return {i: shot for i, shot in enumerate(shots) if i + 1 not in redo}
 
 
-def studio_router(settings: Settings, engine, web: Path) -> APIRouter:
+def studio_router(
+    settings: Settings, engine, web: Path, *, include_page: bool = True
+) -> APIRouter:
     router = APIRouter()
     root = Path(settings.data_dir).resolve() / "studio"
     active = set()
 
-    @router.get("/studio")
-    async def page():
-        return FileResponse(web / "studio.html")
+    if include_page:
+        @router.get("/studio")
+        async def page():
+            return FileResponse(web / "studio.html")
 
-    @router.get("/studio/{file}")
-    async def assets(
-        file: Literal["studio.css", "studio.js", "umbrella.png", "demo.json"],
-    ):
-        return FileResponse(web / file)
+        @router.get("/studio/{file}")
+        async def assets(
+            file: Literal["studio.css", "studio.js", "umbrella.png", "demo.json"],
+        ):
+            return FileResponse(web / file)
 
     @router.post("/api/studio/write")
     async def write(request: Idea):

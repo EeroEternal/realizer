@@ -6,6 +6,9 @@ venv/
 *.egg-info/
 .pytest_cache/
 
+# Generated at AgentDirector startup (installed skills / agent profile)
+.opencode/
+
 # Runtime data: generated clips, frames, SQLite session store
 data/
 

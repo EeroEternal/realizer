@@ -30,6 +30,7 @@ realizer = "realizer.cli:main"
 realizer-film = "realizer.film:main"
 realizer-cast = "realizer.film_cast:main"
 realizer-performance = "realizer.film_performance:main"
+realizer-agent-film = "realizer.agent_film:main"
 
 [tool.setuptools]
 packages = ["realizer"]
