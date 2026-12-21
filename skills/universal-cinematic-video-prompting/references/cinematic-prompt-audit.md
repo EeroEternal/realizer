@@ -18,6 +18,52 @@ Score each item 0 (missing/conflicting), 1 (partially clear), or 2 (clear):
 
 The score measures prompt clarity, not predicted model quality.
 
+## Mandatory self-review gate
+
+A drafted prompt is never final. Before delivery, re-read the complete output
+(the shot brief, `storyboard_prompt`, and the final model prompt) against every
+scorecard item and the checks below.
+
+**Blocking (any one means the result does NOT pass; revise and re-audit):**
+
+- Any contradiction inside one field or between fields: camera static vs
+  moving; framing vs subject count; left/right written from the frame vs the
+  character; light source side vs source position; prop hand/owner/state;
+  action order; ending state; duration; sound event or duplicated notification.
+- Any impossible instruction: profile + direct-to-camera eyeline, top-down
+  handedness error, invalid device gesture/UI, message typed in an impossible
+  time, unreadable required screen text.
+- Missing, paraphrased, duplicated, or invented beat, dialogue, screen text,
+  continuity mode, or reference; undefined/misassigned reference label.
+- Duration cannot fit scripts/pauses/action/camera move, or exceeds model
+  limits; prompt length/format violates the adapter.
+- Output includes extra keys or audit commentary when the caller requested a
+  strict schema/JSON.
+
+**Non-blocking:** optional polish, preference for a different lens or beat
+emphasis that does not contradict the brief.
+
+**Procedure:**
+
+1. Serialize the complete draft output exactly as it will be returned.
+2. Re-read that final serialized text (shot brief, `storyboard_prompt`, and
+   final model prompt) from start to finish.
+3. Audit every category and record an explicit line in your working notes:
+   `[category] PASS` or `[category] FAIL: <concrete defect>`. A category
+   without an explicit PASS/FAIL line counts as FAIL (gate incomplete).
+   Mechanical scans are required, not optional: enumerate every visible or
+   photo/screen character and verify ethnicity/nationality + skin tone is
+   explicit in the English prompt; enumerate all left/right phrases and resolve
+   them by camera angle; enumerate device/UI actions and check real direction/
+   semantics; enumerate all always/never/only rules; trace prop owner/hand/
+   state; count dialogue/action against duration; list sound events with one
+   cause/moment.
+4. Fix causes once and propagate to all dependent fields/sentences; re-
+   serialize and restart the gate at the first category.
+5. Deliver only after all categories show PASS on the final serialized text.
+   If a required fact is missing, choose one conservative consistent
+   assumption and state it in rationale/risks.
+
 ## Common failures
 
 ### Overloaded action

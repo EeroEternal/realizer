@@ -1,6 +1,6 @@
 ---
 name: universal-cinematic-video-prompting
-description: Model-agnostic cinematic video prompting for AI filmmaking. Use to design, write, adapt, audit, and debug prompts across video models such as MiniMax H3, Seedance, Veo, Sora, Kling, Wan, Runway, Luma, and future models. Supports text-to-video, image-to-video, first/last-frame conditioning, reference-driven generation, dialogue, sound, multi-shot continuity, and shot-level production.
+description: "Design, adapt, and audit cinematic video prompts for AI video models (H3, Veo, Sora, Kling, Seedance, Wan, Runway). Use when turning a storyboard or shot design into a model-ready prompt."
 ---
 
 # Universal Cinematic Video Prompting
@@ -8,6 +8,27 @@ description: Model-agnostic cinematic video prompting for AI filmmaking. Use to 
 ## Mission
 
 Translate a filmmaker's intention, screenplay, storyboard, shot list, visual references, and production constraints into model-appropriate prompts for AI video generation.
+
+## Inputs and outputs
+
+Typical input:
+
+- a confirmed storyboard or shot design (from `script-to-storyboard` or the user);
+- a single shot brief, scene description, or screenshot/first frame;
+- reference images/video/audio with assigned roles;
+- target model, interface, duration, aspect ratio, and audio constraints;
+- continuity context (previous end state, first/last frame, style bible).
+
+Typical output for each shot:
+
+- **Shot size and composition** (framing, angle, lens/DOF, subject placement, headroom);
+- **Blocking and performance** (start/end positions, movement path, facing, eyeline, gesture, expression);
+- **Camera** (one dominant movement, direction/speed/endpoint; translation vs rotation vs zoom);
+- **Lighting and atmosphere** (source, direction, softness, contrast, palette);
+- **Sound** (dialogue, physical SFX, ambience, non-diegetic music);
+- **Action timeline and duration**;
+- **Continuity and reference constraints**;
+- **Model-adapted final prompt** for the selected model/interface.
 
 This skill has two independent layers:
 
@@ -68,6 +89,7 @@ Maintain a continuity ledger for projects with recurring characters or locations
 
 For each character:
 - Stable identity traits and approved reference(s).
+- Ethnicity/nationality, skin tone, and age presentation — explicitly required for every character, including photo-only, screen-only, voice-only, and background figures; if unspecified, derive one conservative consistent default from the story's language/setting (a Chinese-language contemporary story defaults to Chinese/East Asian) and apply it across the whole cast.
 - Hair, makeup, age presentation, body proportions, wardrobe, accessories.
 - Voice identity, if audio generation is used.
 - Character-specific behavior and performance range.
@@ -142,6 +164,19 @@ Before converting to model syntax, formulate a compact shot description with the
 
 These are planning concepts, not mandatory literal keys in a model prompt. Do not emit them as JSON unless the user asks for a structured intermediate representation.
 
+Prompt-writing rules that apply across models:
+
+- Use one dominant camera movement per shot; add at most a few supporting modifiers, and state translation, rotation, zoom, and focus separately.
+- Separate **camera motion** from **subject motion**: say what the camera does and what the subject does independently.
+- For text-to-video, describe the full visible scene, action, camera, light, style, and audio in a clear order.
+- For image-to-video, do not re-describe everything already visible in the image; describe what moves, changes, and how the camera behaves, while anchoring identity to the reference frame.
+- For first/last-frame conditioning, describe a plausible continuous bridge from the opening state to the ending state.
+- Give each dialogue line a speaker and speaking order; quote exact wording in the user's language.
+- Translate emotion into observable behavior; avoid vague praise adjectives as substitutes for concrete visual description.
+- Prefer positive descriptions of the target image; keep prohibitions few and critical.
+- Follow the model's documented prompt ordering (some families lead with cinematography, others put camera at the end); verify in the current adapter before serializing.
+- Use templates in `references/prompt-structure-templates.md` as a starting point, then tailor to the model and shot.
+
 ### Phase 6 — Adapt to the target model
 
 Use the current model adapter reference for the selected model. If none is available:
@@ -155,45 +190,110 @@ Use the current model adapter reference for the selected model. If none is avail
 
 Do not claim that a model supports synchronized dialogue, multiple reference roles, negative prompts, first/last-frame control, or a particular duration unless verified for the relevant model/version/interface.
 
-### Phase 7 — Audit before delivery
+### Phase 7 — Mandatory self-review gate (must pass before delivery)
 
-**Intent and mode**
-- Is the generation mode correct?
-- Are all references mapped and used consistently?
-- Does the prompt match the selected model's current syntax?
+The self-review is a required second pass over the **final serialized output**
+(the complete `storyboard_prompt`, final model prompt, and any structured
+fields as they will be returned), never over an outline or mental draft. Never
+deliver the first draft prompt.
 
-**Identity and continuity**
-- Are identity, wardrobe, props, and location consistent?
-- Are screen positions, facing directions, eyelines, and movement paths clear?
-- Does the opening frame actually contain the subjects described as already present?
+**Operating protocol (execute in order)**
+1. Serialize the complete draft output exactly as it will be returned.
+2. Re-read that final serialized text from start to finish.
+3. Audit all categories below in order. In your working notes/reasoning, write
+   one explicit line per category:
+   `[category name] PASS` or `[category name] FAIL: <concrete defect>`.
+   A category with no explicit PASS/FAIL line counts as FAIL (gate incomplete).
+4. If any category is FAIL, list the concrete defects, fix the root cause and
+   every dependent field/sentence, re-serialize the complete output, then
+   restart the gate at category 1. Do not return while any FAIL, unchecked
+   category, or newly introduced defect remains.
+5. Return only after all categories show PASS on the final serialized text.
+6. Keep PASS/FAIL lines in internal working notes only; for strict JSON
+   callers, return only the requested object with no added keys.
 
-**Cinematography**
-- Is shot size specified where important?
-- Are camera translation, rotation, zoom, and focus distinguished?
-- Can the requested composition physically show all required subjects?
-- Are camera instructions contradictory?
+**Mechanical checks (must be performed in the relevant category, not skipped)**
+- Enumerate every character visible on screen, in photos, or on screens and
+  verify their ethnicity/nationality and skin tone from the character bible are
+  explicitly written into the English prompt; an English prompt without an
+  ethnicity anchor defaults to Western faces. Also check hair/clothing cues do
+  not contradict that ethnicity.
+- Enumerate every `左/右/前/后` or screen-side phrase and resolve it as
+  frame-relative or character-relative using the stated camera angle.
+- Enumerate every device/UI action and verify real-world direction/semantics
+  (content follows the finger; swipe-down does not exit an app; a tap opens a
+  detail page; typing takes time; one notification per delivery).
+- Enumerate every `always/never/only/must/唯一/始终/只` constraint and verify
+  it against the prompt and the shot brief.
+- Trace every prop/device/document: owner, hand, state at start/end and from
+  the previous end state.
+- Count spoken characters/words per second plus pauses, reactions, and camera
+  moves against the duration.
+- List every sound event with one cause and moment; flag duplicates or
+  impossible sources.
 
-**Action and duration**
-- Are actions chronological and causally possible?
-- Is the action density plausible for the clip duration?
-- Is there enough time for dialogue, pauses, and reactions?
-- Is the ending state clear?
+**Blocking defects (any one fails the gate)**
+- A contradiction between the shot brief/storyboard and the prompt, or between
+  `storyboard_prompt` and `plan.prompt` (composition, lighting side, left/
+  right, prop hand/state, action order, camera, sound, duration, ending state).
+- An impossible or contradictory instruction (locked-off vs moving camera;
+  lens/shot size vs visible subjects; light source side vs source/position;
+  profile vs eyeline; device UI/gesture; action timing).
+- A required beat, line, `screen_text`, continuity mode, or reference is
+  missing, paraphrased, duplicated, or invented.
+- A character's ethnicity/nationality and skin tone from the character bible
+  is missing from the prompt or storyboard, especially for photo-only or
+  screen-only characters.
+- A reference label is undefined, misassigned, or inconsistent across fields.
+- The duration cannot fit the dialogue, pauses, reactions, and camera move, or
+  exceeds the model's limit; the prompt exceeds the model's length limit.
+- A "never / always / only" constraint in the brief or scene style is violated.
 
-**Audio**
-- Are speakers and speaking order unambiguous?
-- Are dialogue, physical sound effects, ambience, and music separated appropriately?
-- Are sound events synchronized with visible actions when required?
-- Is audio generation actually supported by the selected model/interface?
+**Audit checklist (run all categories; record an explicit PASS/FAIL for each)**
+- **Intent and mode** — correct generation mode (T2V/I2V/first-last/reference);
+  the mode, `hard_cut`, and first-frame instruction match the shot brief;
+  every reference mapped with one clear role and used consistently; the
+  prompt matches the selected model's current syntax.
+- **Source fidelity** — every required beat and performance is present;
+  dialogue and visible text are verbatim in the original language and
+  attributed to the right speaker/source; no unrequested plot, characters,
+  props, text, or camera moves.
+- **Identity, props, and continuity** — identity, wardrobe, props, location,
+  and screen geography are consistent; left/right phrases are explicitly
+  frame-relative or character-relative and converted using the stated camera
+  angle (including profile, OTS, and top-down); prop hand, state, and owner
+  match start/end and the previous end state; the opening frame actually
+  contains subjects described as already present.
+- **Cinematography** — shot size/framing, angle, lens, and depth of field are
+  specified where important; translation, rotation, zoom, and focus are
+  distinguished; one dominant camera move; the composition can physically
+  show all required subjects; camera and subject motion are separate.
+- **Action, time, and sound** — actions are chronological and causally
+  possible; action density, spoken characters/words per second, pauses, and
+  reactions fit the duration; ending state is explicit; speakers and speaking
+  order are unambiguous; dialogue, physical SFX, ambience, and music are
+  separated; sound events are synchronized with visible actions and not
+  duplicated (e.g. one notification per delivery).
+- **Physical/device realism** — gestures, app UI, message provenance, typing
+  time, and object manipulation are plausible; screen text that cannot render
+  reliably is flagged or left to post-production.
+- **Audio support** — audio/dialogue is requested only when supported by the
+  selected model/interface; otherwise it is marked for post-production.
+- **Prompt economy** — no duplicated instructions, no excessive negative
+  constraints, no vague adjectives replacing observable details, no invented
+  details, no leaked syntax from another model family, no unresolved
+  placeholders.
 
-**Prompt economy**
-- Are instructions duplicated?
-- Are there excessive negative constraints?
-- Are vague adjectives replacing observable details?
-- Have unrequested details been introduced?
+**Repair loop**
+- Fix the cause once and propagate it to every dependent sentence/field; then
+  repeat the full checklist.
+- If information is missing, choose one conservative consistent assumption,
+  apply it everywhere, and state it in the rationale/risks rather than leaving
+  two conflicting readings in the prompt.
 
 ### Phase 8 — Debug generated results
 
-When the user provides a generated clip or describes a failure:
+When the user provides a generated clip or describes a failure, use the review workflow in `video-generation-review-iteration` for evidence-based diagnosis (frame inspection, defect classification, severity, and retake decision). This phase gives the prompt-specific quick pass:
 
 1. Compare the output against the shot intent and constraints.
 2. Classify each failure:
@@ -299,3 +399,10 @@ Unless the user requests another format, provide:
 If the user asks for a prompt only, return the prompt first and keep explanation minimal.
 
 If the target model is unknown, return a model-independent shot brief and ask which model will execute it; do not invent a model-specific syntax.
+
+## References
+
+- `references/model-adapter-reference.md` — adapter record template, verification checklist, and cross-model adaptation patterns.
+- `references/prompt-structure-templates.md` — universal shot brief template, T2V/I2V/first-last-frame/reference/dialogue prompt patterns, and model serialization checklist.
+- `references/cinematic-prompt-audit.md` — shot audit scorecard, common prompt failures, and controlled iteration.
+- `references/example-model-independent-shot-brief.md` — worked model-independent shot brief with dialogue and blocking.

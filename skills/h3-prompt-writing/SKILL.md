@@ -38,3 +38,33 @@ Read `references/ref-en.txt` for label rules, retention analysis, and complete e
 - Keep reference labels consistent (e.g. `<Picture 1>`, `<Video 1>`, `<Audio 1>`) across every section.
 - Prefer concrete visual and audio details over abstract words like "cinematic" or "beautiful".
 - When using keyframes (I2VA / FL2VA / L2VA), clearly state how the first and/or last frame connects to the timeline.
+
+## Mandatory self-check before output
+
+Never return the first draft. Serialize the complete prompt, re-read that
+final text, and record an explicit `PASS` or `FAIL: <defect>` line in your
+working notes for every bullet below; a missing line counts as FAIL. If any
+fails, fix it, re-serialize, and repeat from the first bullet. Deliver only
+when all bullets PASS:
+
+- Correct input mode (T2VA / I2VA / FL2VA / L2VA / Ref2VA) and exact required
+  field names, section order, labels, and timing notation from that guide.
+- Total described duration matches the requested clip length.
+- Subjects, actions, camera moves, lighting sources/sides, prop hand/state,
+  left/right, and sound events are mutually consistent and consistent with the
+  shot brief; no locked-off vs moving-camera or framing contradiction.
+- Every character visible on screen or in photos/screens has an explicit
+  ethnicity/nationality and skin tone from the brief preserved in the English
+  prompt; never omit it (English prompts without it drift to default Western
+  faces).
+- Dialogue, lyrics, and on-screen text are verbatim in their original
+  language, assigned to the correct speaker or visible source, and no
+  unrequested plot, props, or text is invented.
+- Reference labels are defined and used consistently in every section; no
+  unresolved placeholders or labels from another mode/model.
+- I2VA / keyframe prompts clearly anchor what stays fixed from the supplied
+  frame; nothing absent from the opening frame is described as already there.
+- Mechanical checks: resolve every left/right phrase by camera angle; verify
+  every device/UI gesture direction; check all always/never/only rules; count
+  dialogue and actions against duration; ensure one notification/sound per
+  cause.
