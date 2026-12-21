@@ -1,0 +1,205 @@
+"""Offline single-shot facial motion and dialogue timing diagnostics."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from .media import MediaError, ffmpeg_path
+
+
+def lip_timing(mouth: np.ndarray, audio: np.ndarray, fps: float) -> dict:
+    """Positive lag means the sound follows the mouth. Audio is 16 kHz mono."""
+    edges = np.rint(np.arange(len(mouth) + 1) * 16000 / fps).astype(int)
+    audio = np.pad(audio[: edges[-1]], (0, max(0, edges[-1] - len(audio))))
+    power = np.cumsum(np.r_[0.0, audio.astype(float) ** 2])
+    rms = np.sqrt(np.diff(power[edges]) / np.diff(edges))
+    if not len(rms) or rms.max() < 0.002:
+        return {"status": "inconclusive", "reason": "silent dialogue"}
+    energy = np.log1p(20 * rms / rms.max())
+    active = np.flatnonzero(rms > 0.08 * rms.max())
+    radius = round(fps * 0.5)
+    if len(active) < fps * 0.5 or active[-1] - active[0] < fps:
+        return {"status": "inconclusive", "reason": "too little dialogue"}
+    start = max(0, active[0] - radius)
+    stop = min(len(mouth), active[-1] + radius + 1)
+    valid = np.isfinite(mouth[start:stop])
+    if valid.mean() < 0.8 or mouth[start:stop][valid].std() < 0.008:
+        return {"status": "inconclusive", "reason": "insufficient visible mouth motion"}
+    scores = {}
+    for lag in range(-radius, radius + 1):
+        i = np.arange(max(start, -lag), min(stop, len(mouth) - lag))
+        i = i[np.isfinite(mouth[i])]
+        if len(i) < max(fps, 0.65 * (stop - start)):
+            continue
+        x, y = mouth[i], energy[i + lag]
+        if x.std() > 0.005 and y.std() > 0.15:
+            scores[lag] = float(np.corrcoef(x, y)[0, 1])
+    if not scores:
+        return {"status": "inconclusive", "reason": "insufficient variation"}
+    best = max(scores, key=scores.get)
+    alternative = max((s for k, s in scores.items() if abs(k - best) >= fps * 0.15), default=-1)
+    result = {"correlation": round(scores[best], 3)}
+    if scores[best] < 0.45 or scores[best] - alternative < 0.08 or abs(best) == radius:
+        return {**result, "status": "inconclusive", "reason": "weak or ambiguous correlation"}
+    return {
+        **result,
+        "status": "check_offset" if abs(best / fps) > 0.1 else "near_zero",
+        "audio_lag_ms": round(1000 * best / fps),
+    }
+
+
+def signals(shapes) -> dict:
+    values = {s.category_name: s.score for s in shapes}
+
+    def both(key):
+        return (values[key + "Left"] + values[key + "Right"]) / 2
+
+    blink = both("eyeBlink")
+    gaze = (
+        values["eyeLookOutLeft"]
+        + values["eyeLookInRight"]
+        - values["eyeLookInLeft"]
+        - values["eyeLookOutRight"]
+    ) / 2
+    return {
+        "blink": blink,
+        "smile": both("mouthSmile"),
+        "brow": values["browInnerUp"],
+        "gaze_x": gaze if blink < 0.45 else None,
+        "jaw": values["jawOpen"],
+    }
+
+
+def summarize(samples: list[dict], fps: float) -> dict:
+    summary = {}
+    for key in ("blink", "smile", "gaze_x", "brow", "jaw"):
+        points = [(i, s[key]) for i, s in enumerate(samples) if s.get(key) is not None]
+        if not points:
+            continue
+        peak, high = max(points, key=lambda p: p[1])
+        low = min(v for _, v in points)
+        span = max(1, round(fps * 0.2))
+        changes = [
+            (i, samples[i + span][key] - value)
+            for i, value in points
+            if i + span < len(samples)
+            and all(s.get(key) is not None for s in samples[i + 1 : i + span + 1])
+        ]
+        summary[key] = {"min": low, "max": high, "peak_s": round(peak / fps, 3)}
+        if changes:
+            i, delta = max(changes, key=lambda p: abs(p[1]))
+            summary[key]["largest_change"] = {
+                "start_s": round(i / fps, 3),
+                "end_s": round((i + span) / fps, 3),
+                "delta": round(delta, 4),
+            }
+    return summary
+
+
+def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False) -> dict:
+    import cv2
+    import mediapipe as mp
+
+    capture = cv2.VideoCapture(str(video))
+    vision = mp.tasks.vision
+    samples = []
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        if not capture.isOpened() or not 5 <= fps <= 120:
+            raise MediaError("expected a fixed-rate video at 5 to 120 fps")
+        options = vision.FaceLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(model.resolve())),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=2,
+            output_face_blendshapes=True,
+        )
+        with vision.FaceLandmarker.create_from_options(options) as landmarker:
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                scale = min(1, 768 / max(frame.shape[:2]))
+                frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                image = mp.Image(
+                    image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                )
+                result = landmarker.detect_for_video(
+                    image, round(1000 * len(samples) / fps)
+                )
+                shapes = result.face_blendshapes
+                sample = signals(shapes[0]) if len(shapes) == 1 else {}
+                samples.append({k: round(v, 4) if v is not None else None for k, v in sample.items()})
+                if lips and len(result.face_landmarks) == 1:
+                    face = result.face_landmarks[0]
+                    samples[-1]["lips"] = [(face[i].x, face[i].y, face[i].z) for i in (61,291,13,14)]
+        if not samples or len(samples) != int(capture.get(cv2.CAP_PROP_FRAME_COUNT)):
+            raise MediaError("incomplete video decode")
+    finally:
+        capture.release()
+    sync = {"status": "no_dialogue"}
+    if dialogue:
+        decoded = subprocess.run(
+            [
+                ffmpeg_path(),
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(dialogue),
+                "-t",
+                str(len(samples) / fps),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "f32le",
+                "-",
+            ],
+            check=False,
+            capture_output=True,
+        )
+        if decoded.returncode:
+            raise MediaError(decoded.stderr.decode(errors="replace")[-500:])
+        sync = lip_timing(
+            np.array([s.get("jaw", np.nan) for s in samples]),
+            np.frombuffer(decoded.stdout, dtype="<f4"),
+            fps,
+        )
+    return {
+        "fps": fps,
+        "frames": len(samples),
+        "single_face_frames": sum(bool(s) for s in samples),
+        "motion": summarize(samples, fps),
+        "lip_timing": sync,
+        "samples": samples,
+    }
+
+
+def main() -> int:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("video", type=Path)
+    cli.add_argument("--model", type=Path, required=True)
+    cli.add_argument("--dialogue", type=Path, help="isolated dialogue aligned to the shot start")
+    cli.add_argument("--out", type=Path, required=True)
+    args = cli.parse_args()
+    if args.out.exists():
+        cli.error("output already exists")
+    try:
+        result = analyze(args.video, args.model, args.dialogue)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("x", encoding="utf8") as dest:
+            json.dump(result, dest, indent=2, allow_nan=False)
+        print(json.dumps({k: v for k, v in result.items() if k != "samples"}, indent=2))
+    except (ImportError, RuntimeError, ValueError, OSError) as exc:
+        cli.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

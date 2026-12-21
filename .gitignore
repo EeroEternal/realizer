@@ -18,3 +18,8 @@ data/
 .DS_Store
 .idea/
 .vscode/
+
+# Generated Cloudflare assets and local state
+.wrangler/
+.dev.vars*
+cloud/public/

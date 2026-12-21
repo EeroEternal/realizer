@@ -1,5 +1,7 @@
 # Realizer Film Studio V2
 
+想从一句故事创意开始，可用 [自动编剧](writer.md) 生成可编辑的项目和分镜。
+
 用 JSON 管理分镜、演员和声音素材。命令行逐镜拍摄或导入候选，选片后将胜出片段的末帧交给下一镜，最后输出影片与质量报告。
 
 ## 先离线试跑
@@ -23,6 +25,8 @@ uv run --extra studio realizer-film examples/film.json --provider omni --out dat
 ```
 
 ## 编排镜头
+
+需要交叉剪辑或跨镜头记录剧情时，参阅[多场景剧本与剧情连续性](story.md)。使用 `--plan-only` 可在生成前核对剧情变化、接拍来源和请求数量。
 
 从[双镜头示例](../examples/film.json)复制项目，完整字段见[项目模型](../realizer/film_project.py)。
 
@@ -54,6 +58,8 @@ uv run --extra studio realizer-film examples/film.json --provider omni --out dat
 《末班渡轮》实测中，第一镜得 88.71 分，第二镜与第一镜对比得 86.98 分。对第二镜整幅画面做 120 度色相旋转后得 0 分，在 65 分门槛下被淘汰。逆光、背景和连续遮挡都可能影响分数。颜色相近无法证明演员身份一致，抽样也可能漏掉短暂换色。
 
 ## 单人镜头的面部连续性
+
+可从已完成的影片[导出数字演员档案](actor-profiles.md)，在新项目第一镜就使用多角度参考图。
 
 在单人镜头里设置 `"min_identity": 85` 并加上命令行参数 `--vision` 或 [`--local-vision`](local-vision.md)。角色需要有肖像，或在前面已有单人镜头。优先提供清晰的正脸或侧脸肖像，避免首个入选镜头只有背影。没有参照或未开启视觉评审时，工具会在开始拍摄前报错。
 
@@ -94,6 +100,8 @@ uv run --extra studio realizer-film examples/film.json --previs-only --bob --out
 `camera` 的 `start`、`end`、`target` 和演员的 `start`、`end` 使用 Z-up 三维坐标，角色用几何体表示。正式生成时附加 `--bob`（或 `--blender blender`）可一并渲染预演。仅在 `use_previs` 为真时将预演首帧传给生成端，完整三维轨迹不会传入 H3。
 
 ## 声音与导出
+
+参阅[表演分析与对白混音](performance.md)，了解逐帧表演检查、口型偏移估算、对白分轨、声像与配乐压低。
 
 在角色中写入 `"lines": {"call": "sound/call.wav"}`，在该镜头对应角色的 cast 条目中填入 `{"line": "call", "delay_s": 0.4, "gain_db": -2}`。台词相对镜头起点延迟，可跨切点延续。将镜头 original_db 设为 null 可静音原声。
 

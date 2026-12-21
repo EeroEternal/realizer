@@ -64,6 +64,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _engine() -> Engine:
         return app.state.engine
 
+    if (WEB_DIR / "studio.html").exists():
+        from .film_web import studio_router
+        app.include_router(studio_router(settings, engine, WEB_DIR))
+
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")

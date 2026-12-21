@@ -1,6 +1,6 @@
 # Realizer
 
-[Film Studio V2 使用指南](docs/film-studio-v2.md) · [双镜头示例](examples/film.json) · [开发路线图](https://github.com/EeroEternal/realizer/issues/1)
+[V3.6 个人电影库](docs/library.md) · [V3.5 AI 导演](docs/director.md) · [V3.4 剪辑与后期](docs/editing.md) · [V3.3 对白、音效与配乐](docs/sound.md) · [Cloudflare 云端部署](docs/cloudflare.md) · [浏览器电影工作室](docs/web-studio.md) · [Film Studio V2 使用指南](docs/film-studio-v2.md) · [一句话编剧](docs/writer.md) · [多场景剧本](docs/story.md) · [数字演员档案](docs/actor-profiles.md) · [表演分析与对白混音](docs/performance.md) · [双镜头示例](examples/film.json) · [开发路线图](https://github.com/EeroEternal/realizer/issues/1)
 
 **LLM 宇宙 + Agent 导演 + DiT 实现器（MiniMax H3）** —— 一个可交互的生成式世界循环。
 
