@@ -9,12 +9,12 @@
         "apiKey": "{env:REALIZER_LLM_API_KEY}"
       },
       "models": {
-        "deepseek-v4-1-flash-261017": {
-          "name": "deepseek-v4-1-flash-261017"
+        "deepseek-v4-1-flash-261214": {
+          "name": "deepseek-v4-1-flash-261214"
         }
       }
     }
   },
-  "model": "tokenhub/deepseek-v4-1-flash-261017",
+  "model": "tokenhub/deepseek-v4-1-flash-261214",
   "default_agent": "director"
 }

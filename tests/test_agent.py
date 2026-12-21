@@ -47,7 +47,7 @@ class FakeRuntime:
 def test_agent_director_installs_both_skills_and_parses_storyboard_prompt():
     settings = Settings(
         agent_profile="director",
-        agent_model="tokenhub/deepseek-v4-1-flash-261017",
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
         h3_provider="minimax",
         h3_model="MiniMax-H3",
         image_model="vision-model-x",
@@ -87,7 +87,7 @@ def test_agent_director_installs_both_skills_and_parses_storyboard_prompt():
 def test_agent_director_falls_back_when_runtime_fails():
     runtime = FakeRuntime(error=AgentError("boom"))
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     state = WorldState(location="Tokyo")
@@ -102,7 +102,7 @@ def test_install_skills_and_agent_definition(tmp_path: Path):
     workdir = tmp_path / "project"
     settings = Settings(
         agent_profile="cinematic",
-        agent_model="tokenhub/deepseek-v4-1-flash-261017",
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
         h3_provider="minimax",
         h3_model="MiniMax-H3",
         image_model="vision-model-x",
@@ -143,7 +143,7 @@ def test_opencode_args_include_profile_model_and_attachment(tmp_path: Path):
     args = _opencode_args(
         "/bin/opencode",
         "director",
-        "tokenhub/deepseek-v4-1-flash-261017",
+        "tokenhub/deepseek-v4-1-flash-261214",
         "hello",
         [frame],
         standalone=True,
@@ -151,7 +151,7 @@ def test_opencode_args_include_profile_model_and_attachment(tmp_path: Path):
     assert args[:2] == ["/bin/opencode", "run"]
     assert "--standalone" in args
     assert args[args.index("--agent") + 1] == "director"
-    assert args[args.index("--model") + 1] == "tokenhub/deepseek-v4-1-flash-261017"
+    assert args[args.index("--model") + 1] == "tokenhub/deepseek-v4-1-flash-261214"
     assert args[args.index("--file") + 1] == str(frame)
     assert args[-1] == "hello"
 
@@ -208,7 +208,7 @@ def test_agent_predict_and_check_drift(tmp_path: Path):
         response='{"contradiction": true, "note": "画面是白天，状态写的是夜晚"}'
     )
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     state = WorldState(location="Tokyo")
@@ -350,7 +350,7 @@ def _scene_plan_json() -> str:
 def test_agent_plan_scene_uses_both_skills_and_parses_characters():
     runtime = ScriptedRuntime([_scene_plan_json()])
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     plan = asyncio.run(director.plan_scene("第一场：出租屋·夜。她看着裁员邮件。"))
@@ -367,7 +367,7 @@ def test_agent_plan_scene_uses_both_skills_and_parses_characters():
 def test_agent_plan_scene_retries_invalid_json():
     runtime = ScriptedRuntime(["not json", _scene_plan_json()])
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     plan = asyncio.run(director.plan_scene("王邈看着裁员邮件。"))
@@ -392,7 +392,7 @@ def test_agent_plan_shot_uses_context_and_does_not_fall_back(tmp_path: Path):
     )
     runtime = ScriptedRuntime([content])
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     decision = asyncio.run(
@@ -409,7 +409,7 @@ def test_agent_plan_shot_uses_context_and_does_not_fall_back(tmp_path: Path):
     assert '"shot_id": "shot_1"' in prompt
 
     failing = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=FakeRuntime(error=AgentError("boom")),
     )
     with pytest.raises(AgentError):
@@ -437,7 +437,7 @@ def test_agent_review_shot_passes_video_path_without_attachments(tmp_path: Path)
         ]
     )
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=runtime,
     )
     review = asyncio.run(
@@ -473,7 +473,7 @@ def test_agent_edit_project_parses_bounded_changes_and_context():
         [json.dumps({"reply": "I prepared the edits.", "changes": changes})]
     )
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
         editor_runtime=runtime,
     )
@@ -503,7 +503,7 @@ def test_agent_edit_project_returns_empty_changes_for_questions():
         [json.dumps({"reply": "There are three shots.", "changes": {}})]
     )
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
         editor_runtime=runtime,
     )
@@ -523,7 +523,7 @@ def test_agent_edit_project_retries_malformed_output():
         ]
     )
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
         editor_runtime=runtime,
     )
@@ -545,7 +545,7 @@ def test_agent_edit_project_rejects_forbidden_changes_after_retry():
     }
     runtime = ScriptedRuntime([json.dumps(forbidden), json.dumps(forbidden)])
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
         editor_runtime=runtime,
     )
@@ -558,7 +558,7 @@ def test_agent_edit_project_rejects_forbidden_changes_after_retry():
 
 def test_agent_edit_project_system_prompt_schema_matches_project_changes():
     director = AgentDirector(
-        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261017", h3_provider="mock"),
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
         runtime=ScriptedRuntime([]),
     )
 

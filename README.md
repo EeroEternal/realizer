@@ -75,7 +75,7 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_DIRECTOR` | `auto` | `auto`（有 LLM key 用直接 LLM，否则规则）/ `agent`（外部 agent CLI）/ `llm` / `rule` |
 | `REALIZER_AGENT_TYPE` | `opencode` | Agent 运行时：`opencode` 或 `command`（自定义 CLI 命令模板） |
 | `REALIZER_AGENT_PROFILE` | `director` | OpenCode agent 类型，生成 `.opencode/agents/<profile>.md` |
-| `REALIZER_AGENT_MODEL` | 空 | `provider/model`，如 `tokenhub/deepseek-v4-1-flash-261017` |
+| `REALIZER_AGENT_MODEL` | 空 | `provider/model`，如 `tokenhub/deepseek-v4-1-flash-261214` |
 | `REALIZER_AGENT_CLI` | `opencode` | opencode 可执行文件名或绝对路径 |
 | `REALIZER_AGENT_WORKDIR` | 空 | agent 子进程工作目录；空表示仓库根目录 |
 | `REALIZER_AGENT_TIMEOUT` | `300` | 单次 agent 调用超时（秒） |
@@ -109,7 +109,7 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 REALIZER_DIRECTOR=agent
 REALIZER_AGENT_TYPE=opencode
 REALIZER_AGENT_PROFILE=director
-REALIZER_AGENT_MODEL=tokenhub/deepseek-v4-1-flash-261017
+REALIZER_AGENT_MODEL=tokenhub/deepseek-v4-1-flash-261214
 REALIZER_AGENT_CLI=/root/.opencode/bin/opencode
 REALIZER_AGENT_WORKDIR=/home/dlb/realizer
 REALIZER_LLM_API_KEY=...          # opencode.json 用 {env:REALIZER_LLM_API_KEY} 读取
@@ -141,7 +141,7 @@ cd /home/dlb/realizer
 .venv/bin/python -m realizer.agent --prompt "用 h3-prompt-writing 写一个 5 秒镜头提示词"
 # 或直接调用 OpenCode（需要先 export REALIZER_LLM_API_KEY）
 opencode run --standalone --format json --agent director \
-  --model tokenhub/deepseek-v4-1-flash-261017 "Reply: OK"
+  --model tokenhub/deepseek-v4-1-flash-261214 "Reply: OK"
 ```
 
 `REALIZER_AGENT_TYPE=command` 时，用 `REALIZER_AGENT_COMMAND` 提供命令模板，占位符为 `{prompt_file}`、`{system_file}`、`{model}`、`{agent}`、`{files}`；`skills/` 仍会安装到 `.opencode/skills`，系统提示词写入 `.opencode/realizer/<profile>.system.txt`。

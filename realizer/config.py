@@ -111,7 +111,7 @@ class Settings(BaseModel):
     )
     # Agent profile passed to the runtime (OpenCode --agent / generated agent id).
     agent_profile: str = "director"
-    # Model id in provider/model form, e.g. ``tokenhub/deepseek-v4-1-flash-261017``.
+    # Model id in provider/model form, e.g. ``tokenhub/deepseek-v4-1-flash-261214``.
     # Empty lets the runtime/agent config pick its own default.
     agent_model: str = ""
     # CLI executable for the runtime (name on PATH or an absolute path).
