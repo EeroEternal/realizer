@@ -89,7 +89,7 @@ class Settings(BaseModel):
     omni_flow_shift: float = 6.0
 
     # --- Director LLM (OpenAI-compatible chat completions) -----------------
-    director: str = Field(default="auto", description="auto | llm | rule")
+    director: str = Field(default="auto", description="auto | agent | llm | rule")
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
@@ -105,6 +105,33 @@ class Settings(BaseModel):
     # After each clip, ask the director whether the new frame contradicts the
     # recorded world state. Runs in the background; LLM tokens only.
     llm_drift_check: bool = True
+
+    # --- Agent Director (external CLI runtime) -----------------------------
+    # Which agent runtime drives the LLM director: ``opencode`` or ``command``.
+    agent_type: str = Field(
+        default="opencode", description="external agent runtime: opencode | command"
+    )
+    # Agent profile passed to the runtime (OpenCode --agent / generated agent id).
+    agent_profile: str = "director"
+    # Model id in provider/model form, e.g. ``tokenhub/deepseek-v4-1-flash-261214``.
+    # Empty lets the runtime/agent config pick its own default.
+    agent_model: str = ""
+    # CLI executable for the runtime (name on PATH or an absolute path).
+    agent_cli: str = "opencode"
+    # Working directory the agent CLI runs in. Empty means the repository root,
+    # so project-local opencode.json, .opencode/agents and .opencode/skills load.
+    agent_workdir: str = ""
+    agent_timeout: float = 300.0
+    # OpenCode private server for each call instead of the shared background service.
+    agent_standalone: bool = True
+    # Comma-separated skills installed into the runtime on director startup.
+    agent_skills: str = "h3-prompt-writing,universal-cinematic-video-prompting"
+    # Shell command template for REALIZER_AGENT_TYPE=command. Placeholders:
+    # {prompt_file} {system_file} {model} {agent} {files}
+    agent_command: str = ""
+    # Optional label for the image-generation model advertised in the system
+    # prompt. Empty means the vision-capable agent LLM is the image model.
+    image_model: str = ""
 
     # --- Storage / loop ----------------------------------------------------
     data_dir: str = "data"
@@ -167,6 +194,19 @@ class Settings(BaseModel):
             studio_vision_model=_env("REALIZER_STUDIO_VISION_MODEL", default="realizer-vision"),
             llm_vision=_env_bool("REALIZER_LLM_VISION", True),
             llm_drift_check=_env_bool("REALIZER_LLM_DRIFT_CHECK", True),
+            agent_type=_env("REALIZER_AGENT_TYPE", default="opencode"),
+            agent_profile=_env("REALIZER_AGENT_PROFILE", default="director"),
+            agent_model=_env("REALIZER_AGENT_MODEL"),
+            agent_cli=_env("REALIZER_AGENT_CLI", default="opencode"),
+            agent_workdir=_env("REALIZER_AGENT_WORKDIR"),
+            agent_timeout=_env_float("REALIZER_AGENT_TIMEOUT", 300.0),
+            agent_standalone=_env_bool("REALIZER_AGENT_STANDALONE", True),
+            agent_skills=_env(
+                "REALIZER_AGENT_SKILLS",
+                default="h3-prompt-writing,universal-cinematic-video-prompting",
+            ),
+            agent_command=_env("REALIZER_AGENT_COMMAND"),
+            image_model=_env("REALIZER_IMAGE_MODEL"),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),
             max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
             budget_usd=_env_float("REALIZER_BUDGET_USD", 0.0),

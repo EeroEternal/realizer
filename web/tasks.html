@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Realizer · 任务中心</title>
+    <link rel="stylesheet" href="/tasks.css" />
+    <script src="/tasks.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="brand" aria-label="Realizer / 任务中心">
+        <a class="brand-name" href="/">Realizer</a>
+        <span class="brand-divider" aria-hidden="true">/</span>
+        <h1>任务中心</h1>
+      </div>
+      <a class="home-link" href="/">返回创作台</a>
+    </header>
+
+    <main id="app">
+      <section class="task-center" aria-labelledby="task-list-title">
+        <div class="task-list-header">
+          <div>
+            <p class="eyebrow">AGENT FILM RUNS</p>
+            <h2 id="task-list-title">任务列表</h2>
+            <p class="page-description">只读查看每次 Agent Film 运行的剧本、镜头与生成结果。</p>
+          </div>
+          <button id="refresh" class="refresh-button" type="button">刷新</button>
+        </div>
+
+        <div id="task-state" class="state state--loading" role="status" aria-live="polite" hidden>
+          <p class="state-title">正在加载任务…</p>
+          <p class="state-detail">正在读取 Agent Film 任务。</p>
+        </div>
+
+        <section id="task-errors" class="load-errors" aria-labelledby="task-errors-title" role="alert" hidden>
+          <h2 id="task-errors-title">部分任务无法读取</h2>
+          <ul id="task-error-list"></ul>
+        </section>
+
+        <div id="task-list" class="task-grid" aria-busy="true"></div>
+
+        <noscript>
+          <p class="state state--error">请启用 JavaScript 以查看任务列表。</p>
+        </noscript>
+      </section>
+    </main>
+  </body>
+</html>

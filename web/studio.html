@@ -1,56 +1,35 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Realizer · 电影工作室</title>
-<link rel="stylesheet" href="/studio/studio.css">
-</head>
-<body>
-<header>
-  <a href="/" class="logo"><svg viewBox="0 0 32 32" width="30" height="30" fill="currentColor"><path d="M2 6h13l-5 8H2zm16 0h12l-5 8H13zM2 17h8l5 9H2zm11 0h12l5 9H18z"/></svg>Realizer</a>
-  <span class="sub">电影工作室</span>
-  <div class="spacer"></div>
-  <span id="saveState"></span>
-  <button id="open">打开</button><input type="file" id="file" accept=".json" hidden>
-  <button id="save">保存草稿</button>
-  <button id="write" class="accent">✦　AI 编剧</button>
-</header>
-<main>
-  <div class="bar"><input id="title" aria-label="片名" maxlength="100"><div class="spacer"></div>
-    <button id="history">制作记录</button><button id="project">导出项目</button>
-    <button id="autoFilm" class="accent">一键成片</button><button id="settings" class="bright">制作影片 ↗</button>
-  </div>
-  <section class="workspace">
-    <aside class="list">
-      <div class="section"><b>分镜</b><span id="stats"></span><div class="spacer"></div><button id="add" aria-label="添加镜头">＋</button></div>
-      <div id="shots"></div>
-    </aside>
-    <section class="monitor">
-      <div class="section"><span id="monitorLabel"></span><div class="spacer"></div><span id="mode"></span></div>
-      <div class="screen">
-        <div id="poster"><div class="safe"></div><span>分镜示意</span></div>
-        <video controls playsinline hidden></video>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Realizer Studio 剧本、镜头设计、逐镜视频制作、Agent 评审、版本接受与成片合成工作区。" />
+    <title>Realizer · Studio</title>
+    <link rel="stylesheet" href="/studio.css?v=20261221c" />
+    <script src="/studio.js?v=20261221c" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="brand" aria-label="Realizer / Studio">
+        <a class="brand-name" href="/studio">Realizer</a>
+        <span class="brand-divider" aria-hidden="true">/</span>
+        <h1>Studio</h1>
       </div>
-      <div class="transport"><button id="prev" aria-label="上一镜">◀</button><span id="time"></span><button id="next" aria-label="下一镜">▶</button><div class="spacer"></div>
-        <button id="watch" disabled>预览全片</button><a id="download" hidden>下载 MP4 ↓</a></div>
-      <div class="transport boards">
-        <button id="review" hidden>复审原片</button><button id="pin" hidden>固定末帧参考</button><button id="compose">生成构图</button><button id="importBoard">导入图片</button>
-        <input type="file" id="boardFile" accept="image/jpeg,image/png" hidden>
-        <label class="chip"><input id="anchor" type="checkbox">用作首帧</label>
-        <a id="boardDownload" download hidden>下载图片</a>
-        <button id="removeBoard" hidden>移除</button>
+      <nav class="header-nav" aria-label="主导航">
+        <a class="header-link" href="/tasks">任务中心</a>
+        <a class="header-link" href="/">返回创作台</a>
+      </nav>
+    </header>
+
+    <main id="app" class="studio-app">
+      <div id="studio-state" class="state state--loading" role="status" aria-live="polite" hidden>
+        <p class="state-title">正在加载 Studio…</p>
+        <p class="state-detail">正在准备项目工作区。</p>
       </div>
-      <div class="transport" id="stems" hidden></div>
-      <div id="status" role="status"></div>
-      <div class="section"><b>候选片段</b><div class="spacer"></div><button id="finish" hidden>恢复审片与合成</button><button id="redo" disabled>↻　重拍本镜</button></div>
-      <div id="takes"></div>
-    </section>
-    <aside class="editor">
-      <nav><button data-tab="shot">镜头</button><button data-tab="cast">演员</button><button data-tab="scene">场景</button><button data-tab="sound">声音</button><button data-tab="post">剪辑</button></nav>
-      <div id="fields"></div>
-    </aside>
-  </section>
-  <footer><span id="summary"></span><span>REALIZER　/　FILM STUDIO 3.6</span></footer>
-</main>
-<dialog><form id="modal"><div class="section"><h2></h2><div class="spacer"></div><button id="close" type="button" aria-label="关闭">×</button></div><div id="dialogBody"></div><p id="error" role="alert"></p><button id="submit" class="accent">确定</button></form></dialog>
-<script src="/studio/studio.js" defer></script></body></html>
+      <noscript>
+        <p class="state state--error">请启用 JavaScript 以创建和编辑 Studio 项目。</p>
+      </noscript>
+    </main>
+    <div id="studio-announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

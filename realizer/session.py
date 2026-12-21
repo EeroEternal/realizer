@@ -69,6 +69,7 @@ class Store:
                     idx INTEGER NOT NULL,
                     intent TEXT NOT NULL,
                     plan TEXT NOT NULL,
+                    storyboard_prompt TEXT,
                     status TEXT NOT NULL,
                     task_id TEXT,
                     clip_path TEXT,
@@ -92,6 +93,7 @@ class Store:
             existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(shots)")}
             for column, decl in (
                 ("first_frame_path", "TEXT"),
+                ("storyboard_prompt", "TEXT"),
                 ("seam_psnr", "REAL"),
                 ("continuity_warning", "TEXT"),
                 ("drift_note", "TEXT"),
@@ -173,17 +175,19 @@ class Store:
     def add_shot(self, shot: Shot) -> None:
         with self._conn:
             self._conn.execute(
-                "INSERT INTO shots (id, session_id, idx, intent, plan, status, task_id,"
+                "INSERT INTO shots (id, session_id, idx, intent, plan, storyboard_prompt,"
+                " status, task_id,"
                 " clip_path, last_frame_path, first_frame_path, seam_psnr,"
                 " continuity_warning, drift_note, speculative, patch, usage, cost_usd,"
                 " error, created_at, finished_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shot.id,
                     shot.session_id,
                     shot.index,
                     shot.intent,
                     shot.plan.model_dump_json(),
+                    shot.storyboard_prompt,
                     shot.status,
                     shot.task_id,
                     shot.clip_path,
@@ -206,7 +210,7 @@ class Store:
         with self._conn:
             self._conn.execute(
                 "UPDATE shots SET status = ?, task_id = ?, clip_path = ?, last_frame_path = ?,"
-                " first_frame_path = ?, seam_psnr = ?, continuity_warning = ?, drift_note = ?,"
+                " first_frame_path = ?, storyboard_prompt = ?, seam_psnr = ?, continuity_warning = ?, drift_note = ?,"
                 " speculative = ?, patch = ?, usage = ?, cost_usd = ?, error = ?,"
                 " finished_at = ? WHERE id = ?",
                 (
@@ -215,6 +219,7 @@ class Store:
                     shot.clip_path,
                     shot.last_frame_path,
                     shot.first_frame_path,
+                    shot.storyboard_prompt,
                     shot.seam_psnr,
                     shot.continuity_warning,
                     shot.drift_note,
@@ -246,6 +251,7 @@ class Store:
             index=row["idx"],
             intent=row["intent"],
             plan=json.loads(row["plan"]),
+            storyboard_prompt=row["storyboard_prompt"],
             status=row["status"],
             task_id=row["task_id"],
             clip_path=row["clip_path"],
@@ -445,6 +451,7 @@ class Engine:
             index=len(shots),
             intent=intent,
             plan=plan,
+            storyboard_prompt=decision.storyboard_prompt or plan.prompt,
             status="planned",
             speculative=speculative,
             patch=decision.patch if speculative else None,
