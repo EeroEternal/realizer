@@ -195,6 +195,16 @@ class ProjectStore:
             raise
         return project
 
+    def delete_project(self, project_id: str) -> None:
+        """Delete a Studio project directory, never an original task directory."""
+        directory = self.project_dir(project_id)
+        if not (directory / PROJECT_FILE).is_file():
+            raise ProjectNotFound(f"project not found: {project_id}")
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            raise ProjectError(f"could not delete project {project_id}: {exc}") from exc
+
     def load(self, project_id: str) -> Project:
         """Read and validate one project document."""
         path = self.project_dir(project_id) / PROJECT_FILE

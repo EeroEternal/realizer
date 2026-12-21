@@ -303,6 +303,22 @@ def create_app(
             raise _project_http_error(exc) from exc
         return {"project": _project_detail(_projects(), project)}
 
+    @app.post("/api/projects/{project_id}/cancel")
+    async def cancel_project_job(project_id: str) -> dict:
+        try:
+            project = await _projects().cancel_job(project_id)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.delete("/api/projects/{project_id}")
+    async def delete_project(project_id: str) -> dict:
+        try:
+            await _projects().delete_project(project_id)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"ok": True}
+
     @app.get("/api/projects/{project_id}")
     async def get_project(project_id: str) -> dict:
         try:

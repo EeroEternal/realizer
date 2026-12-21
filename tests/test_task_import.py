@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -163,3 +164,31 @@ def test_import_task_missing_report_raises(tmp_path: Path):
     service = ProjectService(settings, store=store)
     with pytest.raises(ProjectNotFound):
         service.import_task("missing-task")
+
+
+def test_delete_project_removes_studio_directory_but_not_source_task(tmp_path: Path):
+    _write_task(tmp_path)
+    settings = Settings(data_dir=str(tmp_path / "data"))
+    store = ProjectStore(settings)
+    service = ProjectService(settings, store=store)
+    project = service.import_task("legacy-task")
+    asyncio.run(service.delete_project(project.id))
+    assert not store.project_dir(project.id).exists()
+    source = tmp_path / "data" / "agent-film" / "legacy-task"
+    assert (source / "report.json").is_file()
+    with pytest.raises(ProjectNotFound):
+        store.delete_project("legacy-task")
+
+
+def test_cancel_orphaned_job_marks_it_failed(tmp_path: Path):
+    settings = Settings(data_dir=str(tmp_path / "data"))
+    store = ProjectStore(settings)
+    service = ProjectService(settings, store=store)
+    project = store.create_project("Cancel test", "script")
+    from realizer.projects import ProjectJob
+
+    project.active_job = ProjectJob(id="orphan", kind="plan_scene")
+    store.save(project)
+    result = asyncio.run(service.cancel_job(project.id))
+    assert result.active_job is None
+    assert result.last_job is not None and result.last_job.status == "failed"

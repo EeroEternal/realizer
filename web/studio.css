@@ -1496,3 +1496,47 @@ select.text-input:disabled {
 .import-panel .form-status {
   margin-bottom: 0;
 }
+
+.project-list-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.project-list-aside > .new-project-panel {
+  position: static;
+  margin-top: 0;
+}
+
+.project-list-aside > .import-panel {
+  margin-top: 0;
+}
+
+.button--danger {
+  border-color: #6b2b2d;
+  color: #ffb0b3;
+}
+
+.button--danger:hover:not(:disabled) {
+  background: #2a1719;
+}
+
+.project-card-shell {
+  position: relative;
+  min-width: 0;
+}
+
+.project-delete {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: rgba(20, 23, 28, 0.86);
+}
+
+.job-cancel {
+  margin-top: 8px;
+}

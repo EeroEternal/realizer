@@ -152,6 +152,15 @@ class FakeProjectService:
         self._record("import_task", task_id)
         return self.store.create_project("Imported", "Imported script")
 
+    async def cancel_job(self, project_id: str) -> Project:
+        self._record("cancel_job", project_id)
+        await asyncio.sleep(0)
+        return self.store.load(project_id)
+
+    async def delete_project(self, project_id: str) -> None:
+        self._record("delete_project", project_id)
+        await asyncio.sleep(0)
+
     def get_project(self, project_id: str) -> Project:
         self._record("get_project", project_id)
         return self.store.load(project_id)
@@ -269,6 +278,23 @@ def test_create_and_list_projects_use_the_service(
         "accepted_count",
         "cover_url",
     }
+
+
+def test_cancel_and_delete_routes_use_service(
+    client: TestClient, fake_service: FakeProjectService
+):
+    created = client.post(
+        "/api/projects", json={"title": "Delete me", "script": "script"}
+    ).json()["project"]
+    project_id = created["id"]
+    cancelled = client.post(f"/api/projects/{project_id}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["project"]["id"] == project_id
+    deleted = client.delete(f"/api/projects/{project_id}")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"ok": True}
+    assert ("cancel_job", project_id) in fake_service.calls
+    assert ("delete_project", project_id) in fake_service.calls
 
 
 def test_import_task_uses_service_and_returns_new_project(

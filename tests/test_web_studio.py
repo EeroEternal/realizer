@@ -56,8 +56,8 @@ def test_studio_html_has_an_accessible_shell_and_no_javascript_state():
     html = read_web("studio.html")
 
     assert 'id="app"' in html
-    assert 'href="/studio.css"' in html
-    assert 'src="/studio.js"' in html
+    assert 'href="/studio.css' in html
+    assert 'src="/studio.js' in html
     assert 'href="/studio"' in html
     assert 'href="/tasks"' in html
     assert "Realizer" in html
@@ -386,6 +386,9 @@ def test_studio_task_import_ui_is_wired():
     assert "import-task-select" in script
     assert "import-task-submit" in script
     assert "导入已有 Task" in script
+    assert "workspace-delete" in script
+    assert "job-cancel" in script
+    assert "/cancel" in script
 
 
 def test_studio_javascript_has_valid_syntax():

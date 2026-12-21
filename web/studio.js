@@ -226,7 +226,15 @@ function createProjectCard(project) {
   );
   body.append(heading, stats, makeElement("span", "project-open", "打开工作区 →"));
   card.append(media, body);
-  return card;
+  const shell = makeElement("div", "project-card-shell");
+  const remove = makeButton("删除", "button button--danger project-delete", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void deleteProject(id, title);
+  });
+  remove.setAttribute("aria-label", `删除项目 ${title}`);
+  shell.append(card, remove);
+  return shell;
 }
 
 function renderProjectList() {
@@ -253,9 +261,16 @@ function renderProjectList() {
     makeElement("h2", "", "项目"),
     makeElement("p", "page-description", "从剧本开始，逐步完成分镜、镜头制作与成片。现有 /tasks 任务中心仍用于只读历史记录。"),
   );
+  const importJump = makeButton("导入已有 Task", "button", () => {
+    const select = document.getElementById("import-task-select");
+    if (!select) return;
+    select.scrollIntoView({ behavior: "smooth", block: "center" });
+    select.focus();
+  });
+  importJump.id = "import-task-jump";
   const refresh = makeButton("刷新", "button", () => { void loadProjects(); });
   refresh.id = "project-list-refresh";
-  heading.append(headingText, refresh);
+  heading.append(headingText, importJump, refresh);
 
   const layout = makeElement("div", "list-layout");
   const projectsSection = makeElement("section", "projects-section");
@@ -335,7 +350,9 @@ function renderProjectList() {
   importPanel.append(importField, importButton, importStatus);
   importButton.addEventListener("click", importTaskFromExisting);
 
-  layout.append(projectsSection, form, importPanel);
+  const aside = makeElement("div", "project-list-aside");
+  aside.append(importPanel, form);
+  layout.append(projectsSection, aside);
   section.append(heading, layout);
   app.replaceChildren(section);
   void loadProjects();
@@ -510,6 +527,43 @@ async function importTaskFromExisting() {
   }
 }
 
+async function deleteProject(projectId, title) {
+  if (!projectId) return;
+  if (!window.confirm(`删除项目“${title || projectId}”？会删除项目文件和所有生成媒体，无法恢复。`)) return;
+  try {
+    await apiRequest(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+    announce(`项目 ${title || projectId} 已删除。`);
+    if (currentProjectId === projectId) {
+      window.location.assign("/studio");
+    } else {
+      await loadProjects();
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "未知错误";
+    const state = document.getElementById("project-list-state");
+    if (state) state.replaceChildren(makeState("删除失败", `${message} 请刷新后重试。`, "error"));
+    else window.alert(`删除失败：${message}`);
+  }
+}
+
+async function cancelActiveJob() {
+  if (!currentProjectId) return;
+  const button = document.getElementById("job-cancel");
+  if (button) button.disabled = true;
+  try {
+    await apiRequest(`/api/projects/${encodeURIComponent(currentProjectId)}/cancel`, { method: "POST" });
+    announce("已请求取消当前任务。");
+    await loadProject({ preserveEditor: true, fromPoll: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "未知错误";
+    const container = document.getElementById("job-status");
+    if (container) {
+      container.className = "job-status is-error";
+      container.replaceChildren(makeElement("p", "", `取消任务失败：${message}`));
+    }
+  }
+}
+
 function projectIdFromPath(pathname) {
   const match = /^\/studio\/([^/]+)\/?$/.exec(pathname);
   if (!match) return null;
@@ -624,7 +678,11 @@ function renderWorkspaceShell(projectId) {
   save.disabled = true;
   const refresh = makeButton("刷新", "button", () => { void refreshProject(false); });
   refresh.id = "workspace-refresh";
-  actions.append(save, refresh);
+  const remove = makeButton("删除项目", "button button--danger", () => {
+    void deleteProject(currentProjectId, asText(currentProject?.title, currentProjectId));
+  });
+  remove.id = "workspace-delete";
+  actions.append(save, refresh, remove);
   header.append(heading, actions);
 
   const jobStatus = makeElement("div", "job-status");
@@ -802,6 +860,11 @@ function renderJobStatus() {
   }
   lines.push("H3：只有你点击“生成视频”或“重拍”才会启动生成；请单独准备 H3 服务。Agent 评审后仍需手动接受，不会自动接受或重拍。");
   container.replaceChildren(...lines.map((line) => makeElement("p", line.startsWith("H3：") ? "h3-note" : "", line)));
+  if (isJobActive()) {
+    const cancel = makeButton("取消任务", "button button--danger job-cancel", () => { void cancelActiveJob(); });
+    cancel.id = "job-cancel";
+    container.append(cancel);
+  }
 }
 
 function renderScriptTab(panel) {

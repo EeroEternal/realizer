@@ -117,6 +117,33 @@ class ProjectService:
         """Import an existing task report/media as a new editable Studio project."""
         return import_task_from_report(self.store, task_id)
 
+    async def cancel_job(self, project_id: str) -> Project:
+        """Cancel the active project job, or mark an orphaned job failed."""
+        project = self.store.load(project_id)
+        job = project.active_job
+        if job is None:
+            return project
+        task = self._tasks.get(project_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=8)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                log.exception("error while cancelling project %s job", project_id)
+        else:
+            self._record_job_failure(project_id, job.id, asyncio.CancelledError())
+        return self.store.load(project_id)
+
+    async def delete_project(self, project_id: str) -> None:
+        """Cancel any active job and delete the Studio project directory."""
+        self.store.load(project_id)
+        await self.cancel_job(project_id)
+        self.store.delete_project(project_id)
+        self._locks.pop(project_id, None)
+        self._tasks.pop(project_id, None)
+
     def get_project(self, project_id: str) -> Project:
         return self.store.load(project_id)
 
