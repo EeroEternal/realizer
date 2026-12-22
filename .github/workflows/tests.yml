@@ -31,5 +31,6 @@ jobs:
       - name: Cloud studio
         run: |
           node cloud/build.mjs
-          node --check cloud/public/cloud.js
-          node --test cloud/*.test.mjs
+          node --check cloud/public/cloud_adapter.js
+          node --check cloud/public/studio.js
+          node --test cloud/*.test.mjs tests/web_studio_behavior.test.js tests/web_tasks_behavior.test.js

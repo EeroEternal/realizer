@@ -123,7 +123,22 @@ function setFormStatus(element, message, tone = "") {
 }
 
 function sameOriginMediaUrl(value) {
-  if (typeof value !== "string" || !value.startsWith("/api/projects/")) return null;
+  if (typeof value !== "string") return null;
+  if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.cloud === "h3") {
+    if (value.startsWith("blob:") || value.startsWith("data:image/")) return value;
+    if (value.startsWith("https://")) {
+      try {
+        const parsed = new URL(value);
+        const host = parsed.hostname;
+        if (["minimax.io", "minimax.cn", "minimaxi.com", "hailuoai.video"].some((d) => host === d || host.endsWith("." + d))) {
+          return parsed.href;
+        }
+      } catch (_error) {
+        return null;
+      }
+    }
+  }
+  if (!value.startsWith("/api/projects/")) return null;
   try {
     const url = new URL(value, window.location.origin);
     if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/projects/")) {

@@ -85,7 +85,6 @@ export async function handle(request,send=fetch){
 
 export default {fetch(request,env){
   const url=new URL(request.url);
-  if(url.pathname==="/studio" || url.pathname==="/studio/")return Response.redirect(url.origin+"/",302);
   if(url.pathname.startsWith("/api/library/")||url.pathname.startsWith("/s/"))return library(request,env.FILMS);
   if(url.pathname.startsWith("/api/"))return handle(request);
   return env.ASSETS.fetch(request);
