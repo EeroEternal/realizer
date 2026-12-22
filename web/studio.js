@@ -125,7 +125,7 @@ function setFormStatus(element, message, tone = "") {
 function sameOriginMediaUrl(value) {
   if (typeof value !== "string") return null;
   if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.cloud === "h3") {
-    if (value.startsWith("blob:") || value.startsWith("data:image/")) return value;
+    if (value.startsWith("blob:") || value.startsWith("data:image/") || value.startsWith("/api/showcase/media/")) return value;
     if (value.startsWith("https://")) {
       try {
         const parsed = new URL(value);

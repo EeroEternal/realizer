@@ -83,8 +83,72 @@ export async function handle(request,send=fetch){
   }
 }
 
+const showcaseFile = /^[A-Za-z0-9._-]{1,120}\.mp4$/;
+
+async function showcase(request, bucket) {
+  if (!bucket) return fail("Showcase storage not configured", 503);
+  const url = new URL(request.url);
+  if (url.pathname === "/api/showcase" && request.method === "GET") {
+    const obj = await bucket.get("showcase/index.json");
+    if (!obj) return reply({ videos: [] });
+    const data = await obj.json().catch(() => ({ videos: [] }));
+    const videos = Array.isArray(data?.videos)
+      ? data.videos.map((v) => ({
+          ...v,
+          url: `/api/showcase/media/${encodeURIComponent(v.file)}`,
+        }))
+      : [];
+    return reply({ videos });
+  }
+  const match = url.pathname.match(/^\/api\/showcase\/media\/([^/]+)$/);
+  if (match && (request.method === "GET" || request.method === "HEAD")) {
+    const name = decodeURIComponent(match[1]);
+    if (!showcaseFile.test(name)) return fail("Not found", 404);
+    const key = `showcase/${name}`;
+    const head = await bucket.head(key);
+    if (!head) return fail("Not found", 404);
+    const headers = {
+      "Content-Type": "video/mp4",
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "public, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+    };
+    let offset = 0;
+    let end = head.size - 1;
+    const range = request.headers.get("Range");
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (m && (m[1] || m[2])) {
+        offset = m[1] ? Number(m[1]) : Math.max(0, head.size - Number(m[2]));
+        if (m[1] && m[2]) end = Math.min(end, Number(m[2]));
+      } else {
+        offset = head.size;
+      }
+      if (offset > end) {
+        return new Response(null, {
+          status: 416,
+          headers: { "Content-Range": `bytes */${head.size}` },
+        });
+      }
+      headers["Content-Range"] = `bytes ${offset}-${end}/${head.size}`;
+    }
+    const length = end - offset + 1;
+    headers["Content-Length"] = String(length);
+    const data =
+      request.method === "HEAD"
+        ? null
+        : await bucket.get(key, { range: { offset, length } });
+    return new Response(data?.body ?? null, {
+      status: range ? 206 : 200,
+      headers,
+    });
+  }
+  return fail("Not found", 404);
+}
+
 export default {fetch(request,env){
   const url=new URL(request.url);
+  if(url.pathname==="/api/showcase"||url.pathname.startsWith("/api/showcase/"))return showcase(request,env.FILMS);
   if(url.pathname.startsWith("/api/library/")||url.pathname.startsWith("/s/"))return library(request,env.FILMS);
   if(url.pathname.startsWith("/api/"))return handle(request);
   return env.ASSETS.fetch(request);

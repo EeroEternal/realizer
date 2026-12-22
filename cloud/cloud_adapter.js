@@ -25,6 +25,106 @@
   let h3Resolution = "768P";
   let libraryKey = "";
   const blobUrls = new Map();
+  let showcaseCache = null;
+
+  async function fetchShowcaseVideos() {
+    if (showcaseCache !== null) return showcaseCache;
+    try {
+      const resp = await nativeFetch("/api/showcase");
+      if (!resp.ok) return [];
+      const data = await resp.json().catch(() => null);
+      showcaseCache = Array.isArray(data?.videos) ? data.videos : [];
+      return showcaseCache;
+    } catch {
+      return [];
+    }
+  }
+
+  function showcaseToProject(video) {
+    const pid = `showcase-${video.id}`;
+    const ts = 1766000000;
+    return {
+      id: pid,
+      title: video.title,
+      status: "complete",
+      script: video.description || video.title,
+      revision: 1,
+      created_at: ts,
+      updated_at: ts,
+      scene_plan_stale: false,
+      scene_plan: {
+        title: video.title,
+        logline: video.description || "",
+        characters: [],
+        scenes: [{ title: video.title, location: video.title, setting: video.description || "", description: video.description || "" }],
+      },
+      shots: [
+        {
+          id: "shot_1",
+          scene_index: 0,
+          beat: video.title,
+          characters: [],
+          duration: 15,
+          dialogue: [],
+          screen_text: [],
+          shot_design: video.description || "",
+          prompt_brief: "",
+          continuity: "hard_cut",
+          from_shot: null,
+          reference_first_frame: null,
+          allow_static: false,
+          plan: {
+            prompt: video.description || video.title,
+            mode: "t2v",
+            duration: 15,
+            ratio: "16:9",
+            resolution: "768P",
+            hard_cut: true,
+            rationale: "Cloudflare R2 Showcase",
+            effective_continuity: "hard_cut",
+            first_frame_source: null,
+            first_frame_attempt: null,
+          },
+          storyboard_prompt: null,
+          continuity_warning: null,
+          attempts: [
+            {
+              attempt: 1,
+              seed: 1,
+              clip_url: video.url,
+              contact_sheet_url: null,
+              state_revision: 0,
+              technical: { passed: true, source: "cloudflare-r2-showcase", file: video.file },
+              technical_pass: true,
+              review: { accepted: true, score: 95, summary: "已上传至 Cloudflare R2 的成片视频。" },
+              accepted: true,
+              error: null,
+              created_at: ts,
+            },
+          ],
+          selected_attempt: 1,
+          selected_frame: null,
+          status: "accepted",
+          state_revision: 0,
+          plan_stale: false,
+          stale: false,
+        },
+      ],
+      references: { actors: {}, costumes: {}, scenes: {} },
+      sound: { original_db: 0, voices: {}, music: "off", music_db: -16, effects: false, enable_dubbing: false },
+      color_grade: null,
+      edits: [],
+      chat: [],
+      active_job: null,
+      last_job: null,
+      master: {
+        url: video.url,
+        poster_url: null,
+        technical: { passed: true, source: "cloudflare-r2-showcase", file: video.file },
+        created_at: ts,
+      },
+    };
+  }
 
   function loadStore() {
     try {
@@ -388,7 +488,13 @@
     const store = loadStore();
 
     if (path === "/api/projects" && method === "GET") {
-      const items = Object.values(store)
+      const showcaseVideos = await fetchShowcaseVideos();
+      const merged = { ...store };
+      for (const v of showcaseVideos) {
+        const pid = `showcase-${v.id}`;
+        if (!merged[pid]) merged[pid] = showcaseToProject(v);
+      }
+      const items = Object.values(merged)
         .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
         .map(summarizeProject);
       return jsonResponse({ projects: items });
@@ -530,7 +636,12 @@
     if (!match) return jsonResponse({ detail: "Not found" }, 404);
     const pid = decodeURIComponent(match[1]);
     const rest = match[2] || "";
-    const project = store[pid];
+    let project = store[pid];
+    if (!project && pid.startsWith("showcase-")) {
+      const showcaseVideos = await fetchShowcaseVideos();
+      const found = showcaseVideos.find((v) => `showcase-${v.id}` === pid);
+      if (found) project = showcaseToProject(found);
+    }
     if (!project) return jsonResponse({ detail: "项目不存在" }, 404);
 
     if (!rest && method === "GET") {
