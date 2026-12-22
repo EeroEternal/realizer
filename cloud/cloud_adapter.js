@@ -4,21 +4,27 @@
  *
  * Loaded ONLY in the Cloudflare build (before studio.js). Intercepts
  * /api/projects/* and /api/studio/* calls in the browser, storing project
- * state in localStorage / IndexedDB and routing screenplay + video generation
- * through the same-origin Worker (/api/h3/*) using the user's in-memory
- * MiniMax API key.
+ * state in localStorage and routing screenplay + video generation through
+ * the same-origin Worker (/api/h3/*) using the user's in-memory MiniMax key.
+ * Also preserves access to legacy history tasks (`realizer-cloud-h3-tasks`),
+ * legacy drafts (`realizer-studio-v28`), and the Cloudflare R2 personal
+ * movie library (`/api/library/*`).
  */
 (function initRealizerCloudAdapter() {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   if (document.documentElement?.dataset?.cloud !== "h3") return;
 
   const STORE_KEY = "realizer-cloud-studio-projects-v1";
+  const TASK_HISTORY_KEY = "realizer-cloud-h3-tasks";
+  const LEGACY_DRAFT_KEY = "realizer-studio-v28";
   const nativeFetch = window.fetch.bind(window);
 
   let apiKey = "";
   let apiRegion = "global";
   let h3Model = "MiniMax-H3-Highspeed";
   let h3Resolution = "768P";
+  let libraryKey = "";
+  const blobUrls = new Map();
 
   function loadStore() {
     try {
@@ -31,6 +37,44 @@
 
   function saveStore(store) {
     localStorage.setItem(STORE_KEY, JSON.stringify(store));
+  }
+
+  function loadTaskHistory() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TASK_HISTORY_KEY) || "[]");
+      return Array.isArray(raw) ? raw : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveTaskHistory(items) {
+    localStorage.setItem(
+      TASK_HISTORY_KEY,
+      JSON.stringify(
+        items.slice(0, 100).map(({ id, region, title, shot, status, url, created_at }) => ({
+          id,
+          region,
+          title,
+          shot,
+          status,
+          ...(url ? { url } : {}),
+          ...(created_at ? { created_at } : {}),
+        })),
+      ),
+    );
+  }
+
+  function upsertTaskHistory(entry) {
+    const items = loadTaskHistory();
+    const idx = items.findIndex((item) => item.id === entry.id);
+    if (idx >= 0) {
+      items[idx] = { ...items[idx], ...entry };
+    } else {
+      items.unshift({ created_at: Date.now(), ...entry });
+    }
+    saveTaskHistory(items);
+    syncCloudBar();
   }
 
   function jsonResponse(payload, status = 200) {
@@ -70,7 +114,7 @@
     return apiKey.trim();
   }
 
-  async function callH3(action, body) {
+  async function callH3(action, body, regionOverride) {
     const token = ensureApiKey();
     const response = await nativeFetch(`/api/h3/${action}`, {
       method: "POST",
@@ -78,7 +122,7 @@
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ region: apiRegion, ...body }),
+      body: JSON.stringify({ region: regionOverride || apiRegion, ...body }),
     });
     const data = await response.json().catch(() => null);
     if (!response.ok || !data) {
@@ -86,6 +130,130 @@
     }
     return data;
   }
+
+  async function callLibrary(path, method = "GET", body, secret = libraryKey) {
+    const headers = { "X-Realizer-Library": secret };
+    const binary = body instanceof Blob;
+    if (body !== undefined) {
+      headers["Content-Type"] = binary ? body.type : "application/json";
+    }
+    const response = await nativeFetch(`/api/library/${path}`, {
+      method,
+      headers,
+      redirect: "error",
+      cache: "no-store",
+      body: body === undefined ? undefined : (binary ? body : JSON.stringify(body)),
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => null);
+      throw new Error(err?.detail || `电影库请求失败 (HTTP ${response.status})`);
+    }
+    if (path.startsWith("media/") && method === "GET") {
+      return response.blob();
+    }
+    return response.json();
+  }
+
+  async function getLibraryMediaUrl(mediaId) {
+    if (blobUrls.has(mediaId)) return blobUrls.get(mediaId);
+    const blob = await callLibrary(`media/${mediaId}`, "GET");
+    const url = URL.createObjectURL(blob);
+    blobUrls.set(mediaId, url);
+    return url;
+  }
+
+  function convertLegacyDraftToProject(rawDraft, idOverride) {
+    const sc = rawDraft?.script || {};
+    const title = (sc.title || "旧版草稿").trim();
+    const actors = Object.entries(sc.actors || {}).map(([name, info]) => ({
+      id: name,
+      name,
+      description: `${info?.appearance || ""} ${info?.costume || ""}`.trim(),
+    }));
+    const sceneEntries = Object.entries(sc.scenes || {});
+    const sceneIndexByKey = new Map(sceneEntries.map(([k], idx) => [k, idx]));
+    const scenes = sceneEntries.map(([k, info]) => ({
+      title: info?.title || k,
+      location: info?.title || k,
+      setting: info?.setting || "",
+      description: info?.setting || "",
+    }));
+    const shots = (sc.shots || []).map((s, idx) => ({
+      id: `shot_${idx + 1}`,
+      scene_index: sceneIndexByKey.get(s.scene) ?? 0,
+      beat: s.action || `镜头 ${idx + 1}`,
+      characters: Array.isArray(s.cast) ? s.cast : [],
+      duration: Number(rawDraft?.duration) || 5,
+      dialogue: Array.isArray(s.dialogue) ? s.dialogue.map((d) => d.text || "").filter(Boolean) : [],
+      screen_text: [],
+      shot_design: `${s.lens_mm || 50}mm, ${s.movement || "slow dolly"}, ${s.lighting || ""}`.trim(),
+      prompt_brief: s.outcome || "",
+      continuity: "hard_cut",
+      from_shot: null,
+      reference_first_frame: null,
+      allow_static: false,
+      plan: null,
+      storyboard_prompt: null,
+      continuity_warning: null,
+      attempts: [],
+      selected_attempt: null,
+      selected_frame: null,
+      status: "needs_plan",
+      state_revision: 0,
+      plan_stale: false,
+      stale: false,
+    }));
+    const ts = nowSec();
+    return {
+      id: idOverride || slugId(title),
+      title,
+      status: shots.length ? "scene_ready" : "draft",
+      script: sc.logline || shots.map((s) => s.beat).join("\n") || title,
+      revision: 0,
+      created_at: ts,
+      updated_at: ts,
+      scene_plan_stale: false,
+      scene_plan: {
+        title,
+        logline: sc.logline || "",
+        characters: actors,
+        scenes: scenes.length ? scenes : [{ title: "主场景", location: "主场景", setting: "", description: "" }],
+      },
+      shots,
+      references: { actors: {}, costumes: {}, scenes: {} },
+      sound: {
+        original_db: rawDraft?.sound?.original_db ?? 0,
+        voices: { ...(rawDraft?.sound?.voices || {}) },
+        music: rawDraft?.sound?.music || "off",
+        music_db: rawDraft?.sound?.music_db ?? -16,
+        effects: false,
+        enable_dubbing: false,
+      },
+      color_grade: null,
+      edits: [],
+      chat: [],
+      active_job: null,
+      last_job: null,
+      master: null,
+    };
+  }
+
+  function migrateLegacyDraftIfNeeded() {
+    const store = loadStore();
+    if (Object.keys(store).length > 0) return;
+    try {
+      const legacy = JSON.parse(localStorage.getItem(LEGACY_DRAFT_KEY) || "null");
+      if (legacy?.draft?.script?.shots?.length) {
+        const proj = convertLegacyDraftToProject(legacy.draft, "legacy-studio-draft");
+        store[proj.id] = proj;
+        saveStore(store);
+      }
+    } catch {
+      // Ignore corrupt legacy state.
+    }
+  }
+
+  migrateLegacyDraftIfNeeded();
 
   function serializeProject(project) {
     const clone = JSON.parse(JSON.stringify(project));
@@ -257,6 +425,107 @@
       return jsonResponse({ project: serializeProject(project) });
     }
 
+    if (path === "/api/projects/import" && method === "POST") {
+      const taskId = String(body.task_id || "").trim();
+      if (!taskId) return jsonResponse({ detail: "请输入 MiniMax Task ID" }, 422);
+      try {
+        const queried = await callH3("query", { id: taskId });
+        upsertTaskHistory({
+          id: taskId,
+          region: apiRegion,
+          title: `导入任务 ${taskId.slice(0, 12)}`,
+          shot: 1,
+          status: queried.status,
+          url: queried.url || null,
+        });
+        const ts = nowSec();
+        const id = slugId(`task-${taskId.slice(0, 10)}`);
+        const project = {
+          id,
+          title: `导入任务 ${taskId.slice(0, 16)}`,
+          status: queried.url ? "complete" : "scene_ready",
+          script: `从云端 MiniMax 任务 ${taskId} 导入。`,
+          revision: 0,
+          created_at: ts,
+          updated_at: ts,
+          scene_plan_stale: false,
+          scene_plan: {
+            title: `导入任务 ${taskId.slice(0, 16)}`,
+            logline: "",
+            characters: [],
+            scenes: [{ title: "导入场景", location: "导入场景", setting: "", description: "" }],
+          },
+          shots: [
+            {
+              id: "shot_1",
+              scene_index: 0,
+              beat: `MiniMax 任务 ${taskId}`,
+              characters: [],
+              duration: 5,
+              dialogue: [],
+              screen_text: [],
+              shot_design: "",
+              prompt_brief: "",
+              continuity: "hard_cut",
+              from_shot: null,
+              reference_first_frame: null,
+              allow_static: false,
+              plan: {
+                prompt: `Imported MiniMax task ${taskId}`,
+                mode: "t2v",
+                duration: 5,
+                ratio: "16:9",
+                resolution: h3Resolution,
+                hard_cut: true,
+                rationale: "Imported cloud task",
+                effective_continuity: "hard_cut",
+                first_frame_source: null,
+                first_frame_attempt: null,
+              },
+              storyboard_prompt: null,
+              continuity_warning: null,
+              attempts: queried.url
+                ? [{
+                    attempt: 1,
+                    seed: 1,
+                    clip_url: queried.url,
+                    contact_sheet_url: null,
+                    state_revision: 0,
+                    technical: { passed: true, provider: "MiniMax-H3-Cloud", task_id: taskId },
+                    technical_pass: true,
+                    review: { accepted: true, score: 85, summary: "从历史任务导入的视频。" },
+                    accepted: true,
+                    error: null,
+                    created_at: ts,
+                  }]
+                : [],
+              selected_attempt: queried.url ? 1 : null,
+              selected_frame: null,
+              status: queried.url ? "accepted" : "planned",
+              state_revision: 0,
+              plan_stale: false,
+              stale: false,
+            },
+          ],
+          references: { actors: {}, costumes: {}, scenes: {} },
+          sound: { original_db: 0, voices: {}, music: "off", music_db: -16, effects: false, enable_dubbing: false },
+          color_grade: null,
+          edits: [],
+          chat: [],
+          active_job: null,
+          last_job: null,
+          master: queried.url
+            ? { url: queried.url, poster_url: null, technical: { passed: true, task_id: taskId }, created_at: ts }
+            : null,
+        };
+        store[id] = project;
+        saveStore(store);
+        return jsonResponse({ project: serializeProject(project) });
+      } catch (err) {
+        return jsonResponse({ detail: err.message }, 502);
+      }
+    }
+
     const match = path.match(/^\/api\/projects\/([^/]+)(?:\/(.*))?$/);
     if (!match) return jsonResponse({ detail: "Not found" }, 404);
     const pid = decodeURIComponent(match[1]);
@@ -396,7 +665,8 @@
     if (shotAction && method === "POST") {
       const sid = decodeURIComponent(shotAction[1]);
       const action = shotAction[2];
-      const shot = (project.shots || []).find((s) => s.id === sid);
+      const shotIndex = (project.shots || []).findIndex((s) => s.id === sid);
+      const shot = shotIndex >= 0 ? project.shots[shotIndex] : null;
       if (!shot) return jsonResponse({ detail: `镜头不存在: ${sid}` }, 404);
 
       if (action === "plan") {
@@ -445,12 +715,28 @@
           }
           const created = await callH3("create", createReq);
           const taskId = created.id;
+          const usedRegion = apiRegion;
+          upsertTaskHistory({
+            id: taskId,
+            region: usedRegion,
+            title: project.title,
+            shot: shotIndex + 1,
+            status: "queued",
+          });
 
           (async () => {
             try {
               for (let i = 0; i < 120; i += 1) {
                 await new Promise((r) => setTimeout(r, 5000));
-                const queried = await callH3("query", { id: taskId });
+                const queried = await callH3("query", { id: taskId }, usedRegion);
+                upsertTaskHistory({
+                  id: taskId,
+                  region: usedRegion,
+                  title: project.title,
+                  shot: shotIndex + 1,
+                  status: queried.status,
+                  ...(queried.url ? { url: queried.url } : {}),
+                });
                 if (queried.status === "succeeded" && queried.url) {
                   const latest = loadStore();
                   const cur = latest[pid];
@@ -565,10 +851,313 @@
     return nativeFetch(input, init);
   };
 
+  function makeModal(title) {
+    let dialog = document.getElementById("cloud-modal");
+    if (!dialog) {
+      dialog = document.createElement("dialog");
+      dialog.id = "cloud-modal";
+      dialog.style.cssText =
+        "max-width:760px;width:92vw;max-height:86vh;overflow:auto;border:1px solid #2c3440;border-radius:12px;background:#11151b;color:#e6e8eb;padding:18px;";
+      document.body.append(dialog);
+    }
+    dialog.replaceChildren();
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;";
+    const h = document.createElement("h2");
+    h.textContent = title;
+    h.style.margin = "0";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "button button--secondary";
+    closeBtn.textContent = "关闭 ×";
+    closeBtn.onclick = () => dialog.close();
+    head.append(h, closeBtn);
+    const body = document.createElement("div");
+    dialog.append(head, body);
+    if (!dialog.open) dialog.showModal();
+    return { dialog, body };
+  }
+
+  function showHistoryModal() {
+    const { body } = makeModal("历史任务与视频（MiniMax H3）");
+    const statusEl = document.createElement("p");
+    statusEl.className = "field-hint";
+    statusEl.textContent = "展示保存在本机浏览器的所有 MiniMax H3 任务记录；支持刷新状态、在线播放、下载或手动输入历史 Task ID 查询。";
+    body.append(statusEl);
+
+    const lookupRow = document.createElement("div");
+    lookupRow.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px;";
+    const idInput = document.createElement("input");
+    idInput.className = "field-input";
+    idInput.style.flex = "1";
+    idInput.placeholder = "输入已有 MiniMax Task ID 手动查询并加入历史…";
+    const lookupBtn = document.createElement("button");
+    lookupBtn.type = "button";
+    lookupBtn.className = "button button--primary";
+    lookupBtn.textContent = "查询 Task ID";
+    lookupBtn.onclick = async () => {
+      const tid = idInput.value.trim();
+      if (!tid) return;
+      statusEl.textContent = `正在查询 ${tid}…`;
+      try {
+        const res = await callH3("query", { id: tid });
+        upsertTaskHistory({
+          id: tid,
+          region: apiRegion,
+          title: `手动查询 ${tid.slice(0, 12)}`,
+          shot: 1,
+          status: res.status,
+          url: res.url || null,
+        });
+        showHistoryModal();
+      } catch (err) {
+        statusEl.textContent = `查询失败：${err.message}`;
+      }
+    };
+    lookupRow.append(idInput, lookupBtn);
+    body.append(lookupRow);
+
+    const player = document.createElement("video");
+    player.controls = true;
+    player.playsInline = true;
+    player.hidden = true;
+    player.style.cssText = "width:100%;max-height:360px;border-radius:8px;margin-bottom:12px;background:#000;";
+    body.append(player);
+
+    const items = loadTaskHistory();
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "field-hint";
+      empty.textContent = "当前浏览器暂无本地任务记录。你可以在上方输入 MiniMax Task ID 查询，或打开「我的电影库 (R2)」查看云端已保存的影片。";
+      body.append(empty);
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.style.cssText = "display:grid;gap:10px;";
+    for (const item of items) {
+      const card = document.createElement("div");
+      card.style.cssText = "border:1px solid #262c36;border-radius:8px;padding:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between;";
+      const meta = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = `${item.title || "未命名"} · 第 ${item.shot || 1} 镜`;
+      const sub = document.createElement("div");
+      sub.className = "field-hint";
+      sub.textContent = `ID: ${item.id} · ${item.region || "global"} · 状态: ${item.status || "unknown"}`;
+      meta.append(title, sub);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+      const refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "button button--secondary";
+      refreshBtn.textContent = "查询最新视频";
+      refreshBtn.onclick = async () => {
+        statusEl.textContent = `正在查询 ${item.id}…`;
+        try {
+          const res = await callH3("query", { id: item.id }, item.region || apiRegion);
+          upsertTaskHistory({ ...item, status: res.status, url: res.url || item.url || null });
+          showHistoryModal();
+        } catch (err) {
+          statusEl.textContent = `查询失败：${err.message}`;
+        }
+      };
+      actions.append(refreshBtn);
+
+      if (item.url) {
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "button button--primary";
+        playBtn.textContent = "播放";
+        playBtn.onclick = () => {
+          player.src = item.url;
+          player.hidden = false;
+          void player.play().catch(() => {});
+        };
+        const dl = document.createElement("a");
+        dl.className = "button button--secondary";
+        dl.href = item.url;
+        dl.target = "_blank";
+        dl.rel = "noopener noreferrer";
+        dl.textContent = "打开 MP4 ↗";
+        actions.append(playBtn, dl);
+      }
+
+      card.append(meta, actions);
+      list.append(card);
+    }
+    body.append(list);
+  }
+
+  async function showLibraryModal() {
+    const { body } = makeModal("我的个人电影库（Cloudflare R2）");
+    const statusEl = document.createElement("p");
+    statusEl.className = "field-hint";
+    body.append(statusEl);
+
+    if (!libraryKey) {
+      statusEl.textContent = "请输入管理员签发的个人电影库登录码（rz_...），或选择登录码 .txt 文件。登录码仅保留在当前标签页内存中。";
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;";
+      const keyInput = document.createElement("input");
+      keyInput.type = "password";
+      keyInput.className = "field-input";
+      keyInput.style.flex = "1";
+      keyInput.placeholder = "输入 rz_... 电影库登录码";
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = ".txt";
+      fileInput.onchange = async () => {
+        const f = fileInput.files?.[0];
+        if (f && f.size < 256) keyInput.value = (await f.text()).trim();
+      };
+      const loginBtn = document.createElement("button");
+      loginBtn.type = "button";
+      loginBtn.className = "button button--primary";
+      loginBtn.textContent = "登录电影库";
+      loginBtn.onclick = async () => {
+        const secret = keyInput.value.trim();
+        if (!secret) return;
+        statusEl.textContent = "正在验证电影库登录码…";
+        try {
+          await callLibrary("projects", "GET", undefined, secret);
+          libraryKey = secret;
+          syncCloudBar();
+          void showLibraryModal();
+        } catch (err) {
+          statusEl.textContent = `登录失败：${err.message}`;
+        }
+      };
+      row.append(keyInput, loginBtn);
+      body.append(row, fileInput);
+      return;
+    }
+
+    statusEl.textContent = "正在加载 R2 电影库项目与视频…";
+    const player = document.createElement("video");
+    player.controls = true;
+    player.playsInline = true;
+    player.hidden = true;
+    player.style.cssText = "width:100%;max-height:360px;border-radius:8px;margin:10px 0;background:#000;";
+    body.append(player);
+
+    try {
+      const { items = [] } = await callLibrary("projects", "GET");
+      statusEl.textContent = items.length
+        ? `共找到 ${items.length} 个云端电影库项目。`
+        : "电影库中暂无已保存项目。";
+
+      const list = document.createElement("div");
+      list.style.cssText = "display:grid;gap:10px;margin-top:10px;";
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.style.cssText = "border:1px solid #262c36;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;";
+        const title = document.createElement("strong");
+        title.textContent = `${item.title || item.id}`;
+        const meta = document.createElement("span");
+        meta.className = "field-hint";
+        meta.textContent = `片段数：${item.clips || 0} · ${item.movie ? "含成片" : "无成片"} · 更新：${item.updated ? new Date(item.updated).toLocaleString() : "未知"}`;
+        const actions = document.createElement("div");
+        actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;";
+
+        const playMovieBtn = document.createElement("button");
+        playMovieBtn.type = "button";
+        playMovieBtn.className = "button button--primary";
+        playMovieBtn.textContent = "加载并播放视频";
+        playMovieBtn.onclick = async () => {
+          statusEl.textContent = `正在从 R2 读取《${item.title}》的视频…`;
+          try {
+            const detail = await callLibrary(`projects/${item.id}`, "GET");
+            const mediaId = detail.movie || detail.clips?.[0];
+            if (!mediaId) {
+              statusEl.textContent = "该项目尚未保存视频文件。";
+              return;
+            }
+            const url = await getLibraryMediaUrl(mediaId);
+            player.src = url;
+            player.hidden = false;
+            void player.play().catch(() => {});
+            statusEl.textContent = `正在播放《${item.title}》${detail.movie ? "（成片）" : "（第 1 镜片段）"}。`;
+          } catch (err) {
+            statusEl.textContent = `读取失败：${err.message}`;
+          }
+        };
+        actions.append(playMovieBtn);
+
+        const importBtn = document.createElement("button");
+        importBtn.type = "button";
+        importBtn.className = "button button--secondary";
+        importBtn.textContent = "导入到 Studio 编辑";
+        importBtn.onclick = async () => {
+          statusEl.textContent = `正在导入《${item.title}》到 Studio…`;
+          try {
+            const detail = await callLibrary(`projects/${item.id}`, "GET");
+            const proj = convertLegacyDraftToProject(detail.draft, `r2-${item.id.slice(0, 12)}`);
+            if (detail.movie) {
+              const movieUrl = await getLibraryMediaUrl(detail.movie);
+              proj.master = {
+                url: movieUrl,
+                poster_url: null,
+                technical: { passed: true, source: "r2-library", project_id: item.id },
+                created_at: nowSec(),
+              };
+              proj.status = "complete";
+            }
+            const store = loadStore();
+            store[proj.id] = proj;
+            saveStore(store);
+            window.location.assign(`/studio/${encodeURIComponent(proj.id)}?tab=script`);
+          } catch (err) {
+            statusEl.textContent = `导入失败：${err.message}`;
+          }
+        };
+        actions.append(importBtn);
+
+        if (item.share?.token) {
+          const shareLink = document.createElement("a");
+          shareLink.className = "button button--secondary";
+          shareLink.href = `/s/${item.share.token}`;
+          shareLink.target = "_blank";
+          shareLink.rel = "noopener noreferrer";
+          shareLink.textContent = "打开分享视频 ↗";
+          actions.append(shareLink);
+        }
+
+        card.append(title, meta, actions);
+        list.append(card);
+      }
+      body.append(list);
+
+      const logoutBtn = document.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "button button--secondary";
+      logoutBtn.style.marginTop = "12px";
+      logoutBtn.textContent = "退出电影库";
+      logoutBtn.onclick = () => {
+        libraryKey = "";
+        syncCloudBar();
+        void showLibraryModal();
+      };
+      body.append(logoutBtn);
+    } catch (err) {
+      statusEl.textContent = `加载电影库失败：${err.message}`;
+    }
+  }
+
   let keyStatusEl = null;
+  let historyBtnEl = null;
+  let libraryBtnEl = null;
   function syncCloudBar() {
-    if (!keyStatusEl) return;
-    keyStatusEl.textContent = apiKey ? `BYOK 已载入 (${apiRegion})` : "未设置 MiniMax Key";
+    if (keyStatusEl) {
+      keyStatusEl.textContent = apiKey ? `BYOK (${apiRegion})` : "未设 Key";
+    }
+    if (historyBtnEl) {
+      const count = loadTaskHistory().length;
+      historyBtnEl.textContent = count > 0 ? `历史任务与视频 (${count})` : "历史任务与视频";
+    }
+    if (libraryBtnEl) {
+      libraryBtnEl.textContent = libraryKey ? "我的电影库 · 已登录" : "我的电影库 (R2)";
+    }
   }
 
   window.addEventListener("DOMContentLoaded", () => {
@@ -578,6 +1167,18 @@
 
     const bar = document.createElement("div");
     bar.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;";
+
+    historyBtnEl = document.createElement("button");
+    historyBtnEl.type = "button";
+    historyBtnEl.className = "button button--secondary";
+    historyBtnEl.style.cssText = "padding:4px 10px;font-size:12px;";
+    historyBtnEl.onclick = () => showHistoryModal();
+
+    libraryBtnEl = document.createElement("button");
+    libraryBtnEl.type = "button";
+    libraryBtnEl.className = "button button--secondary";
+    libraryBtnEl.style.cssText = "padding:4px 10px;font-size:12px;";
+    libraryBtnEl.onclick = () => { void showLibraryModal(); };
 
     const regionSel = document.createElement("select");
     regionSel.className = "field-input";
@@ -610,7 +1211,7 @@
     keyBtn.type = "button";
     keyBtn.className = "button button--secondary";
     keyBtn.style.cssText = "padding:4px 10px;font-size:12px;";
-    keyBtn.textContent = "设置 MiniMax Key";
+    keyBtn.textContent = "MiniMax Key";
     keyBtn.addEventListener("click", () => {
       const val = window.prompt("输入 MiniMax API Key（仅保存在当前标签页内存中，留空清除）：", apiKey);
       if (val !== null) {
@@ -623,7 +1224,7 @@
     keyStatusEl.className = "field-hint";
     syncCloudBar();
 
-    bar.append(regionSel, modelSel, keyBtn, keyStatusEl);
+    bar.append(historyBtnEl, libraryBtnEl, regionSel, modelSel, keyBtn, keyStatusEl);
     nav.append(bar);
   });
 })();
