@@ -212,7 +212,7 @@ function createProjectCard(project) {
   const title = asText(item.title, id);
   const status = asText(item.status, "draft");
   const card = makeElement("a", "project-card");
-  card.href = `/studio/${encodeURIComponent(id)}?tab=script`;
+  card.href = `/studio/${encodeURIComponent(id)}?tab=${status === "complete" ? "master" : "script"}`;
   card.setAttribute("aria-label", `打开项目 ${title}`);
 
   const media = makeElement("div", "project-card-media");
@@ -241,7 +241,7 @@ function createProjectCard(project) {
     makeStat("镜头", `${accepted} / ${total} 已接受`),
     makeStat("更新时间", formatDate(item.updated_at)),
   );
-  body.append(heading, stats, makeElement("span", "project-open", "打开工作区 →"));
+  body.append(heading, stats, makeElement("span", "project-open", status === "complete" ? "观看成片 →" : "打开工作区 →"));
   card.append(media, body);
   const shell = makeElement("div", "project-card-shell");
   const remove = makeButton("删除", "button button--danger project-delete", (event) => {

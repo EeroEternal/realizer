@@ -42,7 +42,8 @@
 
   function showcaseToProject(video) {
     const pid = `showcase-${video.id}`;
-    const ts = 1766000000;
+    const ts = 1797955200;
+    const poster = video.poster || null;
     return {
       id: pid,
       title: video.title,
@@ -92,7 +93,7 @@
               attempt: 1,
               seed: 1,
               clip_url: video.url,
-              contact_sheet_url: null,
+              contact_sheet_url: poster,
               state_revision: 0,
               technical: { passed: true, source: "cloudflare-r2-showcase", file: video.file },
               technical_pass: true,
@@ -119,7 +120,7 @@
       last_job: null,
       master: {
         url: video.url,
-        poster_url: null,
+        poster_url: poster,
         technical: { passed: true, source: "cloudflare-r2-showcase", file: video.file },
         created_at: ts,
       },
@@ -485,6 +486,24 @@
       return jsonResponse({ detail: "云端版使用 MiniMax H3 原生音色提示词；本地 WAV 试听需运行本机 Realizer 服务。" }, 501);
     }
 
+    if (path === "/api/film-tasks" && method === "GET") {
+      const showcaseVideos = await fetchShowcaseVideos();
+      const historyTasks = loadTaskHistory();
+      const tasks = [
+        ...historyTasks.map((t) => ({
+          id: t.id,
+          title: t.title || t.id,
+          status: t.status || "unknown",
+        })),
+        ...showcaseVideos.map((v) => ({
+          id: `showcase:${v.id}`,
+          title: v.title,
+          status: "complete",
+        })),
+      ];
+      return jsonResponse({ tasks, errors: [] });
+    }
+
     const store = loadStore();
 
     if (path === "/api/projects" && method === "GET") {
@@ -534,6 +553,17 @@
     if (path === "/api/projects/import" && method === "POST") {
       const taskId = String(body.task_id || "").trim();
       if (!taskId) return jsonResponse({ detail: "请输入 MiniMax Task ID" }, 422);
+      if (taskId.startsWith("showcase:")) {
+        const sid = taskId.slice("showcase:".length);
+        const showcaseVideos = await fetchShowcaseVideos();
+        const found = showcaseVideos.find((v) => v.id === sid);
+        if (!found) return jsonResponse({ detail: "未找到对应展示视频" }, 404);
+        const proj = showcaseToProject(found);
+        proj.id = slugId(found.title);
+        store[proj.id] = proj;
+        saveStore(store);
+        return jsonResponse({ project: serializeProject(proj) });
+      }
       try {
         const queried = await callH3("query", { id: taskId });
         upsertTaskHistory({
@@ -955,7 +985,9 @@
     }
     if (
       parsed.origin === window.location.origin &&
-      (parsed.pathname.startsWith("/api/projects") || parsed.pathname.startsWith("/api/studio/"))
+      (parsed.pathname.startsWith("/api/projects") ||
+        parsed.pathname.startsWith("/api/studio/") ||
+        parsed.pathname === "/api/film-tasks")
     ) {
       return handleCloudApi(parsed, init);
     }

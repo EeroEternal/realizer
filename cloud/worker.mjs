@@ -83,7 +83,7 @@ export async function handle(request,send=fetch){
   }
 }
 
-const showcaseFile = /^[A-Za-z0-9._-]{1,120}\.mp4$/;
+const showcaseFile = /^[A-Za-z0-9._-]{1,120}\.(mp4|jpg)$/;
 
 async function showcase(request, bucket) {
   if (!bucket) return fail("Showcase storage not configured", 503);
@@ -96,6 +96,7 @@ async function showcase(request, bucket) {
       ? data.videos.map((v) => ({
           ...v,
           url: `/api/showcase/media/${encodeURIComponent(v.file)}`,
+          poster: `/api/showcase/media/${encodeURIComponent(v.file.replace(/\.mp4$/, ".jpg"))}`,
         }))
       : [];
     return reply({ videos });
@@ -107,8 +108,9 @@ async function showcase(request, bucket) {
     const key = `showcase/${name}`;
     const head = await bucket.head(key);
     if (!head) return fail("Not found", 404);
+    const contentType = name.endsWith(".jpg") ? "image/jpeg" : "video/mp4";
     const headers = {
-      "Content-Type": "video/mp4",
+      "Content-Type": contentType,
       "Accept-Ranges": "bytes",
       "Cache-Control": "public, max-age=3600",
       "X-Content-Type-Options": "nosniff",
