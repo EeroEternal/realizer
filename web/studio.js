@@ -2653,11 +2653,71 @@ function renderMasterTab(panel) {
       player.controls = true;
       player.playsInline = true;
       player.setAttribute("playsinline", "");
-      player.preload = "metadata";
+      player.preload = "auto";
       player.src = clipUrl;
       if (posterUrl) player.poster = posterUrl;
       player.setAttribute("aria-label", `${asText(currentProject.title, currentProject.id)} 成片`);
-      output.append(player);
+      const bufferRow = makeElement("div", "form-actions");
+      const bufferHint = makeElement("span", "field-hint", "自动缓冲中…");
+      const updateBuffer = () => {
+        try {
+          if (player.duration > 0 && player.buffered && player.buffered.length > 0) {
+            const end = player.buffered.end(player.buffered.length - 1);
+            const pct = Math.min(100, Math.round((end / player.duration) * 100));
+            bufferHint.textContent = pct >= 99 ? "已缓冲 100%（流畅可拖放）" : `已缓冲 ${pct}%`;
+          }
+        } catch (_err) {
+          // Ignore environments without MediaTimeRanges.
+        }
+      };
+      player.addEventListener("progress", updateBuffer);
+      player.addEventListener("canplaythrough", () => {
+        updateBuffer();
+        if (!bufferHint.textContent.includes("100%")) bufferHint.textContent = "已就绪，可流畅播放";
+      });
+      player.addEventListener("waiting", () => {
+        bufferHint.textContent = "正在缓冲更多画面…";
+      });
+      const prebufferBtn = makeButton("预缓冲完整视频（零卡顿）", "button button--secondary", async () => {
+        prebufferBtn.disabled = true;
+        bufferHint.textContent = "正在高速预缓冲完整视频 0%…";
+        try {
+          const resp = await fetch(clipUrl);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const total = Number(resp.headers.get("Content-Length") || 0);
+          let blob;
+          if (resp.body && typeof resp.body.getReader === "function") {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let loaded = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              loaded += value.byteLength;
+              if (total > 0) {
+                bufferHint.textContent = `正在预缓冲完整视频 ${Math.min(100, Math.round((loaded / total) * 100))}% (${(loaded / 1048576).toFixed(1)} MB)…`;
+              } else {
+                bufferHint.textContent = `已预缓冲 ${(loaded / 1048576).toFixed(1)} MB…`;
+              }
+            }
+            blob = new Blob(chunks, { type: "video/mp4" });
+          } else {
+            blob = await resp.blob();
+          }
+          const wasPlaying = !player.paused;
+          const pos = player.currentTime || 0;
+          player.src = URL.createObjectURL(blob);
+          player.currentTime = pos;
+          if (wasPlaying) void player.play().catch(() => {});
+          bufferHint.textContent = `已完整缓冲到内存（${(blob.size / 1048576).toFixed(1)} MB），零卡顿秒拖！`;
+        } catch (error) {
+          bufferHint.textContent = `预缓冲失败：${error instanceof Error ? error.message : "未知错误"}`;
+          prebufferBtn.disabled = false;
+        }
+      });
+      bufferRow.append(prebufferBtn, bufferHint);
+      output.append(player, bufferRow);
     } else if (posterUrl) {
       const poster = makeElement("img", "master-poster");
       poster.src = posterUrl;

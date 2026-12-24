@@ -89,8 +89,9 @@ export async function handle(request,send=fetch){
 }
 
 const showcaseFile = /^[A-Za-z0-9._-]{1,120}\.(mp4|jpg)$/;
+const CHUNK_BYTES = 2 * 1024 * 1024;
 
-async function showcase(request, bucket) {
+async function showcase(request, bucket, ctx) {
   if (!bucket) return fail("Showcase storage not configured", 503);
   const url = new URL(request.url);
   if (url.pathname === "/api/showcase" && request.method === "GET") {
@@ -111,23 +112,44 @@ async function showcase(request, bucket) {
     const name = decodeURIComponent(match[1]);
     if (!showcaseFile.test(name)) return fail("Not found", 404);
     const key = `showcase/${name}`;
+    const isVideo = name.endsWith(".mp4");
+    const range = request.headers.get("Range");
+
+    const cache = typeof caches !== "undefined" ? caches.default : null;
+    const cacheKey = cache && request.method === "GET"
+      ? new Request(`${url.origin}${url.pathname}${range ? `?range=${encodeURIComponent(range)}` : ""}`)
+      : null;
+    if (cache && cacheKey) {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        if (range && hit.headers.get("Content-Range")) {
+          return new Response(hit.body, { status: 206, headers: hit.headers });
+        }
+        return hit;
+      }
+    }
+
     const head = await bucket.head(key);
     if (!head) return fail("Not found", 404);
-    const contentType = name.endsWith(".jpg") ? "image/jpeg" : "video/mp4";
+    const contentType = isVideo ? "video/mp4" : "image/jpeg";
     const headers = {
       "Content-Type": contentType,
       "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=3600",
+      "Cache-Control": "public, max-age=86400, immutable",
       "X-Content-Type-Options": "nosniff",
     };
     let offset = 0;
     let end = head.size - 1;
-    const range = request.headers.get("Range");
+    let status = 200;
     if (range) {
       const m = /^bytes=(\d*)-(\d*)$/.exec(range);
       if (m && (m[1] || m[2])) {
         offset = m[1] ? Number(m[1]) : Math.max(0, head.size - Number(m[2]));
-        if (m[1] && m[2]) end = Math.min(end, Number(m[2]));
+        if (m[1] && m[2]) {
+          end = Math.min(end, Number(m[2]));
+        } else if (isVideo) {
+          end = Math.min(end, offset + CHUNK_BYTES - 1);
+        }
       } else {
         offset = head.size;
       }
@@ -138,6 +160,7 @@ async function showcase(request, bucket) {
         });
       }
       headers["Content-Range"] = `bytes ${offset}-${end}/${head.size}`;
+      status = 206;
     }
     const length = end - offset + 1;
     headers["Content-Length"] = String(length);
@@ -145,17 +168,21 @@ async function showcase(request, bucket) {
       request.method === "HEAD"
         ? null
         : await bucket.get(key, { range: { offset, length } });
-    return new Response(data?.body ?? null, {
-      status: range ? 206 : 200,
-      headers,
-    });
+    const response = new Response(data?.body ?? null, { status, headers });
+    if (cache && cacheKey && status === 200 && length <= 10 * 1024 * 1024) {
+      ctx?.waitUntil?.(cache.put(cacheKey, response.clone()));
+    } else if (cache && cacheKey && status === 206 && length <= CHUNK_BYTES) {
+      const cacheable = new Response(response.clone().body, { status: 200, headers });
+      ctx?.waitUntil?.(cache.put(cacheKey, cacheable));
+    }
+    return response;
   }
   return fail("Not found", 404);
 }
 
-export default {fetch(request,env){
+export default {fetch(request,env,ctx){
   const url=new URL(request.url);
-  if(url.pathname==="/api/showcase"||url.pathname.startsWith("/api/showcase/"))return showcase(request,env.FILMS);
+  if(url.pathname==="/api/showcase"||url.pathname.startsWith("/api/showcase/"))return showcase(request,env.FILMS,ctx);
   if(url.pathname.startsWith("/api/library/")||url.pathname.startsWith("/s/"))return library(request,env.FILMS);
   if(url.pathname.startsWith("/api/"))return handle(request);
   return env.ASSETS.fetch(request);
