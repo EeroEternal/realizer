@@ -6,6 +6,7 @@
   "preview_urls": false,
   "routes": [{ "pattern": "realizer.cloud", "custom_domain": true }],
   "assets": {"directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "/s/*"]},
+  "vars": {"SHOWCASE_BASE_URL": "https://realizer-media-store-1254422121.cos.ap-guangzhou.myqcloud.com/showcase"},
   "r2_buckets": [{"binding":"FILMS","bucket_name":"realizer-private-films"}],
   "observability": {"enabled": false}
 }

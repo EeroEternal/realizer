@@ -91,22 +91,31 @@ export async function handle(request,send=fetch){
 const showcaseFile = /^[A-Za-z0-9._-]{1,120}\.(mp4|jpg)$/;
 const CHUNK_BYTES = 2 * 1024 * 1024;
 
-async function showcase(request, bucket, ctx) {
-  if (!bucket) return fail("Showcase storage not configured", 503);
+async function showcase(request, bucket, ctx, baseUrl = "") {
   const url = new URL(request.url);
   if (url.pathname === "/api/showcase" && request.method === "GET") {
-    const obj = await bucket.get("showcase/index.json");
-    if (!obj) return reply({ videos: [] });
-    const data = await obj.json().catch(() => ({ videos: [] }));
+    const prefix = baseUrl ? baseUrl.replace(/\/+$/, "") : "/api/showcase/media";
+    let data = null;
+    if (baseUrl) {
+      const resp = await fetch(`${prefix}/index.json`).catch(() => null);
+      if (resp && resp.ok) {
+        data = await resp.json().catch(() => null);
+      }
+    }
+    if (!data && bucket) {
+      const obj = await bucket.get("showcase/index.json");
+      if (obj) data = await obj.json().catch(() => null);
+    }
     const videos = Array.isArray(data?.videos)
       ? data.videos.map((v) => ({
           ...v,
-          url: `/api/showcase/media/${encodeURIComponent(v.file)}`,
-          poster: `/api/showcase/media/${encodeURIComponent(v.file.replace(/\.mp4$/, ".jpg"))}`,
+          url: `${prefix}/${encodeURIComponent(v.file)}`,
+          poster: `${prefix}/${encodeURIComponent(v.file.replace(/\.mp4$/, ".jpg"))}`,
         }))
       : [];
     return reply({ videos });
   }
+  if (!bucket) return fail("Showcase storage not configured", 503);
   const match = url.pathname.match(/^\/api\/showcase\/media\/([^/]+)$/);
   if (match && (request.method === "GET" || request.method === "HEAD")) {
     const name = decodeURIComponent(match[1]);
@@ -182,7 +191,7 @@ async function showcase(request, bucket, ctx) {
 
 export default {fetch(request,env,ctx){
   const url=new URL(request.url);
-  if(url.pathname==="/api/showcase"||url.pathname.startsWith("/api/showcase/"))return showcase(request,env.FILMS,ctx);
+  if(url.pathname==="/api/showcase"||url.pathname.startsWith("/api/showcase/"))return showcase(request,env.FILMS,ctx,env.SHOWCASE_BASE_URL||"");
   if(url.pathname.startsWith("/api/library/")||url.pathname.startsWith("/s/"))return library(request,env.FILMS);
   if(url.pathname.startsWith("/api/"))return handle(request);
   return env.ASSETS.fetch(request);

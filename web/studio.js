@@ -130,7 +130,7 @@ function sameOriginMediaUrl(value) {
       try {
         const parsed = new URL(value);
         const host = parsed.hostname;
-        if (["minimax.io", "minimax.cn", "minimaxi.com", "hailuoai.video"].some((d) => host === d || host.endsWith("." + d))) {
+        if (["minimax.io", "minimax.cn", "minimaxi.com", "hailuoai.video", "myqcloud.com"].some((d) => host === d || host.endsWith("." + d))) {
           return parsed.href;
         }
       } catch (_error) {
