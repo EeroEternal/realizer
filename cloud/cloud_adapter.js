@@ -854,6 +854,9 @@
           if (shot.reference_first_frame && shot.reference_first_frame.startsWith("data:image/")) {
             createReq.image = shot.reference_first_frame;
           }
+          if (shot.reference_last_frame && shot.reference_last_frame.startsWith("data:image/")) {
+            createReq.last_image = shot.reference_last_frame;
+          }
           const created = await callH3("create", createReq);
           const taskId = created.id;
           const usedRegion = apiRegion;
@@ -970,6 +973,9 @@
 
     if (rest === "edits" && method === "POST") {
       return jsonResponse({ detail: "云端 Worker 不含 FFmpeg；后期剪辑导出请在本机运行 Realizer 服务。" }, 501);
+    }
+    if (rest.endsWith("/previs") && method === "POST") {
+      return jsonResponse({ detail: "Bob 3D 预演需要本机二进制；请在本地运行 Realizer 服务使用 3D 预演。" }, 501);
     }
 
     return jsonResponse({ detail: "云端模式暂不支持该接口" }, 501);

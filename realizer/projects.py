@@ -129,6 +129,8 @@ class ProjectShot(BaseModel):
     continuity: ContinuityMode = "hard_cut"
     from_shot: ShotId | None = None
     reference_first_frame: str | None = None
+    reference_last_frame: str | None = None
+    previs_frames: dict[str, str] = Field(default_factory=dict)
     allow_static: bool = False
     plan: ShotPromptPlan | None = None
     storyboard_prompt: str | None = None
@@ -289,6 +291,7 @@ class ShotChanges(BaseModel):
     continuity: ContinuityMode | None = None
     from_shot: ShotId | None = None
     reference_first_frame: str | None = None
+    reference_last_frame: str | None = None
     allow_static: bool | None = None
     plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
@@ -346,6 +349,7 @@ _SHOT_DESIGN_EDIT_FIELDS = (
     "continuity",
     "from_shot",
     "reference_first_frame",
+    "reference_last_frame",
     "allow_static",
 )
 _SHOT_PROMPT_EDIT_FIELDS = (

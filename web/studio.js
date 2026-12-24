@@ -2177,11 +2177,59 @@ function renderProductionCard(shot) {
   prompt.id = `production-prompt-${shot.id}`;
   prompt.name = "prompt";
   prompt.value = draft.prompt;
+  const auditHint = makeElement("p", "field-hint");
+  const updatePromptAudit = (text) => {
+    const moves = text.match(/\[(Static|Push in|Pull out|Pan left|Pan right|Tilt up|Tilt down|Tracking shot|Handheld|Orbit)\]/gi) || [];
+    if (moves.length > 1) {
+      auditHint.className = "inline-warning";
+      auditHint.textContent = `运镜审计：检测到 ${moves.length} 个运镜指令（${moves.join("、")}），MiniMax H3 建议单镜只保留 1 个主运镜以避免画面崩坏。`;
+    } else if (text.trim().length > 0 && text.trim().length < 20) {
+      auditHint.className = "inline-warning";
+      auditHint.textContent = "提示词审计：当前提示词偏短，建议补充主体动作、环境光线、单一运镜与声景细节。";
+    } else if (moves.length === 1) {
+      auditHint.className = "field-hint";
+      auditHint.textContent = `运镜审计通过：已包含单一 H3 运镜指令 ${moves[0]}。`;
+    } else {
+      auditHint.className = "field-hint";
+      auditHint.textContent = "H3 建议结构：主体动作 + 环境光线 + 单一运镜指令（如 [Push in]）+ 声景/音效。";
+    }
+  };
+  updatePromptAudit(draft.prompt);
   prompt.addEventListener("input", () => {
     getProductionDraft(shot).prompt = prompt.value;
+    updatePromptAudit(prompt.value);
     updateProductionControls();
   });
-  promptField.append(promptLabel, prompt);
+
+  const moveBar = makeElement("div", "form-actions");
+  const moveSel = makeElement("select", "field-input");
+  for (const [tag, label] of [
+    ["[Push in]", "[Push in] 缓慢推近"],
+    ["[Pull out]", "[Pull out] 后拉揭示环境"],
+    ["[Static]", "[Static] 固定机位/对白"],
+    ["[Pan left]", "[Pan left] 左摇"],
+    ["[Pan right]", "[Pan right] 右摇"],
+    ["[Tilt up]", "[Tilt up] 上仰"],
+    ["[Tilt down]", "[Tilt down] 下俯"],
+    ["[Tracking shot]", "[Tracking shot] 跟拍"],
+    ["[Handheld]", "[Handheld] 手持纪实"],
+    ["[Orbit]", "[Orbit] 环绕"],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = tag;
+    opt.textContent = label;
+    moveSel.append(opt);
+  }
+  const insertMoveBtn = makeButton("插入 H3 运镜", "button button--secondary", () => {
+    const tag = moveSel.value;
+    const cleaned = prompt.value.replace(/\[(Static|Push in|Pull out|Pan left|Pan right|Tilt up|Tilt down|Tracking shot|Handheld|Orbit)\]\s*/gi, "").trim();
+    prompt.value = cleaned ? `${tag} ${cleaned}` : `${tag} `;
+    getProductionDraft(shot).prompt = prompt.value;
+    updatePromptAudit(prompt.value);
+    updateProductionControls();
+  });
+  moveBar.append(moveSel, insertMoveBtn);
+  promptField.append(promptLabel, prompt, moveBar, auditHint);
 
   const storyboardField = makeElement("div", "field production-field");
   const storyboardLabel = makeElement("label", "", "故事板提示词（storyboard_prompt）");
@@ -2767,7 +2815,10 @@ function renderMasterTab(panel) {
       }
     });
     const editActions = makeElement("div", "form-actions");
-    editActions.append(exportBtn);
+    const nleLink = makeElement("a", "button button--secondary", "导出 NLE 工程包 (ZIP: 片段 + EDL + SRT) ↓");
+    nleLink.href = `/api/projects/${encodeURIComponent(currentProjectId)}/export-nle`;
+    nleLink.download = `${currentProjectId}-nle.zip`;
+    editActions.append(exportBtn, nleLink);
     editSection.append(editGrid, editActions, editStatus);
 
     const edits = Array.isArray(currentProject.edits) ? currentProject.edits : [];
@@ -2947,47 +2998,113 @@ function renderCastTab(panel) {
     ...Object.entries(refs.scenes || {}).map(([k, v]) => [`场景 ${Number(k) + 1}`, v]),
   ];
   const hardCutShots = (currentProject.shots || []).filter((s) => s.continuity === "hard_cut");
-  if (allRefs.length > 0 && hardCutShots.length > 0) {
+  const allShots = Array.isArray(currentProject.shots) ? currentProject.shots : [];
+  if (allRefs.length > 0 && allShots.length > 0) {
     const bindSec = makeElement("section", "master-summary unified-section");
     bindSec.append(
-      makeElement("h3", "", "独立镜头首帧绑定"),
-      makeElement("p", "panel-description", "为硬切独立镜头指定已上传的参考图作为图生视频（i2v）首帧。"),
+      makeElement("h3", "", "首尾帧双重锚定（Start + End Frame）"),
+      makeElement("p", "panel-description", "为镜头指定首帧和/或尾帧参考图，锁定 MiniMax H3 运动起止状态，降低中后段漂移。"),
     );
-    for (const shot of hardCutShots) {
-      const row = makeElement("div", "unified-bind-row");
-      row.append(makeElement("strong", "", `${shot.id} · ${asText(shot.beat, "未命名镜头")}`));
+    const makeFrameSelect = (shot, field, placeholderText) => {
       const sel = makeElement("select", "field-input");
       const noneOpt = document.createElement("option");
       noneOpt.value = "";
-      noneOpt.textContent = "不使用参考首帧（纯文生视频）";
+      noneOpt.textContent = placeholderText;
       sel.append(noneOpt);
       for (const [label, rel] of allRefs) {
         const opt = document.createElement("option");
         opt.value = rel;
         opt.textContent = label;
-        if (shot.reference_first_frame === rel) opt.selected = true;
+        if (shot[field] === rel) opt.selected = true;
+        sel.append(opt);
+      }
+      if (shot.previs_frames?.start) {
+        const opt = document.createElement("option");
+        opt.value = shot.previs_frames.start;
+        opt.textContent = "Bob 3D 预演首帧";
+        if (shot[field] === shot.previs_frames.start) opt.selected = true;
+        sel.append(opt);
+      }
+      if (shot.previs_frames?.end) {
+        const opt = document.createElement("option");
+        opt.value = shot.previs_frames.end;
+        opt.textContent = "Bob 3D 预演尾帧";
+        if (shot[field] === shot.previs_frames.end) opt.selected = true;
         sel.append(opt);
       }
       sel.addEventListener("change", async () => {
-        setFormStatus(status, `正在更新 ${shot.id} 首帧绑定…`);
+        setFormStatus(status, `正在更新 ${shot.id} ${field === "reference_first_frame" ? "首帧" : "尾帧"}绑定…`);
         try {
           const payload = await apiRequest(`/api/projects/${encodeURIComponent(currentProjectId)}`, {
             method: "PATCH",
             body: JSON.stringify({
               base_revision: currentProject.revision,
-              changes: { shots: { [shot.id]: { reference_first_frame: sel.value || null } } },
+              changes: { shots: { [shot.id]: { [field]: sel.value || null } } },
             }),
           });
           adoptProject(projectFromPayload(payload));
-          setFormStatus(status, `${shot.id} 首帧绑定已更新。`, "success");
+          setFormStatus(status, `${shot.id} 参考帧绑定已更新。`, "success");
         } catch (error) {
           setFormStatus(status, `更新失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
         }
       });
-      row.append(sel);
+      return sel;
+    };
+    for (const shot of allShots) {
+      const row = makeElement("div", "unified-bind-row");
+      row.append(makeElement("strong", "", `${shot.id} · ${asText(shot.beat, "未命名镜头")}`));
+      if (hardCutShots.includes(shot)) {
+        row.append(makeFrameSelect(shot, "reference_first_frame", "首帧：不绑定（t2v）"));
+      }
+      row.append(makeFrameSelect(shot, "reference_last_frame", "尾帧：不绑定"));
       bindSec.append(row);
     }
     container.append(bindSec);
+  }
+
+  if (allShots.length > 0) {
+    const previsSec = makeElement("section", "master-summary unified-section");
+    previsSec.append(
+      makeElement("h3", "", "Bob 3D 预演（毫秒级首/中/尾帧走位检查）"),
+      makeElement("p", "panel-description", "使用本地 Bob 3D 路径追踪引擎快速渲染镜头走位与机位首/中/尾三帧，并可一键锁定为首尾帧参考。"),
+    );
+    const grid = makeElement("div", "unified-grid");
+    for (const shot of allShots) {
+      const card = makeElement("div", "unified-card");
+      card.append(makeElement("strong", "", `${shot.id} · ${asText(shot.beat, "未命名镜头")}`));
+      const pUrls = record(shot.previs_urls) || {};
+      for (const [k, label] of [["start", "首帧"], ["middle", "中帧"], ["end", "尾帧"]]) {
+        const u = sameOriginMediaUrl(pUrls[k]);
+        if (u) {
+          const img = makeElement("img", "unified-ref-thumb");
+          img.src = u;
+          img.alt = `${shot.id} 3D 预演 ${label}`;
+          card.append(makeElement("span", "field-hint", `3D ${label}`), img);
+        }
+      }
+      const btnRow = makeElement("div", "form-actions");
+      const runPrevis = async (bindFrames) => {
+        setFormStatus(status, `正在用 Bob 渲染 ${shot.id} 的 3D 预演…`);
+        try {
+          const payload = await apiRequest(
+            `/api/projects/${encodeURIComponent(currentProjectId)}/shots/${encodeURIComponent(shot.id)}/previs`,
+            { method: "POST", body: JSON.stringify({ bind_frames: bindFrames }) },
+          );
+          adoptProject(projectFromPayload(payload));
+          renderActivePanel();
+        } catch (error) {
+          setFormStatus(status, `3D 预演失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
+        }
+      };
+      btnRow.append(
+        makeButton("生成 3D 预演", "button button--secondary", () => { void runPrevis(false); }),
+        makeButton("预演并锁定首尾帧", "button button--primary", () => { void runPrevis(true); }),
+      );
+      card.append(btnRow);
+      grid.append(card);
+    }
+    previsSec.append(grid);
+    container.append(previsSec);
   }
 
   panel.replaceChildren(container);

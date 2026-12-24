@@ -14,12 +14,13 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import taskboard
 from .config import Settings
 from .film_edit import Finish as EditFinish
+from .nle_export import build_nle_zip
 from .pricing import active_model, estimate_session_cost, usd_per_second
 from .project_service import ProjectService
 from .projects import (
@@ -117,6 +118,12 @@ class ReferenceUpload(BaseModel):
     data_url: str
 
 
+class PrevisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bind_frames: bool = False
+
+
 _TECHNICAL_PATH_KEYS = {"clip_path", "contact_sheet_path"}
 
 
@@ -212,6 +219,18 @@ def _project_detail(service: ProjectService, project: Project) -> dict[str, Any]
             if ref_first
             else None
         )
+        ref_last = shot.get("reference_last_frame")
+        shot["reference_last_frame_url"] = (
+            _confined_media_url(service, project.id, ref_last)
+            if ref_last
+            else None
+        )
+        previs_map = shot.get("previs_frames") or {}
+        shot["previs_urls"] = {
+            label: _confined_media_url(service, project.id, rel)
+            for label, rel in previs_map.items()
+            if rel
+        }
 
     refs = payload.get("references") or {}
     payload["references_urls"] = {
@@ -475,6 +494,33 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"project": _project_detail(_projects(), project)}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/previs")
+    async def render_shot_previs(
+        project_id: str, shot_id: str, body: PrevisRequest | None = None
+    ) -> dict:
+        bind_frames = body.bind_frames if body is not None else False
+        try:
+            project = await _projects().render_previs(
+                project_id, shot_id, bind_frames=bind_frames
+            )
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        return {"project": _project_detail(_projects(), project)}
+
+    @app.get("/api/projects/{project_id}/export-nle")
+    async def export_project_nle(project_id: str) -> Response:
+        try:
+            project = _projects().get_project(project_id)
+            bundle = await asyncio.to_thread(build_nle_zip, project, _projects().store)
+        except ProjectError as exc:
+            raise _project_http_error(exc) from exc
+        filename = f"{project.id}-nle.zip"
+        return Response(
+            content=bundle,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @app.get("/api/projects/{project_id}/media/{path:path}")
     async def project_media(project_id: str, path: str) -> FileResponse:

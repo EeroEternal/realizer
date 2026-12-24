@@ -7,17 +7,22 @@ const reply = (body,status=200) => Response.json(body,{status,headers:{"Cache-Co
 const fail = (message,status=400)=>reply({detail:message},status);
 
 export function payload(input){
-  const {prompt,model,resolution,duration,ratio,image}=input;
+  const {prompt,model,resolution,duration,ratio,image,last_image}=input;
   if(typeof prompt!=="string" || !prompt.trim() || prompt.length>7000 ||
     !["MiniMax-H3","MiniMax-H3-Highspeed"].includes(model) ||
     !["480P","768P"].includes(resolution) || !["16:9","9:16","1:1"].includes(ratio) ||
     !Number.isInteger(duration)|| duration<4||duration>15) return null;
   const content=[{type:"text",text:prompt.trim()}];
+  const validImg = (v) => typeof v==="string" && v.length<=11200000 && /^data:image\/(jpeg|png);base64,[A-Za-z0-9+/]+=*$/.test(v);
   if(image!=null){
-    if(typeof image!=="string"||image.length>11200000||!/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/]+=*$/.test(image))return null;
+    if(!validImg(image))return null;
     content.push({type:"image_url",image_url:{url:image},role:"first_frame"});
   }
-  return {model,content,resolution,duration,ratio:image?"adaptive":ratio};
+  if(last_image!=null){
+    if(!validImg(last_image))return null;
+    content.push({type:"image_url",image_url:{url:last_image},role:"last_frame"});
+  }
+  return {model,content,resolution,duration,ratio:(image||last_image)?"adaptive":ratio};
 }
 
 export async function handle(request,send=fetch){
@@ -32,7 +37,7 @@ export async function handle(request,send=fetch){
   if(!/^Bearer [!-~]{8,4096}$/.test(auth))return fail("请输入 MiniMax API Key",401);
   if(!request.headers.get("Content-Type")?.startsWith("application/json"))return fail("JSON required",415);
   const size=Number(request.headers.get("Content-Length"));
-  if(size<1||size>(create?11300000:write?12000:1024))return fail("请求大小无效",413);
+  if(size<1||size>(create?22600000:write?12000:1024))return fail("请求大小无效",413);
   const data=await request.json().catch(()=>null);
   const host=hosts.get(data?.region);
   if(!host)return fail("请选择 API 区域");

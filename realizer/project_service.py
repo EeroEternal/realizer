@@ -215,10 +215,84 @@ class ProjectService:
             for shot in project.shots:
                 if shot.reference_first_frame == removed:
                     shot.reference_first_frame = None
+                if shot.reference_last_frame == removed:
+                    shot.reference_last_frame = None
         project.revision += 1
         project.updated_at = time.time()
         self.store.save(project)
         return project
+
+    async def render_previs(
+        self,
+        project_id: str,
+        shot_id: str,
+        *,
+        bind_frames: bool = False,
+        bob_executable: str | None = None,
+    ) -> Project:
+        from .film_previs_bob import find_bob
+        from .film_previs_bob import render as render_bob_previs
+
+        async with self._lock(project_id):
+            project = self.store.load(project_id)
+            self._ensure_no_active_job(project)
+            _, shot = self._find_shot(project, shot_id)
+            try:
+                bob_bin = find_bob(bob_executable)
+            except FileNotFoundError as exc:
+                raise ProjectConflict(str(exc)) from exc
+
+            out_start = self.store.media_path(
+                project_id, f"shots/{shot.id}/previs/start.png"
+            )
+            out_dir = out_start.parent
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            cast_payload: dict[str, Any] = {}
+            chars = list(shot.characters) or ["Subject"]
+            for idx, name in enumerate(chars):
+                offset_x = (idx - (len(chars) - 1) / 2.0) * 1.4
+                cast_payload[name] = {
+                    "start": [offset_x - 0.4, 0.0, 0.0],
+                    "end": [offset_x + 0.4, 0.0, 0.0],
+                }
+            design = f"{shot.shot_design} {shot.plan.prompt if shot.plan else ''}".lower()
+            cam_start = [0.0, -6.0, 1.6]
+            cam_end = [0.0, -4.5, 1.6]
+            if "pull out" in design or "dolly out" in design:
+                cam_start, cam_end = [0.0, -4.0, 1.6], [0.0, -7.0, 1.7]
+            elif "pan left" in design:
+                cam_start, cam_end = [1.2, -5.5, 1.6], [-1.2, -5.5, 1.6]
+            elif "pan right" in design:
+                cam_start, cam_end = [-1.2, -5.5, 1.6], [1.2, -5.5, 1.6]
+            elif "static" in design or "locked" in design:
+                cam_start, cam_end = [0.0, -5.2, 1.6], [0.0, -5.2, 1.6]
+
+            job_payload = {
+                "out": str(out_dir.resolve()),
+                "duration": shot.plan.duration if shot.plan else shot.duration,
+                "camera": {
+                    "lens_mm": 35.0,
+                    "start": cam_start,
+                    "end": cam_end,
+                    "target": [0.0, 0.0, 1.0],
+                },
+                "cast": cast_payload,
+            }
+            await self._blocking_stage_call(render_bob_previs, job_payload, bob_bin)
+            shot.previs_frames = {
+                "start": f"shots/{shot.id}/previs/start.png",
+                "middle": f"shots/{shot.id}/previs/middle.png",
+                "end": f"shots/{shot.id}/previs/end.png",
+            }
+            if bind_frames:
+                shot.reference_first_frame = shot.previs_frames["start"]
+                shot.reference_last_frame = shot.previs_frames["end"]
+                shot.state_revision += 1
+            project.revision += 1
+            project.updated_at = time.time()
+            self.store.save(project)
+            return project
 
     async def export_edit(
         self, project_id: str, settings: EditFinish
@@ -1031,11 +1105,21 @@ class ProjectService:
                     )
                 first_frame = ref_path
                 effective_mode = "i2v"
+            last_frame: Path | None = None
+            if shot.reference_last_frame:
+                last_path = self.store.media_path(project.id, shot.reference_last_frame)
+                if not last_path.is_file():
+                    raise ProjectConflict(
+                        f"shot {shot.id}'s reference last frame is missing"
+                    )
+                last_frame = last_path
+                effective_mode = "i2v"
             plan = clamp_plan(
                 ShotPlan(
                     prompt=shot.plan.prompt,
                     mode=effective_mode,
                     first_frame=str(first_frame) if first_frame else None,
+                    last_frame=str(last_frame) if last_frame else None,
                     duration=shot.plan.duration,
                     ratio=shot.plan.ratio,
                     resolution=shot.plan.resolution,
