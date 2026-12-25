@@ -154,3 +154,67 @@ def test_table_read_passes_well_crafted_project(tmp_path: Path):
     )
     report = table_read(proj)
     assert report.passed and report.score == 100.0 and not report.issues
+
+
+def test_build_shot_plan_r2v_and_omni_diffusion_controls(tmp_path: Path):
+    import asyncio
+    import json
+    import httpx
+    from realizer.config import Settings
+    from realizer.film_router import build_shot_plan
+    from realizer.h3 import OmniClient, build_payload
+
+    p1 = _make_portrait(tmp_path / "front.png")
+    p2 = _make_portrait(tmp_path / "side.png")
+    proj = Project.model_validate(
+        {
+            "title": "Diffusion Control",
+            "actors": {"Lin": {"appearance": "short hair", "portraits": [str(p1), str(p2)]}},
+            "scenes": {"alley": {"title": "Alley", "setting": "rainy neon alley"}},
+            "shots": [
+                {
+                    "scene": "alley",
+                    "cast": {"Lin": {}},
+                    "prompt": "Close-up of Lin thinking",
+                    "camera": {"lens_mm": 85, "movement": "[Static]"},
+                },
+            ],
+        }
+    )
+    # Without anchor_frame -> R2V multi-ref with dialogue_closeup diffusion preset
+    plan_r2v = build_shot_plan(proj, 1)
+    assert plan_r2v.mode == "r2v" and len(plan_r2v.reference_images) == 2
+    assert plan_r2v.guidance_scale == 6.5 and plan_r2v.flow_shift == 3.5
+    assert "plastic skin" in (plan_r2v.negative_prompt or "")
+    payload = build_payload(plan_r2v, Settings())
+    assert sum(1 for c in payload["content"] if c.get("role") == "reference_image") == 2
+
+    # With anchor_frame -> switches cleanly to i2v (mutual exclusion respected)
+    plan_i2v = build_shot_plan(proj, 1, anchor_frame=str(p1))
+    assert plan_i2v.mode == "i2v" and plan_i2v.first_frame == str(p1) and not plan_i2v.reference_images
+
+    # Verify OmniClient forwards fine-grained diffusion controls
+    captured: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8", errors="replace")
+        captured["body"] = body
+        return httpx.Response(200, content=b"fake-mp4")
+
+    plan_sched = plan_i2v.model_copy(
+        update={
+            "num_inference_steps": 16,
+            "prompt_schedule": [
+                {"start": 0.0, "end": 0.35, "prompt": "wide framing"},
+                {"start": 0.35, "end": 1.0, "prompt": "fine raindrop texture"},
+            ],
+        }
+    )
+    settings = Settings(h3_provider="omni", omni_base_url="http://omni.test", clips_dir=tmp_path / "clips")
+    client = OmniClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    task_id = asyncio.run(client.create(plan_sched, seed=42))
+    assert task_id.startswith("omni-")
+    assert "guidance_scale" in captured["body"] and "6.5" in captured["body"]
+    assert "prompt_schedule" in captured["body"] and "fine raindrop texture" in captured["body"]
+    assert "16" in captured["body"]
+

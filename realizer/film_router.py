@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import Field
 
 from .film_project import Project, Shot, Spec
+from .world import ShotPlan
 
 ShotCategory = Literal["establishing", "action_physics", "dialogue_closeup", "long_take"]
 ProviderName = Literal["fasth3", "h3", "veo", "kling", "seedance", "omni"]
@@ -154,3 +155,66 @@ def route_project(
         "multi_ref_shots": [r.shot for r in routes if r.mode == "multi_ref"],
         "shots": [r.model_dump() for r in routes],
     }
+
+
+_DIFFUSION_PRESETS: dict[ShotCategory, dict[str, object]] = {
+    "dialogue_closeup": {
+        "guidance_scale": 6.5,
+        "flow_shift": 3.5,
+        "negative_prompt": "plastic skin, waxy face, morphing eyes, distorted lips, extra fingers, over-saturated neon glow",
+    },
+    "establishing": {
+        "guidance_scale": 4.5,
+        "flow_shift": 7.0,
+        "negative_prompt": "over-sharpened CGI look, unnatural HDR, flickering architecture, warped perspective",
+    },
+    "action_physics": {
+        "guidance_scale": 5.5,
+        "flow_shift": 5.0,
+        "negative_prompt": "warped limbs, melting objects, erratic camera jitter, duplicated subjects, frame shimmer",
+    },
+    "long_take": {
+        "guidance_scale": 5.0,
+        "flow_shift": 6.0,
+        "negative_prompt": "identity drift, sudden lighting jump, background morphing, temporal flicker",
+    },
+}
+
+
+def build_shot_plan(
+    project: Project,
+    shot_index: int,
+    *,
+    available: tuple[ProviderName, ...] = DEFAULT_PROVIDERS,
+    anchor_frame: str | None = None,
+) -> ShotPlan:
+    """Compile a Project shot into a fine-grained ShotPlan with R2V refs & diffusion controls."""
+    shot = project.shots[shot_index - 1]
+    route = route_shot(project, shot_index, available=available)
+    preset = _DIFFUSION_PRESETS[route.category]
+    prompt = project.prompt(shot)
+
+    first_frame = anchor_frame or (str(shot.first_frame) if shot.first_frame is not None else None)
+    # H3 V2 enforces mutual exclusion between first/last_frame and reference_images.
+    if first_frame:
+        mode = "i2v"
+        ref_images: list[str] = []
+    elif route.references:
+        mode = "r2v"
+        ref_images = [r.path for r in route.references[:9]]
+    else:
+        mode = "t2v"
+        ref_images = []
+
+    return ShotPlan(
+        prompt=prompt,
+        mode=mode,
+        first_frame=first_frame,
+        reference_images=ref_images,
+        duration=shot.duration,
+        guidance_scale=float(preset["guidance_scale"]),
+        flow_shift=float(preset["flow_shift"]),
+        negative_prompt=str(preset["negative_prompt"]),
+        hard_cut=not (shot.continue_previous or shot.resume_scene),
+        rationale=f"[{route.provider}/{route.category}] {route.reason}",
+    )
