@@ -53,6 +53,7 @@ class ShotControlPlan(Spec):
     fps: int = Field(default=24, ge=12, le=60)
     scene_setting: str = ""
     subtext: str = ""
+    raw_prompt: str | None = None
     camera: CameraControl = Field(default_factory=CameraControl)
     actor: ActorControl | None = None
     lighting: LightingControl = Field(default_factory=LightingControl)
@@ -62,6 +63,13 @@ class ShotControlPlan(Spec):
     reference_images: list[str] = Field(default_factory=list, max_length=9)
     prefer_schedule: bool = False
     preferred_mode: Literal["auto", "t2v", "i2v", "r2v"] = "auto"
+    # L3 sampling controls (Issue #11: defaults calibrated from 72-clip FastH3 ablation).
+    flow_shift: float | None = Field(default=None, ge=0.5, le=20.0)
+    guidance_scale: float | None = Field(default=None, ge=1.0, le=20.0)
+    negative_prompt: str | None = None
+    text_embed_scale: float | None = Field(default=None, ge=0.1, le=3.0)
+    prompt_blend_mode: Literal["blend", "replace"] = "blend"
+    prompt_base_weight: float = Field(default=0.5, ge=0.0, le=2.0)
 
     @property
     def total_frames(self) -> int:

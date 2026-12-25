@@ -63,7 +63,7 @@ def _render_prompt(ir: ShotControlPlan) -> tuple[str, str, str]:
         beats = "; ".join(f"{b.time[0]:g}-{b.time[1]:g}s {b.action}" for b in ir.timeline)
         parts.append(f"Action sequence: {beats}")
 
-    full_prompt = ". ".join(parts) + "."
+    full_prompt = ir.raw_prompt if ir.raw_prompt else (". ".join(parts) + ".")
     early_prompt = f"{cam_desc}. {ir.scene_setting or 'balanced cinema framing'}."
     late_prompt = (
         "subtle 35mm analog film grain, natural skin and fabric texture, "
@@ -143,7 +143,13 @@ def compile_shot_control(ir: ShotControlPlan, provider: str = "omni") -> Compile
         last_frame=last_frame,
         reference_images=ref_images,
         duration=ir.duration,
+        flow_shift=ir.flow_shift,
+        guidance_scale=ir.guidance_scale,
+        negative_prompt=ir.negative_prompt,
         prompt_schedule=schedule,
+        text_embed_scale=ir.text_embed_scale,
+        prompt_blend_mode=ir.prompt_blend_mode if schedule else None,
+        prompt_base_weight=ir.prompt_base_weight if schedule else None,
         hard_cut=first_frame is None,
         rationale=f"compiled from Context IR {ir.shot_id} for {provider}",
     )
