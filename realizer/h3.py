@@ -89,8 +89,8 @@ BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
         "mutually_exclusive_frames_and_refs": True,
     },
     "omni": {
-        "modes": ("t2v", "i2v"),
-        "max_reference_images": 0,
+        "modes": ("t2v", "i2v", "r2v"),
+        "max_reference_images": MAX_REFERENCE_IMAGES,
         "max_reference_videos": 0,
         "max_reference_audios": 0,
         "supports_last_frame": True,
@@ -737,7 +737,11 @@ class OmniClient:
             clamped.resolution, plan.ratio if plan.ratio != "adaptive" else self.settings.h3_ratio
         )
         duration = float(clamped.duration or self.settings.h3_duration)
-        task_name = "fl2va" if (clamped.first_frame or clamped.last_frame) else "t2va"
+        task_name = (
+            "ref2va"
+            if clamped.reference_images
+            else ("fl2va" if (clamped.first_frame or clamped.last_frame) else "t2va")
+        )
 
         extra_params: dict[str, object] = {
             "task": task_name,
@@ -769,19 +773,25 @@ class OmniClient:
             data["negative_prompt"] = clamped.negative_prompt
         if seed is not None:
             data["seed"] = str(seed)
-        files: dict[str, tuple[str, bytes, str]] = {}
+        files: list[tuple[str, tuple[str, bytes, str]]] = []
         if clamped.first_frame:
             frame_path = Path(clamped.first_frame)
             if not frame_path.exists():
                 raise H3Error(f"first_frame file not found: {frame_path}")
             mime = "image/jpeg" if frame_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-            files["input_reference"] = (frame_path.name, frame_path.read_bytes(), mime)
+            files.append(("input_reference", (frame_path.name, frame_path.read_bytes(), mime)))
         if clamped.last_frame:
             last_path = Path(clamped.last_frame)
             if not last_path.exists():
                 raise H3Error(f"last_frame file not found: {last_path}")
             mime = "image/jpeg" if last_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-            files["last_reference"] = (last_path.name, last_path.read_bytes(), mime)
+            files.append(("last_reference", (last_path.name, last_path.read_bytes(), mime)))
+        for ref_str in clamped.reference_images:
+            ref_path = Path(ref_str)
+            if not ref_path.exists():
+                raise H3Error(f"reference_image file not found: {ref_path}")
+            mime = "image/jpeg" if ref_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+            files.append(("reference_images", (ref_path.name, ref_path.read_bytes(), mime)))
 
         try:
             response = await self._client.post(
@@ -824,7 +834,8 @@ class OmniClient:
                 "prompt_schedule_segments": len(clamped.prompt_schedule),
             },
             effective_params={
-                "task": task_name,
+                "task": response.headers.get("X-Task-Mode", task_name),
+                "reference_count": int(response.headers.get("X-Reference-Count", len(clamped.reference_images))),
                 "e2e_seconds": response.headers.get("X-E2E-Seconds"),
                 "text_embed_scale": response.headers.get("X-Text-Embed-Scale"),
                 "lora": response.headers.get("X-LoRA"),
@@ -839,7 +850,7 @@ class OmniClient:
             usage={
                 "output_seconds": int(duration),
                 "input_seconds": 0,
-                "input_image_count": int(bool(clamped.first_frame)) + int(bool(clamped.last_frame)),
+                "input_image_count": len(clamped.reference_images) or (int(bool(clamped.first_frame)) + int(bool(clamped.last_frame))),
             },
             resolution=clamped.resolution,
             duration=int(duration),
