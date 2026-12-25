@@ -1,19 +1,103 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.models.transformers.transformer_minimax_h3 import (
-    MINIMAX_H3_MODALITY_NUM,
-    MiniMaxH3TransformerOutput,
-    _apply_rotary_emb,
-)
+try:
+    from diffusers.models.transformers.transformer_minimax_h3 import (
+        MINIMAX_H3_MODALITY_NUM,
+        MiniMaxH3TransformerOutput,
+        _apply_rotary_emb,
+    )
+except ImportError:  # Allows CPU unit testing of control helpers without diffusers
+    MINIMAX_H3_MODALITY_NUM = 3
+    MiniMaxH3TransformerOutput = None  # type: ignore[assignment]
+    _apply_rotary_emb = None  # type: ignore[assignment]
 from safetensors import safe_open
 from torch.nn.attention import SDPBackend, sdpa_kernel
+
+
+@dataclass
+class ScheduledPromptSegment:
+    """One normalized [start, end] denoising-progress window with its pre-encoded embedding."""
+
+    start: float
+    end: float
+    prompt: str
+    weight: float = 1.0
+    embed: torch.Tensor | None = None
+
+
+def parse_prompt_schedule(raw: Any) -> list[ScheduledPromptSegment]:
+    """Validate and normalize a JSON prompt_schedule list into ordered [0.0, 1.0] segments."""
+    if not isinstance(raw, list):
+        return []
+    segments: list[ScheduledPromptSegment] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        prompt = str(item.get("prompt", "")).strip()
+        if not prompt:
+            continue
+        start = max(0.0, min(1.0, float(item.get("start", 0.0))))
+        end = max(start, min(1.0, float(item.get("end", 1.0))))
+        weight = max(0.0, min(2.0, float(item.get("weight", 1.0))))
+        segments.append(ScheduledPromptSegment(start=start, end=end, prompt=prompt, weight=weight))
+    segments.sort(key=lambda s: (s.start, s.end))
+    return segments
+
+
+def align_text_embed(embed: torch.Tensor, target_len: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Pad or truncate (B, L, D) text embeddings to match base encoder_hidden_states length."""
+    e = embed.to(device=device, dtype=dtype)
+    cur_len = e.shape[1]
+    if cur_len == target_len:
+        return e
+    if cur_len > target_len:
+        return e[:, :target_len, :].contiguous()
+    pad_shape = (e.shape[0], target_len - cur_len, e.shape[2])
+    return torch.cat([e, e.new_zeros(pad_shape)], dim=1).contiguous()
+
+
+@dataclass
+class DiffusionControlState:
+    """Per-request L3 inference-time control state attached to DistributedDiTProxy."""
+
+    total_steps: int = 4
+    step_index: int = 0
+    text_embed_scale: float = 1.0
+    schedule: list[ScheduledPromptSegment] = field(default_factory=list)
+
+    def reset(self, total_steps: int, text_embed_scale: float = 1.0, schedule: list[ScheduledPromptSegment] | None = None) -> None:
+        self.total_steps = max(1, int(total_steps))
+        self.step_index = 0
+        self.text_embed_scale = max(0.1, min(3.0, float(text_embed_scale)))
+        self.schedule = list(schedule or [])
+
+    def resolve_encoder_hidden_states(self, base_states: torch.Tensor) -> tuple[torch.Tensor, float]:
+        """Return (effective_encoder_hidden_states, text_embed_scale) for the current step and advance counter."""
+        progress = 0.0 if self.total_steps <= 1 else min(1.0, self.step_index / (self.total_steps - 1))
+        self.step_index += 1
+        active: list[ScheduledPromptSegment] = [
+            seg for seg in self.schedule if seg.embed is not None and seg.start <= progress <= seg.end
+        ]
+        if not active:
+            return base_states, self.text_embed_scale
+        target_len = base_states.shape[1]
+        blended = torch.zeros_like(base_states)
+        total_w = 0.0
+        for seg in active:
+            w = seg.weight if seg.weight > 0 else 1.0
+            blended = blended + align_text_embed(seg.embed, target_len, base_states.dtype, base_states.device) * w
+            total_w += w
+        if total_w > 0:
+            blended = blended / total_w
+        return blended, self.text_embed_scale
 
 
 def fuse_minimax_h3_lora(model: nn.Module, lora_path: str) -> int:
@@ -302,6 +386,9 @@ class FastH3Transformer(nn.Module):
         audio_embeds = self.audio_proj_in(audio_hidden_states.to(self.audio_proj_in.weight.dtype))
         text_embeds = self.context_embedder(encoder_hidden_states.to(self.context_embedder.weight.dtype))
         text_embeds = self.token_refiner(text_embeds)
+        text_scale = float((attention_kwargs or {}).get("text_embed_scale", 1.0))
+        if abs(text_scale - 1.0) > 1e-4:
+            text_embeds = text_embeds * text_scale
 
         packed = text_embeds.new_zeros((text_embeds.shape[0], seq_len + pad, text_embeds.shape[-1]))
         packed = packed.index_copy(1, text_indices, text_embeds)
