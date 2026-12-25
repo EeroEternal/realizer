@@ -339,20 +339,23 @@ def main() -> None:
 
         def _encode_prompt_tensor(text: str) -> torch.Tensor | None:
             try:
-                tok = pipe.tokenizer(
-                    text,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=512,
+                from diffusers.modular_pipelines.minimax_h3.encoders import get_qwen3vl_prompt_embeds
+
+                token_ids = pipe.tokenizer(text, add_special_tokens=False)["input_ids"]
+                if not token_ids:
+                    return None
+                hs = get_qwen3vl_prompt_embeds(
+                    pipe.text_encoder,
+                    pipe.processor,
+                    token_ids,
+                    {},
+                    text_encoder_layer=getattr(pipe, "text_encoder_layer", 50),
+                    device=device,
+                    dtype=pipe.text_encoder.dtype,
                 )
-                first_dev = next(pipe.text_encoder.parameters()).device
-                tok = {k: v.to(first_dev) for k, v in tok.items()}
-                with torch.no_grad():
-                    out_te = pipe.text_encoder(**tok, output_hidden_states=True)
-                    hs = out_te.hidden_states[-1] if getattr(out_te, "hidden_states", None) else out_te[0]
                 return hs.to(device=device, dtype=torch.bfloat16)
-            except Exception:
+            except Exception as exc:
+                print(f"[FastH3] prompt_schedule encode fallback: {exc}", flush=True)
                 return None
 
         async with infer_lock:
