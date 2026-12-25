@@ -11,15 +11,33 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .config import Settings
+from .context_ir import compile_project_shot
+from .feedback import (
+    FailureDiagnosis,
+    analyze_take_failure,
+    apply_repair_to_plan,
+    build_repair_plan,
+    summarize_before_after,
+)
+from .film_crew_audit import table_read
 from .film_mix import mix
 from .film_previs_bob import find_bob
 from .film_previs_bob import render as render_bob_previs
 from .film_project import Project, Shot
-from .film_review import DIRECTIONS, grade, review_frames
+from .film_review import (
+    DIRECTIONS,
+    FrameIssue,
+    build_review_record,
+    color_continuity_check,
+    grade,
+    optical_flow_flicker_check,
+    review_frames,
+)
 from .film_wardrobe import inspect_wardrobe
 from .film_writer import Production, write_project
 from .h3 import H3Error, MockH3, OmniClient, clamp_plan
-from .media import MediaError, extract_last_frame
+from .media import MediaError, extract_first_frame, extract_last_frame
+from .memory import FilmMemory
 from .studio import ShotQualityReport, inspect_clip
 from .world import ShotPlan
 
@@ -62,6 +80,223 @@ def preview(shot: Shot, folder: Path, executable: str, *, engine: str = "auto") 
     return folder / "start.png"
 
 
+async def _evaluate_take(
+    *,
+    project: Project,
+    shot: Shot,
+    plan: ShotPlan,
+    folder: Path,
+    settings: Settings,
+    vision: bool,
+    take: dict,
+    clip: Path,
+    name: str,
+    shot_index: int,
+    total_frames: int,
+    prev_scene_frame: Path | None,
+    wardrobes: dict[str, Path],
+    solo: dict[str, Path],
+    auto_flow_qa: bool,
+    repair_source: dict | None,
+    active_repair: object | None,
+    retakes_used_for_record: int,
+) -> ShotQualityReport | None:
+    """Inspect, run QA probes, grade, diagnose, and package one completed take."""
+    take.update(path=str(clip), status="reviewing")
+    sheet = folder / f"{name}.jpg"
+    samples = [] if any(role.wardrobe for role in shot.cast.values()) else None
+    try:
+        report = await asyncio.to_thread(
+            inspect_clip,
+            clip,
+            name=name,
+            contact_sheet_out=sheet,
+            anchor_first_frame=plan.first_frame,
+            min_seam_psnr=settings.seam_psnr_warn,
+            allow_silent=True,
+            allow_static=shot.allow_static,
+            samples_out=samples,
+        )
+    except (MediaError, OSError, subprocess.CalledProcessError, ValueError) as exc:
+        take.update(status="rejected", error=str(exc))
+        return None
+    take["inspection"] = asdict(report)
+    failures = []
+    if shot.max_luma_jump is not None and report.passed:
+        jump = report.lighting["max_luma_jump"]
+        if jump > shot.max_luma_jump:
+            take["correction"] = "lighting"
+            failures.append(f"luma jump {jump} above {shot.max_luma_jump}")
+    flow_res = None
+    if (
+        (shot.max_warp_error is not None or auto_flow_qa)
+        and report.passed
+        and Path(clip).is_file()
+        and Path(clip).stat().st_size > 1000
+    ):
+        warp_limit = shot.max_warp_error if shot.max_warp_error is not None else 12.0
+        flow_res = await asyncio.to_thread(
+            optical_flow_flicker_check,
+            Path(clip),
+            max_warp_error=warp_limit,
+        )
+        take["optical_flow"] = {
+            "passed": flow_res["passed"],
+            "mean_warp_error": flow_res["mean_warp_error"],
+            "max_luma_spike": flow_res["max_luma_spike"],
+            "method": flow_res["method"],
+            "issue_count": len(flow_res["frame_issues"]),
+        }
+        if not flow_res["passed"]:
+            first_fi = flow_res["frame_issues"][0] if flow_res["frame_issues"] else None
+            take.setdefault("correction", (first_fi.correction if first_fi else None) or "physics")
+            failures.append(
+                f"optical flow flicker: warp_err={flow_res['mean_warp_error']} "
+                f"(limit {warp_limit}), luma_spike={flow_res['max_luma_spike']}"
+            )
+    color_res = None
+    if (
+        prev_scene_frame is not None
+        and report.passed
+        and (shot.check_color_continuity or settings.h3_provider == "omni")
+    ):
+        if Path(clip).is_file() and Path(clip).stat().st_size > 1000:
+            try:
+                first_still = folder / f"{name}-first.jpg"
+                await asyncio.to_thread(extract_first_frame, clip, first_still)
+                color_res = await asyncio.to_thread(
+                    color_continuity_check, prev_scene_frame, first_still
+                )
+                take["color_continuity"] = color_res
+                if shot.check_color_continuity and not color_res["passed"]:
+                    take.setdefault("correction", "color_match")
+                    failures.extend(color_res["notes"])
+            except Exception as exc:
+                color_res = {
+                    "passed": False,
+                    "unverified": True,
+                    "error": str(exc),
+                    "correction": "color_match",
+                    "notes": [f"color continuity check failed: {exc}"],
+                }
+                take["color_continuity"] = color_res
+                if shot.check_color_continuity:
+                    take.setdefault("correction", "color_match")
+                    failures.append(f"color continuity unverified: {exc}")
+        elif shot.check_color_continuity:
+            color_res = {
+                "passed": False,
+                "unverified": True,
+                "error": f"clip unavailable for color continuity check: {clip}",
+                "correction": "color_match",
+                "notes": [f"color continuity unverified: clip unavailable ({clip})"],
+            }
+            take["color_continuity"] = color_res
+            take.setdefault("correction", "color_match")
+            failures.append(f"color continuity unverified: clip unavailable ({clip})")
+    if samples is not None and report.passed:
+        take["wardrobe"] = {}
+        for number, (actor, role) in enumerate(shot.cast.items(), 1):
+            if role.wardrobe:
+                result = inspect_wardrobe(
+                    samples,
+                    role.wardrobe,
+                    folder / f"{name}-costume-{number}.png",
+                    wardrobes.get(actor),
+                )
+                take["wardrobe"][actor] = result
+                if not result["passed"]:
+                    take["correction"] = "wardrobe"
+                    failures.append(
+                        f"{actor}: wardrobe match {result['score']} below {role.wardrobe.min_match}"
+                    )
+    del samples
+    anchor = Path(plan.first_frame) if plan.first_frame else None
+    review = (
+        await review_frames(settings, project, shot, sheet, anchor, solo, plan.prompt)
+        if vision and report.passed and not failures
+        else None
+    )
+    enforce = bool(anchor and (shot.sources or settings.h3_provider != "mock"))
+    if review and review.correction in DIRECTIONS:
+        take["correction"] = review.correction
+    if review and shot.min_identity is not None:
+        if review.identity is None or review.identity < shot.min_identity:
+            take["correction"] = "identity"
+        if review.identity is None:
+            failures.append("insufficient facial detail for identity review")
+        elif review.identity < shot.min_identity:
+            failures.append(f"identity {review.identity} below {shot.min_identity}")
+    if review:
+        costumes, scene = project.visual_targets(shot)
+        for key, refs, fix in (
+            ("costume", costumes.values(), "wardrobe"),
+            ("setting", [scene] if scene else [], "setting"),
+        ):
+            minimum = max((r.minimum for r in refs if r.minimum is not None), default=None)
+            value = getattr(review, key)
+            if minimum is not None and (value is None or value < minimum):
+                take["correction"] = fix
+                failures.append(f"{key} {value if value is not None else 'unverified'} below {minimum:g}")
+    graded = grade(
+        report,
+        review,
+        require_seam=enforce,
+        seam_db=settings.seam_psnr_warn,
+        color_check=color_res if shot.check_color_continuity else None,
+    )
+    take.update(graded)
+    take["review"] = "vision" if review else "technical"
+    if review:
+        take["review_model"] = settings.llm_model
+    if failures:
+        take["eligible"] = False
+        take["notes"].extend(failures)
+    if not take["eligible"] or take["score"] < shot.threshold:
+        take["eligible"] = False
+        take["status"] = "rejected"
+        if take["score"] < shot.threshold:
+            take["notes"].append(f"below threshold {shot.threshold}")
+    else:
+        take["status"] = "alternate"
+
+    diagnosis = analyze_take_failure(
+        shot_index=shot_index,
+        take_name=name,
+        report=report,
+        graded=graded,
+        total_frames=total_frames,
+        eligible=bool(take["eligible"]),
+        flow_check=flow_res,
+        color_check=color_res,
+        wardrobe_results=take.get("wardrobe"),
+        vision=review,
+        failures=failures,
+        explicit_correction=take.get("correction"),
+        max_luma_jump=shot.max_luma_jump,
+        seam_psnr_threshold=settings.seam_psnr_warn if enforce else None,
+    )
+    take["diagnosis"] = diagnosis.model_dump(mode="json")
+    before_after = None
+    if repair_source is not None:
+        before_after = summarize_before_after(
+            repair_source,
+            take,
+            cause=getattr(active_repair, "primary_cause", None),
+        )
+        take["before_after"] = before_after
+    take["review_record"] = build_review_record(
+        {"eligible": take["eligible"], "score": take["score"], "scores": take["scores"], "notes": take["notes"]},
+        shot_index=shot_index,
+        total_frames=total_frames,
+        frame_issues=diagnosis.frame_issues,
+        max_retakes=shot.retakes,
+        retakes_used=retakes_used_for_record,
+        before_after=before_after,
+    )
+    return report
+
+
 async def choose(
     project: Project,
     shot: Shot,
@@ -74,30 +309,199 @@ async def choose(
     checkpoint: Callable[[], None],
     wardrobes: dict[str, Path],
     solo: dict[str, Path],
+    shot_index: int = 1,
+    memory: FilmMemory | None = None,
+    auto_flow_qa: bool = False,
 ) -> ShotQualityReport:
     """Generate each seed once. Only rejected, completed takes trigger additional attempts."""
     batch = len(shot.sources) or shot.takes
     best = None
-    best_score = -1
-    for idx in range(batch + shot.retakes):
-        if idx >= batch and best is not None:
+    best_score = -1.0
+    total_frames = int((plan.duration or shot.duration) * 24)
+    prev_scene_frame = memory.scenes.previous_frame_for_scene(shot.scene) if memory else None
+
+    # Reconcile any pre-existing takes carried over from an interrupted run before resubmitting.
+    completed_statuses = {"rejected", "alternate", "selected"}
+    for prior_take in record["takes"]:
+        st = prior_take.get("status")
+        if st in ("submitting", "submitted", "uncertain"):
+            task_id = prior_take.get("task")
+            if not task_id or not hasattr(client, "query"):
+                raise H3Error(
+                    f"{folder.name} {prior_take.get('name')}: unreconciled {st} submission; "
+                    "resolve before resuming to avoid duplicate GPU work",
+                    uncertain=True,
+                )
+            try:
+                info = await client.query(task_id)
+            except H3Error as exc:
+                raise H3Error(
+                    f"{folder.name} {prior_take.get('name')}: cannot reconcile {st} task {task_id} ({exc}); "
+                    "refusing to resubmit",
+                    uncertain=True,
+                ) from exc
+            if info.audit is not None:
+                prior_take["audit"] = info.audit
+            if info.status == "succeeded" and info.url:
+                clip = await client.download(info.url, folder / f"{prior_take['name']}.mp4")
+                done_before = sum(1 for t in record["takes"] if t is not prior_take and t.get("status") in completed_statuses)
+                rep = await _evaluate_take(
+                    project=project,
+                    shot=shot,
+                    plan=plan,
+                    folder=folder,
+                    settings=settings,
+                    vision=vision,
+                    take=prior_take,
+                    clip=clip,
+                    name=prior_take["name"],
+                    shot_index=shot_index,
+                    total_frames=total_frames,
+                    prev_scene_frame=prev_scene_frame,
+                    wardrobes=wardrobes,
+                    solo=solo,
+                    auto_flow_qa=auto_flow_qa,
+                    repair_source=None,
+                    active_repair=None,
+                    retakes_used_for_record=max(0, done_before - batch + (1 if done_before >= batch else 0)),
+                )
+                if rep is not None and prior_take.get("eligible") and prior_take.get("score", -1) > best_score:
+                    best, best_score = (rep, prior_take), prior_take["score"]
+                checkpoint()
+            elif info.status in ("failed", "cancelled", "expired"):
+                prior_take.update(status="failed", error=info.error or f"task {task_id}: {info.status}")
+                checkpoint()
+            else:
+                raise H3Error(
+                    f"{folder.name} {prior_take.get('name')}: task {task_id} is still {info.status}; "
+                    "wait or reconcile before resuming",
+                    uncertain=True,
+                )
+        elif st == "reviewing":
+            clip_str = prior_take.get("path")
+            clip = Path(clip_str) if clip_str else (folder / f"{prior_take['name']}.mp4")
+            if not clip.is_file():
+                task_id = prior_take.get("task")
+                if not task_id or not hasattr(client, "query"):
+                    raise H3Error(
+                        f"{folder.name} {prior_take.get('name')}: interrupted reviewing take is missing its "
+                        f"downloaded clip ({clip}); refusing to resubmit blindly",
+                        uncertain=True,
+                    )
+                try:
+                    info = await client.query(task_id)
+                except H3Error as exc:
+                    raise H3Error(
+                        f"{folder.name} {prior_take.get('name')}: interrupted reviewing take missing clip and "
+                        f"cannot reconcile task {task_id} ({exc}); refusing to resubmit",
+                        uncertain=True,
+                    ) from exc
+                if info.audit is not None:
+                    prior_take["audit"] = info.audit
+                if info.status == "succeeded" and info.url:
+                    clip = await client.download(info.url, folder / f"{prior_take['name']}.mp4")
+                elif info.status in ("failed", "cancelled", "expired"):
+                    prior_take.update(status="failed", error=info.error or f"task {task_id}: {info.status}")
+                    checkpoint()
+                    continue
+                else:
+                    raise H3Error(
+                        f"{folder.name} {prior_take.get('name')}: task {task_id} is still {info.status}; "
+                        "wait or reconcile before resuming",
+                        uncertain=True,
+                    )
+            done_before = sum(1 for t in record["takes"] if t is not prior_take and t.get("status") in completed_statuses)
+            rep = await _evaluate_take(
+                project=project,
+                shot=shot,
+                plan=plan,
+                folder=folder,
+                settings=settings,
+                vision=vision,
+                take=prior_take,
+                clip=clip,
+                name=prior_take["name"],
+                shot_index=shot_index,
+                total_frames=total_frames,
+                prev_scene_frame=prev_scene_frame,
+                wardrobes=wardrobes,
+                solo=solo,
+                auto_flow_qa=auto_flow_qa,
+                repair_source=None,
+                active_repair=None,
+                retakes_used_for_record=max(0, done_before - batch + (1 if done_before >= batch else 0)),
+            )
+            if rep is not None and prior_take.get("eligible") and prior_take.get("score", -1) > best_score:
+                best, best_score = (rep, prior_take), prior_take["score"]
+            checkpoint()
+        elif st in ("alternate", "selected") and prior_take.get("eligible") and prior_take.get("inspection"):
+            take_pos = sum(1 for t in record["takes"] if t is not prior_take and t.get("status") in completed_statuses)
+            still_valid = await asyncio.to_thread(
+                _revalidate_take_under_current_gates,
+                shot_index - 1,
+                shot,
+                record,
+                prior_take,
+                provider=settings.h3_provider,
+                seam_psnr_warn=settings.seam_psnr_warn,
+                auto_flow_qa=auto_flow_qa,
+                take_pos=take_pos,
+                anchor_override=bool(plan.first_frame),
+            )
+            if not still_valid:
+                checkpoint()
+                continue
+            prior_rep = ShotQualityReport(**prior_take["inspection"])
+            if prior_take.get("score", -1) > best_score:
+                best, best_score = (prior_rep, prior_take), prior_take["score"]
+
+    completed_attempts = sum(1 for t in record["takes"] if t.get("status") in completed_statuses)
+    next_take_idx = len(record["takes"])
+    while completed_attempts < batch + shot.retakes:
+        if completed_attempts >= batch and best is not None:
             break
-        name = f"take-{idx + 1:02}"
+        if shot.sources and next_take_idx >= len(shot.sources):
+            break
+        name = f"take-{next_take_idx + 1:02}"
         take = {"name": name}
         current = plan
-        if idx >= batch:
-            rejected = record["takes"][:batch] if idx == batch else record["takes"][-1:]
+        repair_source: dict | None = None
+        active_repair = None
+        if completed_attempts >= batch:
+            completed_takes = [t for t in record["takes"] if t.get("status") in completed_statuses]
+            rejected = completed_takes[:batch] if completed_attempts == batch else completed_takes[-1:]
             source = max(rejected, key=lambda t: t.get("score", -1))
-            correction = source.get("correction")
-            if correction:
-                prompt = f"{plan.prompt}\n{DIRECTIONS[correction]}"
-                current = plan.model_copy(update={"prompt": prompt})
+            repair_source = source
+            raw_diag = source.get("diagnosis")
+            if raw_diag:
+                diag = FailureDiagnosis.model_validate(raw_diag)
+            else:
+                diag = FailureDiagnosis(
+                    shot_index=shot_index,
+                    take_name=source.get("name", "take-01"),
+                    passed=False,
+                    primary_cause=source.get("correction"),
+                    causes=[source["correction"]] if source.get("correction") else [],
+                )
+            retakes_used = completed_attempts - batch
+            active_repair = build_repair_plan(
+                diag,
+                plan,
+                provider=settings.h3_provider,
+                max_retakes=shot.retakes,
+                retakes_used=retakes_used,
+            )
+            if active_repair.action == "retake_with_repair" and (
+                active_repair.direction or active_repair.param_adjustments
+            ):
+                current = apply_repair_to_plan(plan, active_repair)
                 take["revised_from"] = source["name"]
+                take["repair_plan"] = active_repair.model_dump(mode="json")
         record["takes"].append(take)
         if shot.sources:
-            clip = shot.sources[idx]
+            clip = shot.sources[next_take_idx]
         else:
-            seed = record["seed_base"] + idx
+            seed = record["seed_base"] + next_take_idx
             take.update(seed=seed, status="submitting", prompt=current.prompt)
             checkpoint()
             try:
@@ -105,109 +509,399 @@ async def choose(
                 take.update(task=task, status="submitted")
                 checkpoint()
                 info = await client.wait(task)
+                if info.audit is not None:
+                    take["audit"] = info.audit
                 if info.status != "succeeded" or not info.url:
                     raise H3Error(info.error or f"task {task}: {info.status}")
                 clip = await client.download(info.url, folder / f"{name}.mp4")
             except H3Error as exc:
                 take.update(status="uncertain" if exc.uncertain else "failed", error=str(exc))
                 raise
-        take.update(path=str(clip), status="reviewing")
-        sheet = folder / f"{name}.jpg"
-        samples = [] if any(role.wardrobe for role in shot.cast.values()) else None
-        try:
-            report = await asyncio.to_thread(
-                inspect_clip,
-                clip,
-                name=name,
-                contact_sheet_out=sheet,
-                anchor_first_frame=plan.first_frame,
-                min_seam_psnr=settings.seam_psnr_warn,
-                allow_silent=True,
-                allow_static=shot.allow_static,
-                samples_out=samples,
-            )
-        except (MediaError, OSError, subprocess.CalledProcessError, ValueError) as exc:
-            take.update(status="rejected", error=str(exc))
-            checkpoint()
-            continue
-        take["inspection"] = asdict(report)
-        failures = []
-        if shot.max_luma_jump is not None and report.passed:
-            jump = report.lighting["max_luma_jump"]
-            if jump > shot.max_luma_jump:
-                take["correction"] = "lighting"
-                failures.append(f"luma jump {jump} above {shot.max_luma_jump}")
-        if samples is not None and report.passed:
-            take["wardrobe"] = {}
-            for number, (actor, role) in enumerate(shot.cast.items(), 1):
-                if role.wardrobe:
-                    result = inspect_wardrobe(
-                        samples,
-                        role.wardrobe,
-                        folder / f"{name}-costume-{number}.png",
-                        wardrobes.get(actor),
-                    )
-                    take["wardrobe"][actor] = result
-                    if not result["passed"]:
-                        take["correction"] = "wardrobe"
-                        failures.append(
-                            f"{actor}: wardrobe match {result['score']} below {role.wardrobe.min_match}"
-                        )
-        del samples
-        anchor = Path(plan.first_frame) if plan.first_frame else None
-        review = (
-            await review_frames(settings, project, shot, sheet, anchor, solo, plan.prompt)
-            if vision and report.passed and not failures
-            else None
+        rep = await _evaluate_take(
+            project=project,
+            shot=shot,
+            plan=plan,
+            folder=folder,
+            settings=settings,
+            vision=vision,
+            take=take,
+            clip=clip,
+            name=name,
+            shot_index=shot_index,
+            total_frames=total_frames,
+            prev_scene_frame=prev_scene_frame,
+            wardrobes=wardrobes,
+            solo=solo,
+            auto_flow_qa=auto_flow_qa,
+            repair_source=repair_source,
+            active_repair=active_repair,
+            retakes_used_for_record=max(0, completed_attempts - batch + (1 if completed_attempts >= batch else 0)),
         )
-        enforce = bool(anchor and (shot.sources or settings.h3_provider != "mock"))
-        if review and review.correction in DIRECTIONS:
-            take["correction"] = review.correction
-        if review and shot.min_identity is not None:
-            if review.identity is None or review.identity < shot.min_identity:
-                take["correction"] = "identity"
-            if review.identity is None:
-                failures.append("insufficient facial detail for identity review")
-            elif review.identity < shot.min_identity:
-                failures.append(f"identity {review.identity} below {shot.min_identity}")
-        if review:
-            costumes, scene = project.visual_targets(shot)
-            for key, refs, fix in (
-                ("costume", costumes.values(), "wardrobe"),
-                ("setting", [scene] if scene else [], "setting"),
-            ):
-                minimum = max((r.minimum for r in refs if r.minimum is not None), default=None)
-                value = getattr(review, key)
-                if minimum is not None and (value is None or value < minimum):
-                    take["correction"] = fix
-                    failures.append(f"{key} {value if value is not None else 'unverified'} below {minimum:g}")
-        take.update(grade(report, review, require_seam=enforce, seam_db=settings.seam_psnr_warn))
-        take["review"] = "vision" if review else "technical"
-        if review:
-            take["review_model"] = settings.llm_model
-        if failures:
-            take["eligible"] = False
-            take["notes"].extend(failures)
-        if not take["eligible"] or take["score"] < shot.threshold:
-            take["eligible"] = False
-            take["status"] = "rejected"
-            if take["score"] < shot.threshold:
-                take["notes"].append(f"below threshold {shot.threshold}")
-        else:
-            take["status"] = "alternate"
-            if take["score"] > best_score:
-                best, best_score = (report, take), take["score"]
+        if rep is not None and take.get("eligible") and take.get("score", -1) > best_score:
+            best, best_score = (rep, take), take["score"]
+        next_take_idx += 1
+        completed_attempts += 1
         checkpoint()
     if best is None:
         raise MediaError(f"{folder.name}: no eligible take, see report.json")
     winner, selected = best
     selected["status"] = "selected"
     record["selected"] = selected["name"]
+    if selected.get("before_after"):
+        record["before_after"] = selected["before_after"]
     for actor, evidence in selected.get("wardrobe", {}).items():
         wardrobes.setdefault(actor, Path(evidence["strip"]))
     if vision and len(shot.cast) == 1 and winner.contact_sheet_path:
         solo.setdefault(next(iter(shot.cast)), Path(winner.contact_sheet_path))
     return winner
+
+
+def _shot_matches_prior(
+    idx: int,
+    prior_project: dict,
+    curr_project: dict,
+    prior_rec: dict,
+    expected_seed_base: int,
+) -> bool:
+    """Verify shot spec, referenced actor/scene definitions, and seed_base match prior run."""
+    prior_shots = prior_project.get("shots") or []
+    curr_shots = curr_project.get("shots") or []
+    if idx >= len(prior_shots) or idx >= len(curr_shots):
+        return False
+    if prior_shots[idx] != curr_shots[idx]:
+        return False
+    if prior_rec.get("seed_base") != expected_seed_base:
+        return False
+    prior_actors = prior_project.get("actors") or {}
+    curr_actors = curr_project.get("actors") or {}
+    for actor_name in (curr_shots[idx].get("cast") or {}):
+        if prior_actors.get(actor_name) != curr_actors.get(actor_name):
+            return False
+    scene_id = curr_shots[idx].get("scene")
+    if scene_id is not None:
+        if (prior_project.get("scenes") or {}).get(scene_id) != (curr_project.get("scenes") or {}).get(scene_id):
+            return False
+        if (prior_project.get("scene_references") or {}).get(scene_id) != (
+            curr_project.get("scene_references") or {}
+        ).get(scene_id):
+            return False
+    return True
+
+
+def _reject_revalidated_take(
+    take: dict,
+    *,
+    shot_index: int,
+    shot: Shot,
+    total_frames: int,
+    cause: str,
+    note: str,
+    frame_issues: list[FrameIssue],
+    metrics: dict[str, float | None],
+    retakes_used: int,
+) -> None:
+    """Consistently mark a revalidation-failed take rejected across status, diagnosis, and review_record."""
+    notes = list(take.get("notes") or [])
+    notes.append(note)
+    take["eligible"] = False
+    take["status"] = "rejected"
+    take["correction"] = cause
+    take["notes"] = notes
+    take["diagnosis"] = FailureDiagnosis(
+        shot_index=shot_index,
+        take_name=take.get("name", "take-01"),
+        passed=False,
+        primary_cause=cause,
+        causes=[cause],
+        frame_issues=frame_issues,
+        metrics=metrics,
+        summary=f"Shot {shot_index} {take.get('name', 'take-01')}: failed revalidation ({cause})",
+    ).model_dump(mode="json")
+    take["review_record"] = build_review_record(
+        {
+            "eligible": False,
+            "score": take.get("score"),
+            "scores": take.get("scores", {}),
+            "notes": notes,
+        },
+        shot_index=shot_index,
+        total_frames=total_frames,
+        frame_issues=frame_issues,
+        max_retakes=shot.retakes,
+        retakes_used=retakes_used,
+        before_after=take.get("before_after"),
+    )
+
+
+def _revalidate_take_under_current_gates(
+    idx: int,
+    shot: Shot,
+    rec: dict,
+    take: dict,
+    *,
+    provider: str,
+    seam_psnr_warn: float,
+    auto_flow_qa: bool,
+    take_pos: int = 0,
+    anchor_override: bool | None = None,
+) -> bool:
+    """Enforce current clip-availability, seam_psnr_warn, and auto_flow_qa gates on any eligible take.
+
+    Returns True if the take still satisfies all requested QA gates; otherwise downgrades the
+    take in-place to ``rejected`` with consistent ``diagnosis`` and ``review_record``.
+    """
+    insp = take.get("inspection") or {}
+    total_frames = int(((rec.get("plan") or {}).get("duration") or shot.duration) * 24)
+    last_f = max(0, total_frames - 1)
+    batch = len(shot.sources) or shot.takes
+    retakes_used = max(0, take_pos - batch + (1 if take_pos >= batch else 0))
+
+    clip_path_str = insp.get("clip_path")
+    clip_path = Path(clip_path_str) if clip_path_str else None
+    if clip_path is None or not clip_path.is_file():
+        issue = FrameIssue(
+            start_frame=0,
+            end_frame=last_f,
+            dimension="continuity",
+            evidence=f"Clip file missing on disk: {clip_path_str}",
+            repair_action="Regenerate take cleanly.",
+            correction="continuity",
+        )
+        _reject_revalidated_take(
+            take,
+            shot_index=idx + 1,
+            shot=shot,
+            total_frames=total_frames,
+            cause="continuity",
+            note=f"revalidation failed: clip missing on disk ({clip_path_str})",
+            frame_issues=[issue],
+            metrics={"score": take.get("score"), "seam_psnr_db": insp.get("seam_psnr_db")},
+            retakes_used=retakes_used,
+        )
+        return False
+
+    anchor_used = (
+        anchor_override
+        if anchor_override is not None
+        else bool((rec.get("plan") or {}).get("first_frame"))
+    )
+    enforce_seam = anchor_used and (bool(shot.sources) or provider != "mock")
+    if enforce_seam:
+        seam = insp.get("seam_psnr_db")
+        if seam is None or float(seam) < seam_psnr_warn:
+            issue = FrameIssue(
+                start_frame=0,
+                end_frame=min(12, last_f),
+                dimension="continuity",
+                evidence=f"Opening seam PSNR {seam} dB < {seam_psnr_warn:.1f} dB",
+                repair_action="Anchor first frame tightly with blend-mode scheduling (base_weight=0.65).",
+                correction="continuity",
+            )
+            _reject_revalidated_take(
+                take,
+                shot_index=idx + 1,
+                shot=shot,
+                total_frames=total_frames,
+                cause="continuity",
+                note=f"revalidation failed: seam PSNR {seam} below threshold {seam_psnr_warn}",
+                frame_issues=[issue],
+                metrics={"score": take.get("score"), "seam_psnr_db": float(seam) if seam is not None else None},
+                retakes_used=retakes_used,
+            )
+            return False
+
+    if (auto_flow_qa or shot.max_warp_error is not None) and clip_path.stat().st_size > 1000:
+        warp_limit = shot.max_warp_error if shot.max_warp_error is not None else 12.0
+        existing_flow = take.get("optical_flow")
+        if existing_flow is None:
+            flow_res = optical_flow_flicker_check(clip_path, max_warp_error=warp_limit)
+            take["optical_flow"] = {
+                "passed": flow_res["passed"],
+                "mean_warp_error": flow_res["mean_warp_error"],
+                "max_luma_spike": flow_res["max_luma_spike"],
+                "method": flow_res["method"],
+                "issue_count": len(flow_res["frame_issues"]),
+            }
+            if not flow_res["passed"]:
+                first_fi = flow_res["frame_issues"][0] if flow_res["frame_issues"] else None
+                cause = (first_fi.correction if first_fi else None) or "physics"
+                _reject_revalidated_take(
+                    take,
+                    shot_index=idx + 1,
+                    shot=shot,
+                    total_frames=total_frames,
+                    cause=cause,
+                    note=(
+                        f"revalidation failed: optical flow flicker warp_err={flow_res['mean_warp_error']} "
+                        f"(limit {warp_limit}), luma_spike={flow_res['max_luma_spike']}"
+                    ),
+                    frame_issues=flow_res["frame_issues"]
+                    or [
+                        FrameIssue(
+                            start_frame=0,
+                            end_frame=last_f,
+                            dimension=cause,
+                            evidence=f"warp_err={flow_res['mean_warp_error']} > {warp_limit}",
+                            repair_action="Stabilize lighting/motion with progressive blend scheduling.",
+                            correction=cause,
+                        )
+                    ],
+                    metrics={
+                        "score": take.get("score"),
+                        "mean_warp_error": flow_res["mean_warp_error"],
+                        "max_luma_spike": flow_res["max_luma_spike"],
+                    },
+                    retakes_used=retakes_used,
+                )
+                return False
+        else:
+            mean_we = existing_flow.get("mean_warp_error")
+            if not existing_flow.get("passed") or (mean_we is not None and float(mean_we) > warp_limit):
+                cause = take.get("correction") if take.get("correction") in DIRECTIONS else "physics"
+                issue = FrameIssue(
+                    start_frame=0,
+                    end_frame=last_f,
+                    dimension=cause,
+                    evidence=f"Optical flow warp_err={mean_we} exceeds limit {warp_limit}",
+                    repair_action="Stabilize motion with blend conditioning and flow_shift=5.5.",
+                    correction=cause,
+                )
+                _reject_revalidated_take(
+                    take,
+                    shot_index=idx + 1,
+                    shot=shot,
+                    total_frames=total_frames,
+                    cause=cause,
+                    note=f"revalidation failed: optical flow warp_err={mean_we} exceeds limit {warp_limit}",
+                    frame_issues=[issue],
+                    metrics={
+                        "score": take.get("score"),
+                        "mean_warp_error": float(mean_we) if mean_we is not None else None,
+                        "max_luma_spike": existing_flow.get("max_luma_spike"),
+                    },
+                    retakes_used=retakes_used,
+                )
+                return False
+    return True
+
+
+def _revalidate_all_eligible_takes(
+    idx: int,
+    shot: Shot,
+    rec: dict,
+    *,
+    provider: str,
+    seam_psnr_warn: float,
+    auto_flow_qa: bool,
+) -> None:
+    """Revalidate every eligible alternate/selected take in a resumed shot record."""
+    completed_pos = 0
+    for take in rec.get("takes") or []:
+        st = take.get("status")
+        if st in ("alternate", "selected") and take.get("eligible") and take.get("inspection"):
+            _revalidate_take_under_current_gates(
+                idx,
+                shot,
+                rec,
+                take,
+                provider=provider,
+                seam_psnr_warn=seam_psnr_warn,
+                auto_flow_qa=auto_flow_qa,
+                take_pos=completed_pos,
+            )
+            completed_pos += 1
+        elif st == "rejected":
+            completed_pos += 1
+
+
+def _load_resumed_state(
+    output: Path,
+    project: Project,
+    settings: Settings,
+    *,
+    vision: bool,
+    auto_flow_qa: bool,
+) -> tuple[dict[int, dict], dict[int, dict]]:
+    """Validate and load the reusable completed prefix plus first incomplete shot history."""
+    report_path = output / "report.json"
+    if not report_path.is_file():
+        return {}, {}
+    prior = json.loads(report_path.read_text(encoding="utf8"))
+    provider = settings.h3_provider
+    expected_steps = settings.omni_steps if provider == "omni" else None
+    expected_shift = settings.omni_flow_shift if provider == "omni" else None
+    expected_vision = settings.llm_model if vision else None
+    if (
+        prior.get("provider") != provider
+        or prior.get("steps") != expected_steps
+        or prior.get("flow_shift") != expected_shift
+        or prior.get("vision_model") != expected_vision
+    ):
+        return {}, {}
+
+    prior_project = prior.get("project") or {}
+    curr_project = project.model_dump(mode="json")
+    if (
+        prior_project.get("seed") != curr_project.get("seed")
+        or prior_project.get("story") != curr_project.get("story")
+    ):
+        return {}, {}
+
+    resumed_completed: dict[int, dict] = {}
+    resumed_incomplete: dict[int, dict] = {}
+    for idx, rec in enumerate(prior.get("shots", [])):
+        if idx >= len(project.shots):
+            break
+        expected_seed = project.seed + 12 * idx
+        if not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed):
+            break
+        rec_copy = json.loads(json.dumps(rec))
+        selected_name = rec_copy.get("selected")
+        takes = rec_copy.get("takes") or []
+        if not selected_name:
+            if takes:
+                _revalidate_all_eligible_takes(
+                    idx,
+                    project.shots[idx],
+                    rec_copy,
+                    provider=provider,
+                    seam_psnr_warn=settings.seam_psnr_warn,
+                    auto_flow_qa=auto_flow_qa,
+                )
+                resumed_incomplete[idx] = rec_copy
+            break
+        winner = next((t for t in takes if t.get("name") == selected_name), None)
+        if not winner or not winner.get("eligible") or not winner.get("inspection"):
+            if takes:
+                rec_copy.pop("selected", None)
+                _revalidate_all_eligible_takes(
+                    idx,
+                    project.shots[idx],
+                    rec_copy,
+                    provider=provider,
+                    seam_psnr_warn=settings.seam_psnr_warn,
+                    auto_flow_qa=auto_flow_qa,
+                )
+                resumed_incomplete[idx] = rec_copy
+            break
+        clip_path_str = winner["inspection"].get("clip_path")
+        clip_path = Path(clip_path_str) if clip_path_str else None
+        if clip_path is None or not clip_path.is_file():
+            break
+        _revalidate_all_eligible_takes(
+            idx,
+            project.shots[idx],
+            rec_copy,
+            provider=provider,
+            seam_psnr_warn=settings.seam_psnr_warn,
+            auto_flow_qa=auto_flow_qa,
+        )
+        if not winner.get("eligible"):
+            rec_copy.pop("selected", None)
+            resumed_incomplete[idx] = rec_copy
+            break
+        resumed_completed[idx] = rec_copy
+    return resumed_completed, resumed_incomplete
 
 
 async def produce(
@@ -219,6 +913,9 @@ async def produce(
     blender: str | None = None,
     bob: str | None = None,
     reuse: dict[int, dict] | None = None,
+    strict_audit: bool = False,
+    resume: bool = False,
+    auto_flow_qa: bool = False,
 ) -> Path:
     provider = settings.h3_provider
     if provider not in ("mock", "omni"):
@@ -238,21 +935,66 @@ async def produce(
         raise ValueError("set REALIZER_LLM_API_KEY or configure a local vision model")
     if not (blender or bob) and any(shot.use_previs for shot in project.shots):
         raise ValueError("use_previs needs --bob or --blender")
+
+    audit_report = table_read(project)
+    if strict_audit and not audit_report.passed:
+        raise ValueError(f"pre-shoot table read failed: {audit_report.summary}")
+
     output = output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    resumed_reuse: dict[int, dict] = dict(reuse or {})
+    resumed_incomplete: dict[int, dict] = {}
+    preserved_prior: dict[int, dict] = {}
+    if resume and output.exists():
+        completed_prefix, incomplete_map = await asyncio.to_thread(
+            _load_resumed_state,
+            output,
+            project,
+            settings,
+            vision=vision,
+            auto_flow_qa=auto_flow_qa,
+        )
+        for idx, rec in completed_prefix.items():
+            resumed_reuse.setdefault(idx, rec)
+        resumed_incomplete.update(incomplete_map)
+        for idx, rec in completed_prefix.items():
+            preserved_prior[idx] = json.loads(json.dumps(rec))
+        for idx, rec in incomplete_map.items():
+            preserved_prior[idx] = json.loads(json.dumps(rec))
+        output.mkdir(parents=True, exist_ok=True)
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+
+    memory_path = output / "memory.json"
+    # Always rebuild FilmMemory from the current project and verified selections so
+    # stale or invalidated shots from an earlier run can never leak into memory.
+    memory = FilmMemory.from_project(project)
+
     settings = settings.model_copy(update={"data_dir": str(output / "cache")})
     report = {
         "provider": provider,
         "steps": settings.omni_steps if provider == "omni" else None,
         "flow_shift": settings.omni_flow_shift if provider == "omni" else None,
         "vision_model": settings.llm_model if vision else None,
+        "auto_flow_qa": bool(auto_flow_qa),
+        "seam_psnr_warn": float(settings.seam_psnr_warn),
+        "resumed": bool(resume and (resumed_reuse or resumed_incomplete)),
+        "table_read": audit_report.model_dump(mode="json"),
         "project": project.model_dump(mode="json"),
         "shots": [],
         "status": "running",
     }
 
     def checkpoint():
-        save(output / "report.json", report)
+        # Preserve unprocessed prior shot selections and pending-task history until
+        # recovery reaches them so a second interruption mid-resume loses nothing.
+        persisted_shots = list(report["shots"])
+        if preserved_prior:
+            next_idx = len(persisted_shots)
+            for p_idx in sorted(preserved_prior):
+                if p_idx >= next_idx:
+                    persisted_shots.append(preserved_prior[p_idx])
+        save(output / "report.json", {**report, "shots": persisted_shots})
+        memory.save(memory_path)
 
     client = MockH3(settings, delay=0) if provider == "mock" else OmniClient(settings)
     picks = []
@@ -263,7 +1005,7 @@ async def produce(
     try:
         for i, shot in enumerate(project.shots):
             folder = output / f"shot-{i + 1:03}"
-            folder.mkdir()
+            folder.mkdir(exist_ok=resume)
             if bob:
                 stage = preview(shot, folder, bob, engine="bob")
             elif blender:
@@ -276,19 +1018,27 @@ async def produce(
                 anchor = project.actors[shot.portrait_of].portraits[0]
             if shot.use_previs:
                 anchor = stage
-            plan = clamp_plan(
-                ShotPlan(
-                    prompt=project.prompt(shot, state),
-                    duration=shot.duration,
-                    mode="i2v" if anchor else "t2v",
-                    first_frame=str(anchor) if anchor else None,
-                ),
-                settings,
+            ir, compiled = compile_project_shot(
+                project,
+                i + 1,
+                provider=provider,
+                settings=settings,
+                state=state,
+                memory=memory,
+                anchor_frame=anchor,
+                last_frame=shot.last_frame,
+                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images),
+                prefer_schedule=shot.prefer_schedule,
+                preserve_prompt=True,
             )
+            plan = compiled.plan
             record = {
                 "scene": shot.scene,
                 "anchor_shot": source,
                 "story_before": state.model_dump(),
+                "context_ir": ir.model_dump(mode="json"),
+                "compiled_adaptations": compiled.dropped_or_adapted,
+                "fallback_reasons": compiled.fallback_reasons,
                 "plan": plan.model_dump(mode="json"),
                 "seed_base": project.seed + 12 * i,
                 "takes": [],
@@ -297,15 +1047,17 @@ async def produce(
             if vision:
                 record["solo_references"] = {n: str(solo[n]) for n in shot.cast if n in solo and not project.actors[n].portraits}
             report["shots"].append(record)
-            if reuse and i in reuse:
-                # Rebuild the timeline from server-owned, already graded takes.
-                prior = reuse[i]
+            if resumed_reuse and i in resumed_reuse:
+                # Rebuild the timeline from server-owned or resumed, already graded takes.
+                prior = resumed_reuse[i]
                 record.update(
                     takes=prior["takes"],
                     selected=prior["selected"],
                     reused=True,
                     seed_base=prior["seed_base"],
                 )
+                if prior.get("before_after"):
+                    record["before_after"] = prior["before_after"]
                 winner = next(t for t in record["takes"] if t["name"] == record["selected"])
                 if not winner["eligible"]:
                     raise MediaError("cannot reuse a rejected take")
@@ -315,6 +1067,11 @@ async def produce(
                 for actor, evidence in winner.get("wardrobe", {}).items():
                     wardrobes.setdefault(actor, Path(evidence["strip"]))
             else:
+                if i in resumed_incomplete:
+                    prior_inc = resumed_incomplete[i]
+                    record["takes"] = [dict(t) for t in (prior_inc.get("takes") or [])]
+                    if prior_inc.get("seed_base") is not None:
+                        record["seed_base"] = prior_inc["seed_base"]
                 pick = await choose(
                     project,
                     shot,
@@ -327,11 +1084,27 @@ async def produce(
                     checkpoint,
                     wardrobes,
                     solo,
+                    i + 1,
+                    memory,
+                    auto_flow_qa,
                 )
             previous = await asyncio.to_thread(
                 extract_last_frame, pick.clip_path, folder / "selected-last.jpg"
             )
             record["last_frame"] = str(previous)
+            winner_take = next(t for t in record["takes"] if t["name"] == record["selected"])
+            winner_wardrobes = {
+                actor: Path(ev["strip"])
+                for actor, ev in winner_take.get("wardrobe", {}).items()
+                if ev.get("strip")
+            }
+            memory.record_approved_shot(
+                i + 1,
+                shot,
+                contact_sheet=Path(pick.contact_sheet_path) if pick.contact_sheet_path else None,
+                last_frame=Path(previous),
+                wardrobe_strips=winner_wardrobes or None,
+            )
             state = state.advance(shot.updates)
             report["story"] = state.model_dump()
             record["story_after"] = report["story"]
@@ -373,8 +1146,11 @@ def main() -> int:
     cli.add_argument("--duration", type=int, help="seconds per generated shot")
     cli.add_argument("--takes", type=int, help="initial candidates per shot (default 1)")
     cli.add_argument("--retakes", type=int, help="maximum extra attempts per shot (default 1)")
-    cli.add_argument("--out", type=Path, required=True, help="new output directory")
+    cli.add_argument("--out", type=Path, required=True, help="new output directory (or existing dir with --resume)")
     cli.add_argument("--provider", choices=["mock", "omni"], default="mock")
+    cli.add_argument("--resume", action="store_true", help="resume an interrupted film run from report.json & memory.json")
+    cli.add_argument("--strict-audit", action="store_true", help="abort before shooting if pre-shoot table_read reports errors")
+    cli.add_argument("--flow-qa", action="store_true", help="enable motion-compensated optical-flow flicker gate on all generated takes")
     reviewers = cli.add_mutually_exclusive_group()
     reviewers.add_argument(
         "--local-vision", action="store_true", help="review via realizer-vision on loopback port 18084"
@@ -483,6 +1259,9 @@ def main() -> int:
                     vision=args.vision or args.local_vision,
                     blender=args.blender,
                     bob=args.bob,
+                    strict_audit=args.strict_audit,
+                    resume=args.resume,
+                    auto_flow_qa=args.flow_qa,
                 )
             )
         )

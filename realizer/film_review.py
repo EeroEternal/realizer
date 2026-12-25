@@ -222,7 +222,7 @@ def grade(
         values["av"] = av
         weights = {**WEIGHTS, "costume": 15, "setting": 15}
         reasons.append(vision.reason)
-    if color_check:
+    if color_check and color_check.get("luma_diff") is not None and color_check.get("temp_diff") is not None:
         penalty = min(100.0, color_check["luma_diff"] * 1.2 + color_check["temp_diff"] * 1.8)
         values["color_continuity"] = round(max(0.0, 100.0 - penalty), 2)
         weights["color_continuity"] = 10 if vision is not None else 1

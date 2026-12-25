@@ -74,6 +74,7 @@ class DiffusionControlState:
     text_embed_scale: float = 1.0
     blend_mode: str = "blend"  # "blend" (default per 72-clip ablation) or "replace"
     base_weight: float = 0.5
+    blend_curve: str = "constant"  # "constant" | "linear" | "cosine"
     schedule: list[ScheduledPromptSegment] = field(default_factory=list)
     step_trace: list[dict[str, Any]] = field(default_factory=list)
 
@@ -86,6 +87,7 @@ class DiffusionControlState:
         requested_steps: int | None = None,
         blend_mode: str = "blend",
         base_weight: float = 0.5,
+        blend_curve: str = "constant",
     ) -> None:
         self.total_steps = max(1, int(total_steps))
         self.requested_steps = max(1, int(requested_steps if requested_steps is not None else total_steps))
@@ -93,6 +95,7 @@ class DiffusionControlState:
         self.text_embed_scale = max(0.1, min(3.0, float(text_embed_scale)))
         self.blend_mode = blend_mode if blend_mode in ("replace", "blend") else "blend"
         self.base_weight = max(0.0, min(2.0, float(base_weight))) if self.blend_mode == "blend" else 0.0
+        self.blend_curve = blend_curve if blend_curve in ("constant", "linear", "cosine") else "constant"
         self.schedule = list(schedule or [])
         self.step_trace = []
 
@@ -134,22 +137,32 @@ class DiffusionControlState:
             )
             return base_states, self.text_embed_scale
 
-        blended = torch.zeros_like(base_states)
-        total_w = 0.0
+        detail_sum = torch.zeros_like(base_states)
+        detail_w = 0.0
         align_info: list[dict[str, int]] = []
-        if self.blend_mode == "blend" and self.base_weight > 0.0:
-            blended = blended + base_states * self.base_weight
-            total_w += self.base_weight
-
         for idx, seg in active:
             w = seg.weight if seg.weight > 0 else 1.0
             src_len = int(seg.embed.shape[1])
-            blended = blended + align_text_embed(seg.embed, target_len, base_states.dtype, base_states.device) * w
-            total_w += w
+            detail_sum = detail_sum + align_text_embed(seg.embed, target_len, base_states.dtype, base_states.device) * w
+            detail_w += w
             align_info.append({"segment": idx, "src_len": src_len, "target_len": target_len})
 
-        if total_w > 0:
-            blended = blended / total_w
+        effective_alpha = 1.0
+        if self.blend_mode == "blend" and self.blend_curve in ("linear", "cosine") and detail_w > 0:
+            detail_avg = detail_sum / detail_w
+            curve_t = progress if self.blend_curve == "linear" else 0.5 * (1.0 - math.cos(math.pi * progress))
+            base_floor = min(0.95, max(0.0, self.base_weight))
+            effective_alpha = (1.0 - base_floor) * curve_t
+            blended = (1.0 - effective_alpha) * base_states + effective_alpha * detail_avg
+        else:
+            blended = detail_sum
+            total_w = detail_w
+            if self.blend_mode == "blend" and self.base_weight > 0.0:
+                blended = blended + base_states * self.base_weight
+                total_w += self.base_weight
+            if total_w > 0:
+                blended = blended / total_w
+                effective_alpha = detail_w / total_w
 
         self.step_trace.append(
             {
@@ -159,7 +172,9 @@ class DiffusionControlState:
                 "overlap": len(active) > 1,
                 "fallback_reason": None,
                 "blend_mode": self.blend_mode,
+                "blend_curve": self.blend_curve,
                 "base_weight": self.base_weight,
+                "effective_alpha": round(float(effective_alpha), 4),
                 "alignments": align_info,
                 "text_embed_scale": self.text_embed_scale,
             }
@@ -172,6 +187,7 @@ class DiffusionControlState:
             "effective_steps": self.total_steps,
             "transformer_calls": len(self.step_trace),
             "blend_mode": self.blend_mode,
+            "blend_curve": self.blend_curve,
             "base_weight": self.base_weight,
             "text_embed_scale": self.text_embed_scale,
             "fallback_count": sum(1 for s in self.step_trace if s.get("fallback_reason") is not None),

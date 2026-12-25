@@ -225,6 +225,8 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
             lat = torch.empty(shape, dtype=dt, device=device)
             dist.broadcast(lat, src=0)
             parallel_vae_decode(local_vae, lat, rank, world_size)
+            del lat
+            torch.cuda.empty_cache()
             continue
         _, meta, return_dict, text_scale = msg
         tensors = []
@@ -300,13 +302,20 @@ def main() -> None:
 
     @app.get("/health")
     async def health():
+        mem_alloc_gb = round(torch.cuda.memory_allocated(device) / (1024**3), 2) if torch.cuda.is_available() else 0.0
+        mem_res_gb = round(torch.cuda.memory_reserved(device) / (1024**3), 2) if torch.cuda.is_available() else 0.0
         return {
             "status": "healthy",
             "engine": "fast_h3_standalone",
+            "model": Path(MODEL_ROOT).name,
+            "lora": Path(LORA_PATH).name if LORA_PATH else "none",
             "world_size": world_size,
             "fp8": USE_FP8,
             "modes": ["t2va", "fl2va", "ref2va"],
+            "blend_curves": ["constant", "linear", "cosine"],
             "max_reference_images": 9,
+            "rank0_cuda_allocated_gb": mem_alloc_gb,
+            "rank0_cuda_reserved_gb": mem_res_gb,
         }
 
     @app.post("/v1/videos/sync")
@@ -337,6 +346,7 @@ def main() -> None:
         text_embed_scale = float(extra.get("text_embed_scale", 1.0))
         blend_mode = str(extra.get("prompt_blend_mode", "blend"))
         base_weight = float(extra.get("prompt_base_weight", 0.5))
+        blend_curve = str(extra.get("prompt_blend_curve", "constant"))
         schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
 
         ref_uploads = [f for f in (reference_images or []) if f is not None and f.filename]
@@ -410,6 +420,7 @@ def main() -> None:
                 requested_steps=int(num_inference_steps),
                 blend_mode=blend_mode,
                 base_weight=base_weight,
+                blend_curve=blend_curve,
             )
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
@@ -441,8 +452,11 @@ def main() -> None:
                 applied_neg = True
 
             def _run():
-                with torch.no_grad():
-                    return pipe(**kwargs)
+                try:
+                    with torch.no_grad():
+                        return pipe(**kwargs)
+                finally:
+                    torch.cuda.empty_cache()
 
             out = await asyncio.to_thread(_run)
             t_pipe = time.perf_counter() - t_start
@@ -481,6 +495,7 @@ def main() -> None:
             "X-VAE-Seconds": f"{vae_proxy.decode_time_s:.3f}",
             "X-Other-Seconds": f"{t_pipe - proxy.diffuse_time_s:.3f}",
             "X-Text-Embed-Scale": f"{text_embed_scale:.3f}",
+            "X-Blend-Curve": blend_curve,
             "X-Prompt-Schedule-Segments": str(len(schedule)),
             "X-Denoise-Trace": json.dumps(trace_payload, separators=(",", ":")),
         }

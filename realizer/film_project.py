@@ -222,6 +222,8 @@ class Shot(Spec):
     target_duration: float | None = Field(default=None, ge=0.8, le=15)
     audio_lead_s: float = Field(default=0.0, ge=-2.5, le=2.5)
     max_luma_jump: float | None = Field(default=None, ge=0, le=255)
+    max_warp_error: float | None = Field(default=None, ge=0.5, le=100.0)
+    check_color_continuity: bool = False
     min_identity: float | None = Field(default=None, ge=0, le=100)
     prompt: str = Field(min_length=1)
     cast: dict[str, Blocking] = Field(default_factory=dict)
@@ -233,6 +235,10 @@ class Shot(Spec):
     sources: list[Asset] = Field(default_factory=list, max_length=12)
     continue_previous: bool = False
     first_frame: Asset | None = None
+    last_frame: Asset | None = None
+    reference_images: list[Asset] = Field(default_factory=list, max_length=9)
+    use_ref2va: bool = False
+    prefer_schedule: bool = False
     portrait_of: str | None = None
     use_previs: bool = False
     allow_static: bool = False
@@ -292,6 +298,20 @@ class Project(Spec):
                 > 1
             ):
                 raise ValueError(f"shot {i + 1}: only one first-frame source is supported")
+            has_frame_anchor = any(
+                [
+                    shot.continue_previous,
+                    shot.resume_scene,
+                    shot.first_frame is not None,
+                    shot.last_frame is not None,
+                    shot.portrait_of is not None,
+                    shot.use_previs,
+                ]
+            )
+            if has_frame_anchor and (shot.use_ref2va or shot.reference_images):
+                raise ValueError(
+                    f"shot {i + 1}: reference_images/use_ref2va cannot be combined with first/last frame anchors"
+                )
             if shot.acoustics.effect != "off" and shot.acoustics.offset >= shot.duration:
                 raise ValueError("音效起点超出镜头")
             if len({line.start for line in shot.dialogue}) != len(shot.dialogue):
