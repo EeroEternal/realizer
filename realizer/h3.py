@@ -588,22 +588,34 @@ class OmniClient:
         duration = float(clamped.duration or self.settings.h3_duration)
         task_name = "fl2va" if clamped.first_frame else "t2va"
 
+        extra_params: dict[str, object] = {
+            "task": task_name,
+            "duration": duration,
+            "audio_flow_shift": 3.0,
+        }
+        if clamped.guidance_scale is not None:
+            extra_params["guidance_scale"] = clamped.guidance_scale
+        if clamped.negative_prompt:
+            extra_params["negative_prompt"] = clamped.negative_prompt
+        if clamped.prompt_schedule:
+            extra_params["prompt_schedule"] = clamped.prompt_schedule
+
         data: dict[str, str] = {
             "prompt": prompt,
             "width": str(width),
             "height": str(height),
             "aspect_ratio": aspect_ratio,
             "fps": "24",
-            "num_inference_steps": str(self.settings.omni_steps),
-            "flow_shift": str(self.settings.omni_flow_shift),
-            "extra_params": json.dumps(
-                {
-                    "task": task_name,
-                    "duration": duration,
-                    "audio_flow_shift": 3.0,
-                }
+            "num_inference_steps": str(clamped.num_inference_steps or self.settings.omni_steps),
+            "flow_shift": str(
+                clamped.flow_shift if clamped.flow_shift is not None else self.settings.omni_flow_shift
             ),
+            "extra_params": json.dumps(extra_params),
         }
+        if clamped.guidance_scale is not None:
+            data["guidance_scale"] = str(clamped.guidance_scale)
+        if clamped.negative_prompt:
+            data["negative_prompt"] = clamped.negative_prompt
         if seed is not None:
             data["seed"] = str(seed)
         files = None
