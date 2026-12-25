@@ -101,6 +101,68 @@ def summarize(samples: list[dict], fps: float) -> dict:
     return summary
 
 
+def mean_gaze_x(samples: list[dict]) -> float | None:
+    """Median horizontal gaze vector across valid single-face frames (+ = screen right, - = screen left)."""
+    values = [float(s["gaze_x"]) for s in samples if s.get("gaze_x") is not None]
+    if not values:
+        return None
+    return round(float(np.median(values)), 4)
+
+
+def eyeline_match_check(
+    prev_gaze_x: float | None,
+    curr_gaze_x: float | None,
+    *,
+    prev_expected: str | None = None,
+    curr_expected: str | None = None,
+    threshold: float = 0.08,
+) -> dict:
+    """Verify single-shot gaze target and reciprocal shot-reverse-shot eyeline match."""
+    notes: list[str] = []
+    status = "match"
+
+    if curr_expected in ("left", "right", "camera"):
+        if curr_gaze_x is None:
+            return {
+                "status": "inconclusive",
+                "correction": None,
+                "prev_gaze_x": prev_gaze_x,
+                "curr_gaze_x": curr_gaze_x,
+                "notes": ["no visible face gaze detected in current shot"],
+            }
+        if curr_expected == "left" and curr_gaze_x > -threshold:
+            status = "mismatch"
+            notes.append(f"expected gaze left (<= -{threshold}), got gaze_x={curr_gaze_x:+.3f}")
+        elif curr_expected == "right" and curr_gaze_x < threshold:
+            status = "mismatch"
+            notes.append(f"expected gaze right (>= +{threshold}), got gaze_x={curr_gaze_x:+.3f}")
+        elif curr_expected == "camera" and abs(curr_gaze_x) > threshold * 2:
+            status = "mismatch"
+            notes.append(f"expected gaze camera (|gaze_x| <= {threshold * 2}), got {curr_gaze_x:+.3f}")
+
+    # Reciprocal shot-reverse-shot check (left <-> right across adjacent cuts)
+    if (
+        {prev_expected, curr_expected} == {"left", "right"}
+        and prev_gaze_x is not None
+        and curr_gaze_x is not None
+    ):
+        if prev_gaze_x * curr_gaze_x >= 0:
+            status = "mismatch"
+            notes.append(
+                f"reciprocal eyeline broken across cut: prev={prev_gaze_x:+.3f}, curr={curr_gaze_x:+.3f}"
+            )
+    elif curr_expected is None and prev_expected is None:
+        status = "inconclusive"
+
+    return {
+        "status": status,
+        "correction": "eyeline" if status == "mismatch" else None,
+        "prev_gaze_x": prev_gaze_x,
+        "curr_gaze_x": curr_gaze_x,
+        "notes": notes,
+    }
+
+
 def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False) -> dict:
     import cv2
     import mediapipe as mp

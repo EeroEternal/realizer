@@ -22,9 +22,11 @@ DIRECTIONS = {
     "identity": "Keep facial features and hairstyle stable. Keep the face sharp and unobstructed.",
     "physics": "Preserve object shapes, natural weight and continuous motion without warping.",
     "acting": "Follow the specified gaze and head direction precisely, with subtle natural expressions.",
+    "eyeline": "Match the exact specified screen side and reciprocal eyeline gaze direction across the cut.",
     "framing": "Hold the specified composition and camera path without unintended reframing.",
     "continuity": "Start exactly on the supplied frame and carry its lighting and poses into the action.",
     "lighting": "Keep the exposure stable and shadow direction consistent as the subject moves.",
+    "color_match": "Match the color temperature, white balance and overall exposure of the preceding shot in the same scene.",
     "setting": "Restore the specified location, layout, background landmarks and props.",
     "wardrobe": "Maintain the specified costume, fabric and color throughout the shot.",
 }
@@ -146,8 +148,51 @@ async def review_frames(
     return review
 
 
+def color_continuity_check(
+    prev_frame: Path,
+    curr_frame: Path,
+    *,
+    max_luma_diff: float = 38.0,
+    max_temp_diff: float = 22.0,
+) -> dict:
+    """Compare mean exposure (luma) and warm/cool color temperature (R-B) across adjacent cuts."""
+    import numpy as np
+    from PIL import Image
+
+    def stats(path: Path) -> tuple[float, float]:
+        arr = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        luma = float(np.mean(0.299 * r + 0.587 * g + 0.114 * b))
+        temp = float(np.mean(r - b))
+        return luma, temp
+
+    prev_luma, prev_temp = stats(prev_frame)
+    curr_luma, curr_temp = stats(curr_frame)
+    luma_diff = round(abs(curr_luma - prev_luma), 2)
+    temp_diff = round(abs(curr_temp - prev_temp), 2)
+    notes: list[str] = []
+    if luma_diff > max_luma_diff:
+        notes.append(f"exposure jump across cut: luma diff {luma_diff:.1f} > {max_luma_diff:.1f}")
+    if temp_diff > max_temp_diff:
+        notes.append(f"color temperature drift across cut: R-B diff {temp_diff:.1f} > {max_temp_diff:.1f}")
+    passed = not notes
+    return {
+        "passed": passed,
+        "luma_diff": luma_diff,
+        "temp_diff": temp_diff,
+        "correction": None if passed else "color_match",
+        "notes": notes,
+    }
+
+
 def grade(
-    report: ShotQualityReport, vision: VisionReview | None, *, require_seam: bool, seam_db: float
+    report: ShotQualityReport,
+    vision: VisionReview | None,
+    *,
+    require_seam: bool,
+    seam_db: float,
+    eyeline: dict | None = None,
+    color_check: dict | None = None,
 ) -> dict:
     """Do not compare an offline score with a vision score within one run."""
     seam = report.seam_psnr_db
@@ -158,6 +203,11 @@ def grade(
     if require_seam and (seam is None or seam < seam_db):
         ok = False
         reasons.append("opening frame does not meet the continuity threshold")
+    if eyeline and eyeline.get("status") == "mismatch":
+        ok = False
+        reasons.extend(eyeline.get("notes") or ["eyeline direction mismatch across cut"])
+    if color_check and not color_check.get("passed", True):
+        reasons.extend(color_check.get("notes") or ["color/exposure drift across cut"])
     if vision is None:
         # Technical ranking only. No inference about performance or identity.
         values = {
@@ -172,6 +222,10 @@ def grade(
         values["av"] = av
         weights = {**WEIGHTS, "costume": 15, "setting": 15}
         reasons.append(vision.reason)
+    if color_check:
+        penalty = min(100.0, color_check["luma_diff"] * 1.2 + color_check["temp_diff"] * 1.8)
+        values["color_continuity"] = round(max(0.0, 100.0 - penalty), 2)
+        weights["color_continuity"] = 10 if vision is not None else 1
     present = [k for k, v in values.items() if v is not None]
     total = sum(weights[k] * values[k] for k in present) / sum(weights[k] for k in present)
     return {"eligible": ok, "score": round(total, 2), "scores": values, "notes": reasons}
