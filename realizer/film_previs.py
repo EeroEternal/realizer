@@ -52,6 +52,17 @@ def render(job):
     out = Path(job["out"])
     scene.frame_set(1)
     bpy.ops.wm.save_as_mainfile(filepath=str(out / "stage.blend"))
+    poses = []
+    for f in range(1, scene.frame_end + 1):
+        scene.frame_set(f)
+        m = cam.matrix_world
+        poses.append(
+            {
+                "frame": f - 1,
+                "extrinsics_c2w": [[round(float(m[r][c]), 6) for c in range(4)] for r in range(4)],
+            }
+        )
+    (out / "blender_camera_poses.json").write_text(json.dumps({"fps": 24, "frames": poses}, indent=2))
     for frame, label in [(1, "start"), (scene.frame_end // 2, "middle"), (scene.frame_end, "end")]:
         scene.frame_set(frame)
         scene.render.filepath = str(out / f"{label}.png")

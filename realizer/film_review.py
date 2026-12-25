@@ -364,8 +364,9 @@ def optical_flow_flicker_check(
 
     issues: list[FrameIssue] = []
     stride_24 = max(1, round(24.0 / sample_fps))
+    warp_limit = max_warp_error if method == "farneback_flow" else max_warp_error * 2.5
     for i, (ld, we) in enumerate(zip(luma_diffs, warp_errors)):
-        if ld > max_luma_spike or we > max_warp_error:
+        if ld > max_luma_spike or we > warp_limit:
             sf = i * stride_24
             ef = (i + 1) * stride_24
             issues.append(

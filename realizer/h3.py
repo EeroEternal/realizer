@@ -164,6 +164,8 @@ def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, ob
         fallback_reasons.append(f"negative_prompt ignored by {provider}")
     if plan.prompt_schedule and not caps["supports_prompt_schedule"]:
         fallback_reasons.append(f"prompt_schedule ({len(plan.prompt_schedule)} segs) ignored by {provider}")
+    if plan.text_embed_scale is not None and abs(plan.text_embed_scale - 1.0) > 1e-4 and not caps["supports_text_embed_scale"]:
+        fallback_reasons.append(f"text_embed_scale={plan.text_embed_scale} ignored by {provider}")
 
     assets: list[dict[str, str]] = []
     if plan.first_frame:
@@ -754,6 +756,12 @@ class OmniClient:
             extra_params["negative_prompt"] = clamped.negative_prompt
         if clamped.prompt_schedule:
             extra_params["prompt_schedule"] = clamped.prompt_schedule
+        if clamped.text_embed_scale is not None:
+            extra_params["text_embed_scale"] = clamped.text_embed_scale
+        if clamped.prompt_blend_mode is not None:
+            extra_params["prompt_blend_mode"] = clamped.prompt_blend_mode
+        if clamped.prompt_base_weight is not None:
+            extra_params["prompt_base_weight"] = clamped.prompt_base_weight
 
         data: dict[str, str] = {
             "prompt": prompt,
@@ -832,6 +840,9 @@ class OmniClient:
                 "guidance_scale": clamped.guidance_scale,
                 "has_negative_prompt": bool(clamped.negative_prompt),
                 "prompt_schedule_segments": len(clamped.prompt_schedule),
+                "text_embed_scale": clamped.text_embed_scale,
+                "prompt_blend_mode": clamped.prompt_blend_mode,
+                "prompt_base_weight": clamped.prompt_base_weight,
             },
             effective_params={
                 "task": response.headers.get("X-Task-Mode", task_name),

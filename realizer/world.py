@@ -71,6 +71,9 @@ class ShotPlan(BaseModel):
     flow_shift: float | None = Field(default=None, ge=0.5, le=20.0)
     negative_prompt: str | None = None
     prompt_schedule: list[dict] = Field(default_factory=list)
+    text_embed_scale: float | None = Field(default=None, ge=0.1, le=3.0)
+    prompt_blend_mode: Literal["blend", "replace"] | None = None
+    prompt_base_weight: float | None = Field(default=None, ge=0.0, le=2.0)
     # Explicit opt-out of continuity: cut to a brand new scene instead of
     # continuing from the previous clip's last frame.
     hard_cut: bool = False

@@ -32,8 +32,8 @@ realizer-cast = "realizer.film_cast:main"
 realizer-performance = "realizer.film_performance:main"
 realizer-agent-film = "realizer.agent_film:main"
 
-[tool.setuptools]
-packages = ["realizer"]
+[tool.setuptools.packages.find]
+include = ["realizer*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
