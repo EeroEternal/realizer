@@ -326,6 +326,8 @@ def main() -> None:
         eff_cfg = guidance_scale if guidance_scale is not None else extra.get("guidance_scale")
         eff_neg = negative_prompt if negative_prompt else extra.get("negative_prompt")
         text_embed_scale = float(extra.get("text_embed_scale", 1.0))
+        blend_mode = str(extra.get("prompt_blend_mode", "replace"))
+        base_weight = float(extra.get("prompt_base_weight", 0.0))
         schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
 
         image = None
@@ -378,7 +380,14 @@ def main() -> None:
                 for seg in schedule:
                     seg.embed = _encode_prompt_tensor(seg.prompt)
             total_steps = int(num_inference_steps) + 1
-            proxy.control.reset(total_steps=total_steps, text_embed_scale=text_embed_scale, schedule=schedule)
+            proxy.control.reset(
+                total_steps=total_steps,
+                text_embed_scale=text_embed_scale,
+                schedule=schedule,
+                requested_steps=int(num_inference_steps),
+                blend_mode=blend_mode,
+                base_weight=base_weight,
+            )
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
             pipe_inputs = set(getattr(pipe, "input_names", []) or [])
@@ -391,14 +400,18 @@ def main() -> None:
                 "generator": generator,
                 "output_type": "np",
             }
+            applied_cfg = None
+            applied_neg = False
             if image is not None:
                 kwargs["image"] = image
             if last_image is not None and (not pipe_inputs or "last_image" in pipe_inputs):
                 kwargs["last_image"] = last_image
             if eff_cfg is not None and (not pipe_inputs or "guidance_scale" in pipe_inputs):
                 kwargs["guidance_scale"] = float(eff_cfg)
+                applied_cfg = float(eff_cfg)
             if eff_neg and (not pipe_inputs or "negative_prompt" in pipe_inputs):
                 kwargs["negative_prompt"] = str(eff_neg)
+                applied_neg = True
 
             def _run():
                 with torch.no_grad():
@@ -406,6 +419,16 @@ def main() -> None:
 
             out = await asyncio.to_thread(_run)
             t_pipe = time.perf_counter() - t_start
+
+            raw_ts = getattr(pipe.scheduler, "timesteps", None)
+            sched_ts = [round(float(t), 2) for t in raw_ts.tolist()] if raw_ts is not None else []
+            trace_payload = {
+                **proxy.control.trace_summary(),
+                "scheduler_timesteps": sched_ts,
+                "guidance_scale_requested": eff_cfg,
+                "guidance_scale_effective": applied_cfg,
+                "negative_prompt_applied": applied_neg,
+            }
 
             videos = out.videos[0] if hasattr(out, "videos") else out[0]
             if videos.dtype != np.uint8:
@@ -422,12 +445,15 @@ def main() -> None:
 
         headers = {
             "X-Engine": "fast_h3_standalone",
+            "X-Model": Path(MODEL_ROOT).name,
+            "X-LoRA": Path(LORA_PATH).name if LORA_PATH else "none",
             "X-E2E-Seconds": f"{t_e2e:.3f}",
             "X-Diffuse-Seconds": f"{proxy.diffuse_time_s:.3f}",
             "X-VAE-Seconds": f"{vae_proxy.decode_time_s:.3f}",
             "X-Other-Seconds": f"{t_pipe - proxy.diffuse_time_s:.3f}",
             "X-Text-Embed-Scale": f"{text_embed_scale:.3f}",
             "X-Prompt-Schedule-Segments": str(len(schedule)),
+            "X-Denoise-Trace": json.dumps(trace_payload, separators=(",", ":")),
         }
         return Response(content=mp4_bytes, media_type="video/mp4", headers=headers)
 

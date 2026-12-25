@@ -60,3 +60,43 @@ def test_diffusion_control_state_steps_and_blends():
     # Step 2 -> progress 1.0 -> only seg 1 (value 6.0)
     h2, s2 = ctrl.resolve_encoder_hidden_states(base)
     assert s2 == 1.25 and torch.allclose(h2, torch.full((1, 4, 8), 6.0))
+
+    summary = ctrl.trace_summary()
+    assert summary["transformer_calls"] == 3
+    assert summary["overlap_count"] == 1
+    assert summary["fallback_count"] == 0
+
+
+def test_diffusion_control_state_fallback_and_progressive_blend():
+    segs = parse_prompt_schedule(
+        [
+            {"start": 0.5, "end": 1.0, "prompt": "late texture", "weight": 1.0},
+        ]
+    )
+    segs[0].embed = torch.full((1, 6, 8), 4.0)  # intentionally longer than base_len=4
+
+    ctrl = DiffusionControlState()
+    ctrl.reset(
+        total_steps=3,
+        text_embed_scale=1.0,
+        schedule=segs,
+        requested_steps=2,
+        blend_mode="blend",
+        base_weight=1.0,
+    )
+    base = torch.full((1, 4, 8), 2.0)
+
+    # Step 0 (progress 0.0): outside window -> fallback to base with no_active_segment
+    h0, _ = ctrl.resolve_encoder_hidden_states(base)
+    assert torch.allclose(h0, base)
+
+    # Step 1 (progress 0.5): blends base (2.0 * 1.0) + truncated seg0 (4.0 * 1.0) = 3.0
+    h1, _ = ctrl.resolve_encoder_hidden_states(base)
+    assert torch.allclose(h1, torch.full((1, 4, 8), 3.0))
+
+    summary = ctrl.trace_summary()
+    assert summary["requested_steps"] == 2 and summary["effective_steps"] == 3
+    assert summary["fallback_count"] == 1
+    assert summary["steps"][0]["fallback_reason"] == "no_active_segment"
+    assert summary["steps"][1]["alignments"][0] == {"segment": 0, "src_len": 6, "target_len": 4}
+

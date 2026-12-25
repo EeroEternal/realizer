@@ -28,6 +28,7 @@ field names and the ratio rule differ. See ``build_sand_payload``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 import time
@@ -59,6 +60,154 @@ MAX_TEXT_CHARS = 7000
 MAX_REFERENCE_IMAGES = 9
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_AUDIOS = 3
+
+# Declarative backend capability matrix (Issue #11): every condition is checked
+# before dispatch so unsupported assets are never silently dropped.
+BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
+    "h3": {
+        "modes": ("t2v", "i2v", "r2v"),
+        "max_reference_images": MAX_REFERENCE_IMAGES,
+        "max_reference_videos": MAX_REFERENCE_VIDEOS,
+        "max_reference_audios": MAX_REFERENCE_AUDIOS,
+        "supports_last_frame": True,
+        "supports_guidance_scale": False,
+        "supports_negative_prompt": False,
+        "supports_prompt_schedule": False,
+        "supports_text_embed_scale": False,
+        "mutually_exclusive_frames_and_refs": True,
+    },
+    "sand": {
+        "modes": ("t2v", "i2v", "r2v"),
+        "max_reference_images": MAX_REFERENCE_IMAGES,
+        "max_reference_videos": MAX_REFERENCE_VIDEOS,
+        "max_reference_audios": MAX_REFERENCE_AUDIOS,
+        "supports_last_frame": True,
+        "supports_guidance_scale": False,
+        "supports_negative_prompt": False,
+        "supports_prompt_schedule": False,
+        "supports_text_embed_scale": False,
+        "mutually_exclusive_frames_and_refs": True,
+    },
+    "omni": {
+        "modes": ("t2v", "i2v"),
+        "max_reference_images": 0,
+        "max_reference_videos": 0,
+        "max_reference_audios": 0,
+        "supports_last_frame": True,
+        "supports_guidance_scale": True,
+        "supports_negative_prompt": True,
+        "supports_prompt_schedule": True,
+        "supports_text_embed_scale": True,
+        "mutually_exclusive_frames_and_refs": True,
+    },
+    "mock": {
+        "modes": ("t2v", "i2v", "r2v"),
+        "max_reference_images": MAX_REFERENCE_IMAGES,
+        "max_reference_videos": MAX_REFERENCE_VIDEOS,
+        "max_reference_audios": MAX_REFERENCE_AUDIOS,
+        "supports_last_frame": True,
+        "supports_guidance_scale": True,
+        "supports_negative_prompt": True,
+        "supports_prompt_schedule": True,
+        "supports_text_embed_scale": True,
+        "mutually_exclusive_frames_and_refs": True,
+    },
+}
+
+
+def _asset_id(value: str) -> str:
+    """Return a non-secret, deterministic asset identifier (never logs raw keys or full URLs)."""
+    digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:12]
+    name = Path(value).name if not value.startswith(("http://", "https://", "data:")) else "uri"
+    return f"{name}#{digest}"
+
+
+def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, object]:
+    """Check ShotPlan against backend capabilities; reject unsupported assets explicitly."""
+    caps = BACKEND_CAPABILITIES.get(provider)
+    if caps is None:
+        raise H3Error(f"unknown backend provider: {provider}")
+
+    has_frames = bool(plan.first_frame or plan.last_frame)
+    has_refs = bool(plan.reference_images or plan.reference_videos or plan.reference_audios)
+    if caps["mutually_exclusive_frames_and_refs"] and has_frames and has_refs:
+        raise H3Error(
+            f"{provider}: first/last frame roles cannot be combined with reference roles"
+        )
+    if plan.mode not in caps["modes"]:
+        raise H3Error(
+            f"{provider} backend does not support mode={plan.mode!r} "
+            f"(supported: {list(caps['modes'])}); route to a Ref2VA-capable backend or supply first_frame"
+        )
+    if len(plan.reference_images) > int(caps["max_reference_images"]):
+        raise H3Error(
+            f"{provider} backend supports at most {caps['max_reference_images']} reference_images, "
+            f"got {len(plan.reference_images)} (refusing to silently drop references)"
+        )
+    if len(plan.reference_videos) > int(caps["max_reference_videos"]):
+        raise H3Error(
+            f"{provider} backend supports at most {caps['max_reference_videos']} reference_videos, "
+            f"got {len(plan.reference_videos)}"
+        )
+    if len(plan.reference_audios) > int(caps["max_reference_audios"]):
+        raise H3Error(
+            f"{provider} backend supports at most {caps['max_reference_audios']} reference_audios, "
+            f"got {len(plan.reference_audios)}"
+        )
+    if plan.last_frame and not caps["supports_last_frame"]:
+        raise H3Error(f"{provider} backend does not support last_frame")
+
+    fallback_reasons: list[str] = []
+    if plan.guidance_scale is not None and not caps["supports_guidance_scale"]:
+        fallback_reasons.append(f"guidance_scale={plan.guidance_scale} ignored by {provider}")
+    if plan.negative_prompt and not caps["supports_negative_prompt"]:
+        fallback_reasons.append(f"negative_prompt ignored by {provider}")
+    if plan.prompt_schedule and not caps["supports_prompt_schedule"]:
+        fallback_reasons.append(f"prompt_schedule ({len(plan.prompt_schedule)} segs) ignored by {provider}")
+
+    assets: list[dict[str, str]] = []
+    if plan.first_frame:
+        assets.append({"role": "first_frame", "asset_id": _asset_id(plan.first_frame)})
+    if plan.last_frame:
+        assets.append({"role": "last_frame", "asset_id": _asset_id(plan.last_frame)})
+    for ref in plan.reference_images:
+        assets.append({"role": "reference_image", "asset_id": _asset_id(ref)})
+    for ref in plan.reference_videos:
+        assets.append({"role": "reference_video", "asset_id": _asset_id(ref)})
+    for ref in plan.reference_audios:
+        assets.append({"role": "reference_audio", "asset_id": _asset_id(ref)})
+
+    return {
+        "provider": provider,
+        "capabilities": caps,
+        "assets": assets,
+        "fallback_reasons": fallback_reasons,
+    }
+
+
+def build_execution_audit(
+    plan: ShotPlan,
+    provider: str,
+    *,
+    model: str,
+    seed: int | None = None,
+    requested_params: dict[str, object] | None = None,
+    effective_params: dict[str, object] | None = None,
+    denoise_trace: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a sanitized, credential-free execution audit record for one generation."""
+    check = validate_against_capabilities(plan, provider)
+    return {
+        "provider": provider,
+        "model": model,
+        "mode": plan.mode,
+        "seed": seed,
+        "assets": check["assets"],
+        "requested_params": dict(requested_params or {}),
+        "effective_params": dict(effective_params or {}),
+        "fallback_reasons": check["fallback_reasons"],
+        "denoise_trace": denoise_trace,
+    }
 
 # --- Sand AI (Ark-compatible) ---------------------------------------------
 # Verified against the live API on 2026-12-11: 1080p, 16:9, text-to-video and
@@ -107,6 +256,7 @@ class TaskInfo:
     usage: dict | None = None
     resolution: str | None = None
     duration: int | None = None
+    audit: dict | None = None
 
     @property
     def done(self) -> bool:
@@ -579,6 +729,7 @@ class OmniClient:
 
     async def create(self, plan: ShotPlan, *, seed: int | None = None) -> str:
         clamped = clamp_plan(plan, self.settings)
+        validate_against_capabilities(clamped, "omni")
         prompt = (clamped.prompt or "").strip()
         if not prompt:
             raise H3Error("prompt must not be empty")
@@ -586,7 +737,7 @@ class OmniClient:
             clamped.resolution, plan.ratio if plan.ratio != "adaptive" else self.settings.h3_ratio
         )
         duration = float(clamped.duration or self.settings.h3_duration)
-        task_name = "fl2va" if clamped.first_frame else "t2va"
+        task_name = "fl2va" if (clamped.first_frame or clamped.last_frame) else "t2va"
 
         extra_params: dict[str, object] = {
             "task": task_name,
@@ -649,6 +800,38 @@ class OmniClient:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(response.content)
 
+        raw_trace = response.headers.get("X-Denoise-Trace")
+        denoise_trace = None
+        if raw_trace:
+            try:
+                denoise_trace = json.loads(raw_trace)
+            except ValueError:
+                denoise_trace = {"raw": raw_trace[:400]}
+
+        audit = build_execution_audit(
+            clamped,
+            "omni",
+            model=response.headers.get("X-Model", "MiniMax-H3-FastH3"),
+            seed=seed,
+            requested_params={
+                "width": width,
+                "height": height,
+                "duration": duration,
+                "num_inference_steps": clamped.num_inference_steps or self.settings.omni_steps,
+                "flow_shift": clamped.flow_shift if clamped.flow_shift is not None else self.settings.omni_flow_shift,
+                "guidance_scale": clamped.guidance_scale,
+                "has_negative_prompt": bool(clamped.negative_prompt),
+                "prompt_schedule_segments": len(clamped.prompt_schedule),
+            },
+            effective_params={
+                "task": task_name,
+                "e2e_seconds": response.headers.get("X-E2E-Seconds"),
+                "text_embed_scale": response.headers.get("X-Text-Embed-Scale"),
+                "lora": response.headers.get("X-LoRA"),
+            },
+            denoise_trace=denoise_trace,
+        )
+
         self._tasks[task_id] = TaskInfo(
             id=task_id,
             status="succeeded",
@@ -656,10 +839,11 @@ class OmniClient:
             usage={
                 "output_seconds": int(duration),
                 "input_seconds": 0,
-                "input_image_count": 1 if clamped.first_frame else 0,
+                "input_image_count": int(bool(clamped.first_frame)) + int(bool(clamped.last_frame)),
             },
             resolution=clamped.resolution,
             duration=int(duration),
+            audit=audit,
         )
         return task_id
 
