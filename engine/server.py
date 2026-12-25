@@ -22,7 +22,12 @@ from fastapi.responses import Response
 from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration
 
-from fast_dit import FastH3Transformer, fuse_minimax_h3_lora
+from fast_dit import (
+    DiffusionControlState,
+    FastH3Transformer,
+    fuse_minimax_h3_lora,
+    parse_prompt_schedule,
+)
 
 MODEL_ROOT = os.environ.get("H3_MODEL_ROOT", "/models/MiniMax-H3")
 LORA_PATH = os.environ.get(
@@ -37,8 +42,9 @@ COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
 def parallel_vae_decode(local_vae: AutoencoderKLMiniMaxH3, latents: torch.Tensor, rank: int, world_size: int) -> torch.Tensor | None:
     """Decode (1, C, T, H, W) latents in parallel across 8 GPUs using a 2x4 spatial grid with overlap."""
     if world_size != 8:
-        out = local_vae.decode(latents, return_dict=False)[0]
-        return out if rank == 0 else None
+        if rank != 0:
+            return None
+        return local_vae.decode(latents, return_dict=False)[0]
 
     _, _, _, H, W = latents.shape
     cols = 4
@@ -115,6 +121,7 @@ class DistributedDiTProxy(torch.nn.Module):
         self.dtype = local_model.dtype
         self.device = local_model.device
         self.diffuse_time_s = 0.0
+        self.control = DiffusionControlState()
 
     def forward(
         self,
@@ -131,6 +138,11 @@ class DistributedDiTProxy(torch.nn.Module):
         attention_kwargs: dict[str, Any] | None = None,
         return_dict: bool = True,
     ):
+        encoder_hidden_states, text_scale = self.control.resolve_encoder_hidden_states(encoder_hidden_states)
+        eff_attn_kwargs = dict(attention_kwargs or {})
+        if abs(text_scale - 1.0) > 1e-4:
+            eff_attn_kwargs["text_embed_scale"] = text_scale
+
         if self.world_size > 1:
             tensors = [
                 hidden_states,
@@ -145,7 +157,7 @@ class DistributedDiTProxy(torch.nn.Module):
                 text_indices,
             ]
             meta = [(list(t.shape), str(t.dtype).replace("torch.", "")) for t in tensors]
-            dist.broadcast_object_list([("STEP", meta, return_dict)], src=0)
+            dist.broadcast_object_list([("STEP", meta, return_dict, text_scale)], src=0)
             for t in tensors:
                 dist.broadcast(t.contiguous(), src=0)
 
@@ -162,7 +174,7 @@ class DistributedDiTProxy(torch.nn.Module):
             video_indices=video_indices,
             audio_indices=audio_indices,
             text_indices=text_indices,
-            attention_kwargs=attention_kwargs,
+            attention_kwargs=eff_attn_kwargs or None,
             return_dict=return_dict,
         )
         torch.cuda.synchronize()
@@ -214,15 +226,16 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
             dist.broadcast(lat, src=0)
             parallel_vae_decode(local_vae, lat, rank, world_size)
             continue
-        _, meta, return_dict = msg
+        _, meta, return_dict, text_scale = msg
         tensors = []
         for shape, dtype_str in meta:
             dt = getattr(torch, dtype_str)
             t = torch.empty(shape, dtype=dt, device=device)
             dist.broadcast(t, src=0)
             tensors.append(t)
+        attn_kw = {"text_embed_scale": text_scale} if abs(float(text_scale) - 1.0) > 1e-4 else None
         with torch.no_grad():
-            local_model(*tensors, return_dict=return_dict)
+            local_model(*tensors, attention_kwargs=attn_kw, return_dict=return_dict)
 
 
 def main() -> None:
@@ -298,8 +311,11 @@ def main() -> None:
         num_inference_steps: int = Form(4),
         flow_shift: float = Form(6.0),
         seed: int = Form(1101),
+        guidance_scale: float | None = Form(None),
+        negative_prompt: str | None = Form(None),
         extra_params: str = Form("{}"),
         input_reference: UploadFile | None = File(None),
+        last_reference: UploadFile | None = File(None),
     ):
         try:
             extra = json.loads(extra_params) if extra_params else {}
@@ -307,11 +323,37 @@ def main() -> None:
             extra = {}
         duration = float(extra.get("duration", 5.0))
         num_frames = int(round(duration * fps))
+        eff_cfg = guidance_scale if guidance_scale is not None else extra.get("guidance_scale")
+        eff_neg = negative_prompt if negative_prompt else extra.get("negative_prompt")
+        text_embed_scale = float(extra.get("text_embed_scale", 1.0))
+        schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
 
         image = None
         if input_reference is not None:
             raw_bytes = await input_reference.read()
             image = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        last_image = None
+        if last_reference is not None:
+            raw_last = await last_reference.read()
+            last_image = Image.open(io.BytesIO(raw_last)).convert("RGB")
+
+        def _encode_prompt_tensor(text: str) -> torch.Tensor | None:
+            try:
+                tok = pipe.tokenizer(
+                    text,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=512,
+                )
+                first_dev = next(pipe.text_encoder.parameters()).device
+                tok = {k: v.to(first_dev) for k, v in tok.items()}
+                with torch.no_grad():
+                    out_te = pipe.text_encoder(**tok, output_hidden_states=True)
+                    hs = out_te.hidden_states[-1] if getattr(out_te, "hidden_states", None) else out_te[0]
+                return hs.to(device=device, dtype=torch.bfloat16)
+            except Exception:
+                return None
 
         async with infer_lock:
             t_start = time.perf_counter()
@@ -321,19 +363,39 @@ def main() -> None:
                 pipe.update_components(
                     scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=float(flow_shift))
                 )
+            audio_shift = extra.get("audio_flow_shift")
+            if audio_shift is not None and hasattr(pipe, "audio_scheduler") and pipe.audio_scheduler is not None:
+                if abs(float(pipe.audio_scheduler.config.shift) - float(audio_shift)) > 1e-4:
+                    pipe.update_components(
+                        audio_scheduler=pipe.audio_scheduler.__class__.from_config(
+                            pipe.audio_scheduler.config, shift=float(audio_shift)
+                        )
+                    )
+            if schedule:
+                for seg in schedule:
+                    seg.embed = _encode_prompt_tensor(seg.prompt)
+            total_steps = int(num_inference_steps) + 1
+            proxy.control.reset(total_steps=total_steps, text_embed_scale=text_embed_scale, schedule=schedule)
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
+            pipe_inputs = set(getattr(pipe, "input_names", []) or [])
             kwargs: dict[str, Any] = {
                 "prompt": prompt,
                 "height": int(height),
                 "width": int(width),
                 "num_frames": num_frames,
-                "num_inference_steps": int(num_inference_steps) + 1,
+                "num_inference_steps": total_steps,
                 "generator": generator,
                 "output_type": "np",
             }
             if image is not None:
                 kwargs["image"] = image
+            if last_image is not None and (not pipe_inputs or "last_image" in pipe_inputs):
+                kwargs["last_image"] = last_image
+            if eff_cfg is not None and (not pipe_inputs or "guidance_scale" in pipe_inputs):
+                kwargs["guidance_scale"] = float(eff_cfg)
+            if eff_neg and (not pipe_inputs or "negative_prompt" in pipe_inputs):
+                kwargs["negative_prompt"] = str(eff_neg)
 
             def _run():
                 with torch.no_grad():
@@ -361,6 +423,8 @@ def main() -> None:
             "X-Diffuse-Seconds": f"{proxy.diffuse_time_s:.3f}",
             "X-VAE-Seconds": f"{vae_proxy.decode_time_s:.3f}",
             "X-Other-Seconds": f"{t_pipe - proxy.diffuse_time_s:.3f}",
+            "X-Text-Embed-Scale": f"{text_embed_scale:.3f}",
+            "X-Prompt-Schedule-Segments": str(len(schedule)),
         }
         return Response(content=mp4_bytes, media_type="video/mp4", headers=headers)
 

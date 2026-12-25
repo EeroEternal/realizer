@@ -618,16 +618,24 @@ class OmniClient:
             data["negative_prompt"] = clamped.negative_prompt
         if seed is not None:
             data["seed"] = str(seed)
-        files = None
+        files: dict[str, tuple[str, bytes, str]] = {}
         if clamped.first_frame:
             frame_path = Path(clamped.first_frame)
             if not frame_path.exists():
                 raise H3Error(f"first_frame file not found: {frame_path}")
             mime = "image/jpeg" if frame_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-            files = {"input_reference": (frame_path.name, frame_path.read_bytes(), mime)}
+            files["input_reference"] = (frame_path.name, frame_path.read_bytes(), mime)
+        if clamped.last_frame:
+            last_path = Path(clamped.last_frame)
+            if not last_path.exists():
+                raise H3Error(f"last_frame file not found: {last_path}")
+            mime = "image/jpeg" if last_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+            files["last_reference"] = (last_path.name, last_path.read_bytes(), mime)
 
         try:
-            response = await self._client.post(self._url("/v1/videos/sync"), data=data, files=files)
+            response = await self._client.post(
+                self._url("/v1/videos/sync"), data=data, files=files or None
+            )
         except httpx.HTTPError as exc:
             raise H3Error(f"omni request failed: {exc}", uncertain=True) from exc
         if response.status_code >= 400:
