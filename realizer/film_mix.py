@@ -23,9 +23,16 @@ def _mix(project, picks, out, temp):
     cmd = [ffmpeg_path(), "-nostdin", "-v", "error", "-y", "-filter_complex_threads", "4"]
     fx, tracks, cuts = [], list(project.tracks), []
     sound = None
-    if project.sound.music != "off" or any(
-        s.dialogue or s.acoustics.ambience != "off" or s.acoustics.effect != "off"
-        for s in project.shots
+    if (
+        project.sound.music != "off"
+        or any(
+            s.dialogue or s.acoustics.ambience != "off" or s.acoustics.effect != "off"
+            for s in project.shots
+        )
+        or any(
+            sc.room_tone != "off" or sc.reverb != "off"
+            for sc in project.scenes.values()
+        )
     ):
         from .film_sound import soundtrack
         extra, sound = soundtrack(project, picks, out.parent, temp)
@@ -40,7 +47,12 @@ def _mix(project, picks, out, temp):
         frames += count
         duration = count / 24
         original_db = project.sound.original_db if shot.dialogue else shot.original_db
-        cuts.append({"start_frame": frames - count, "frames": count, "original_db": original_db})
+        cut_info = {"start_frame": frames - count, "frames": count, "original_db": original_db}
+        if shot.audio_lead_s:
+            cut_info["audio_lead_s"] = shot.audio_lead_s
+        if shot.target_duration is not None:
+            cut_info["target_duration"] = shot.target_duration
+        cuts.append(cut_info)
         if shot.scene:
             cuts[-1]["scene"] = shot.scene
             if not chapters or chapters[-1]["scene"] != shot.scene:
@@ -84,8 +96,30 @@ def _mix(project, picks, out, temp):
                         start_s=start + role.delay_s,
                     )
                 )
-    inputs = "".join(f"[v{i}][a{i}]" for i in range(len(picks)))
-    fx.append(f"{inputs}concat=n={len(picks)}:v=1:a=1[picture][original]")
+    has_jl_cut = any(i > 0 and s.audio_lead_s != 0.0 for i, s in enumerate(project.shots))
+    if has_jl_cut:
+        v_inputs = "".join(f"[v{i}]" for i in range(len(picks)))
+        fx.append(f"{v_inputs}concat=n={len(picks)}:v=1:a=0[picture]")
+        staggered = []
+        for i, (shot, cut) in enumerate(zip(project.shots, cuts)):
+            lead = shot.audio_lead_s if i > 0 else 0.0
+            start_s = max(0.0, cut["start_frame"] / 24 + lead)
+            dur_s = cut["frames"] / 24
+            fade_d = min(0.06, dur_s / 4)
+            delay_samples = round(start_s * 48000)
+            fx.append(
+                f"[a{i}]afade=t=in:d={fade_d:.4f},"
+                f"afade=t=out:st={max(0.0, dur_s - fade_d):.4f}:d={fade_d:.4f},"
+                f"adelay={delay_samples}S:all=1[ajl{i}]"
+            )
+            staggered.append(f"[ajl{i}]")
+        fx.append(
+            "".join(staggered)
+            + f"amix=inputs={len(staggered)}:normalize=0,apad,atrim=end_sample={frames * 2000}[original]"
+        )
+    else:
+        inputs = "".join(f"[v{i}][a{i}]" for i in range(len(picks)))
+        fx.append(f"{inputs}concat=n={len(picks)}:v=1:a=1[picture][original]")
     picture = "[picture]"
     look = project.color_grade
     if look:
@@ -97,6 +131,10 @@ def _mix(project, picks, out, temp):
         if look.split_tone:
             t = look.split_tone
             filters.append(f"colorbalance=rs={-t}:bs={t}:rh={t}:bh={-t}:pl=1")
+        if look.film_grain > 0:
+            filters.append(f"noise=alls={look.film_grain:g}:allf=t+u")
+        if look.halation > 0:
+            filters.append(f"vignette=angle=PI/{max(4.0, 9.0 - look.halation * 3.0):.2f}")
         if filters:
             fx.append(picture + ",".join(filters) + "[graded]")
             picture = "[graded]"

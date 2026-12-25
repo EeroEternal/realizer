@@ -126,14 +126,24 @@ class ColorGrade(Spec):
     saturation: float = Field(default=1, ge=0, le=2)
     gamma: float = Field(default=1, ge=0.5, le=2)
     split_tone: float = Field(default=0, ge=-0.3, le=0.3)
+    film_grain: float = Field(default=0, ge=0, le=20)
+    halation: float = Field(default=0, ge=0, le=1)
 
 
 Text = Annotated[str, Field(min_length=1)]
 
 
+RoomTone = Literal["off", "room", "rain", "wind", "street", "cabin"]
+ReverbSpace = Literal["off", "small_room", "hall", "street"]
+AxisSide = Literal["left", "right", "center"]
+GazeDirection = Literal["left", "right", "camera", "down", "up"]
+
+
 class Scene(Spec):
     title: Text
     setting: Text
+    room_tone: RoomTone = "off"
+    reverb: ReverbSpace = "off"
 
 
 class Story(Spec):
@@ -194,6 +204,7 @@ class Sound(Spec):
     voices: dict[Text, Annotated[int, Field(ge=0, le=173)]] = Field(default_factory=dict)
     music: Literal["off", "warm", "mystery", "bright"] = "off"
     music_db: float = Field(default=-16, ge=-45, le=0)
+    room_tone_db: float = Field(default=-24, ge=-48, le=-6)
     original_db: float | None = Field(default=-18, ge=-60, le=0)
 
 
@@ -205,6 +216,11 @@ class Shot(Spec):
     requires: Story = Field(default_factory=Story)
     updates: Story = Field(default_factory=Story)
     lighting: str | None = Field(default=None, min_length=1)
+    subtext: str = ""
+    axis_side: AxisSide | None = None
+    gaze: GazeDirection | None = None
+    target_duration: float | None = Field(default=None, ge=0.8, le=15)
+    audio_lead_s: float = Field(default=0.0, ge=-2.5, le=2.5)
     max_luma_jump: float | None = Field(default=None, ge=0, le=255)
     min_identity: float | None = Field(default=None, ge=0, le=100)
     prompt: str = Field(min_length=1)
@@ -355,6 +371,15 @@ class Project(Spec):
                     parts.append(f"Relationship context: {person} toward {other}: {value}")
         if shot.lighting:
             parts.append(f"Lighting: {shot.lighting}")
+        if shot.subtext:
+            parts.append(f"Subtext (show through physical behavior, not literal labels): {shot.subtext}")
+        if shot.axis_side or shot.gaze:
+            spatial = []
+            if shot.axis_side:
+                spatial.append(f"subject positioned on screen {shot.axis_side} (preserve 180-degree axis)")
+            if shot.gaze:
+                spatial.append(f"eyeline directed {shot.gaze}")
+            parts.append("Spatial blocking: " + "; ".join(spatial) + ".")
         for name in shot.cast:
             actor = self.actors[name]
             parts.append(f"{name}: {actor.appearance}. {actor.costume}")

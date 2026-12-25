@@ -22,14 +22,18 @@ class Finish(Spec):
     titles: bool = True
     credits: str = Field(default="REALIZER", max_length=80)
     subtitles: bool = True
+    smart_trim: bool = False
+    trim_head_frames: int = Field(default=6, ge=0, le=24)
+    trim_tail_frames: int = Field(default=6, ge=0, le=24)
+    j_l_cut_s: float = Field(default=0.0, ge=-1.5, le=1.5)
+    film_grain: float = Field(default=0.0, ge=0.0, le=20.0)
+    halation: bool = False
 
 
 def plan(report, settings):
     timeline = report["timeline"]
     rate = {"original": 1, "calm": 0.94, "brisk": 1.12}[settings.pace]
-    total = round(timeline["frames"] / rate)
-    scale = total / timeline["frames"]
-    shots = []
+    raw_shots = []
     previous = None
     for i, (cut, shot, record) in enumerate(
         zip(timeline["cuts"], report["project"]["shots"], report["shots"], strict=True)
@@ -40,21 +44,81 @@ def plan(report, settings):
         zoom = (1.06 if size == "close" else 1.13) if closer else 1
         previous = None if closer else size
         take = next(t for t in record["takes"] if t["name"] == record["selected"])
-        start = cut["start_frame"]
-        shots.append(
+        src_start = cut["start_frame"]
+        src_frames = cut["frames"]
+        src_end = src_start + src_frames
+        if settings.smart_trim and src_frames > 24:
+            max_trim = max(0, src_frames - 18)
+            head = min(settings.trim_head_frames, max_trim // 2)
+            tail = min(settings.trim_tail_frames, max_trim - head)
+            trim_start = src_start + head
+            trim_end = src_end - tail
+            target_dur = shot.get("target_duration")
+            if target_dur is not None:
+                desired = max(18, round(float(target_dur) * 24))
+                if desired < (trim_end - trim_start):
+                    trim_end = trim_start + desired
+        else:
+            trim_start, trim_end = src_start, src_end
+        lead = shot.get("audio_lead_s")
+        if lead is None or lead == 0:
+            lead = settings.j_l_cut_s if i > 0 else 0.0
+        raw_shots.append(
             {
                 "shot": i + 1,
                 "take": record["selected"],
                 "score": take.get("score"),
-                "start": round(start * scale),
-                "end": round((start + cut["frames"]) * scale),
+                "source_start": trim_start,
+                "source_end": trim_end,
+                "orig_start": src_start,
+                "orig_end": src_end,
+                "audio_lead_s": round(float(lead), 3) if i > 0 else 0.0,
                 "zoom": zoom,
                 "size": size,
             }
         )
+
+    trimmed_total = sum(s["source_end"] - s["source_start"] for s in raw_shots)
+    total = max(1, round(trimmed_total / rate))
+    scale = total / trimmed_total
+    shots = []
+    cursor = 0
+    for s in raw_shots:
+        seg_len = s["source_end"] - s["source_start"]
+        start = round(cursor * scale)
+        end = round((cursor + seg_len) * scale)
+        cursor += seg_len
+        entry = {
+            "shot": s["shot"],
+            "take": s["take"],
+            "score": s["score"],
+            "start": start,
+            "end": end,
+            "zoom": s["zoom"],
+            "size": s["size"],
+        }
+        if settings.smart_trim or s["audio_lead_s"] != 0.0:
+            entry["source_start"] = s["source_start"]
+            entry["source_end"] = s["source_end"]
+            entry["audio_lead_s"] = s["audio_lead_s"]
+        shots.append(entry)
+
     lines = []
     for cue in (timeline.get("sound") or {}).get("lines", []):
-        lines.append({**cue, "start": cue["start"] * scale, "end": cue["end"] * scale})
+        if settings.smart_trim:
+            cue_frame = cue["start"] * 24
+            mapped_start = cue["start"] * scale
+            mapped_end = cue["end"] * scale
+            for raw, out_s in zip(raw_shots, shots, strict=True):
+                if raw["orig_start"] <= cue_frame < raw["orig_end"]:
+                    offset_in_trimmed = max(0.0, cue_frame - raw["source_start"])
+                    dur_s = (cue["end"] - cue["start"]) * scale
+                    mapped_start = (out_s["start"] + offset_in_trimmed * scale) / 24
+                    mapped_end = min(out_s["end"] / 24, mapped_start + dur_s)
+                    break
+            lines.append({**cue, "start": mapped_start, "end": max(mapped_start, mapped_end)})
+        else:
+            lines.append({**cue, "start": cue["start"] * scale, "end": cue["end"] * scale})
     return {
         "frames": total,
         "fps": 24,
@@ -191,6 +255,10 @@ def finish(source, output, report, settings):
                 "mono": "hue=s=0,eq=contrast=1.08",
             }[settings.grade]
         )
+    if settings.film_grain > 0:
+        vf.append(f"noise=alls={settings.film_grain:g}:allf=t+u")
+    if settings.halation:
+        vf.append("vignette=angle=PI/7,eq=gamma=1.02")
     if settings.transition != "cut":
         color = settings.transition
         for shot in edit["shots"][1:]:
@@ -203,7 +271,16 @@ def finish(source, output, report, settings):
         vf += ["fade=in:s=0:n=9", f"fade=out:s={total - 14}:n=13"]
     if settings.titles or (settings.subtitles and edit["lines"]):
         vf.append("ass=titles.ass")
-    af = [] if original == total else [f"atempo={original / total:.9f}"]
+
+    use_segmented = settings.smart_trim or any(
+        s.get("audio_lead_s", 0.0) != 0.0 for s in edit["shots"]
+    )
+    trimmed_frames = sum(
+        (s.get("source_end", s["end"]) - s.get("source_start", s["start"]))
+        for s in edit["shots"]
+    ) if use_segmented else original
+
+    af = [] if trimmed_frames == total else [f"atempo={trimmed_frames / total:.9f}"]
     af += ["aresample=48000", "apad", f"atrim=end_sample={total * 2000}"]
     if settings.titles:
         af += [
@@ -211,44 +288,130 @@ def finish(source, output, report, settings):
             f"afade=t=out:st={max(0, total / 24 - 0.45)}:d=0.45",
         ]
     path = output / "film.mp4"
-    cmd = [
-        ffmpeg_path(),
-        "-nostdin",
-        "-v",
-        "error",
-        "-y",
-        "-filter_threads",
-        "4",
-        "-i",
-        str(source.resolve()),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-map_chapters",
-        "-1",
-        "-vf",
-        ",".join(vf) or "null",
-        "-af",
-        ",".join(af),
-        "-c:v",
-        "libx264",
-        "-threads",
-        "6",
-        "-preset",
-        "fast",
-        "-crf",
-        "17",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "224k",
-        "-movflags",
-        "+faststart",
-        path.name,
-    ]
+    if use_segmented:
+        # Rebuild trimmed video & J/L-cut staggered audio in a single filter_complex graph.
+        fc = []
+        v_labels, a_labels = [], []
+        out_cursor = 0
+        for idx, s in enumerate(edit["shots"]):
+            ss = s.get("source_start", s["start"])
+            se = s.get("source_end", s["end"])
+            seg_len = max(1, se - ss)
+            lead = float(s.get("audio_lead_s", 0.0))
+            fc.append(
+                f"[0:v]trim=start_frame={ss}:end_frame={se},setpts=PTS-STARTPTS[sv{idx}]"
+            )
+            v_labels.append(f"[sv{idx}]")
+            a_start_s = max(0.0, ss / 24 + (lead if lead < 0 else 0.0))
+            a_end_s = min(original / 24, se / 24 + (lead if lead > 0 else 0.0))
+            if a_end_s <= a_start_s:
+                a_start_s, a_end_s = ss / 24, se / 24
+            place_s = max(0.0, out_cursor / 24 + (lead if lead < 0 else 0.0))
+            seg_dur_s = a_end_s - a_start_s
+            fade_d = min(0.06, seg_dur_s / 4)
+            delay_samples = round(place_s * 48000)
+            fc.append(
+                f"[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f"atrim=start={a_start_s:.6f}:end={a_end_s:.6f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:d={fade_d:.4f},afade=t=out:st={max(0.0, seg_dur_s - fade_d):.4f}:d={fade_d:.4f},"
+                f"adelay={delay_samples}S:all=1[sa{idx}]"
+            )
+            a_labels.append(f"[sa{idx}]")
+            out_cursor += seg_len
+        fc.append(f"{''.join(v_labels)}concat=n={len(v_labels)}:v=1:a=0[vcat]")
+        fc.append(
+            f"{''.join(a_labels)}amix=inputs={len(a_labels)}:normalize=0,apad,"
+            f"atrim=end_sample={trimmed_frames * 2000}[acat]"
+        )
+        # Recompute setpts ratio against trimmed_frames when pace != original
+        seg_vf = []
+        if total != trimmed_frames:
+            seg_vf += [
+                f"setpts=(PTS-STARTPTS)*{total}/{trimmed_frames}",
+                "fps=24",
+                "tpad=stop_mode=clone:stop=2",
+                f"trim=end_frame={total}",
+            ]
+        # Skip the original-based setpts prefix from vf if present
+        tail_vf = vf[4:] if (total != original and vf[:1] == [f"setpts=(PTS-STARTPTS)*{total}/{original}"]) else vf
+        seg_vf += tail_vf
+        fc.append(f"[vcat]{','.join(seg_vf) or 'null'}[vout]")
+        fc.append(f"[acat]{','.join(af)}[aout]")
+        cmd = [
+            ffmpeg_path(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-filter_complex_threads",
+            "4",
+            "-i",
+            str(source.resolve()),
+            "-filter_complex",
+            ";".join(fc),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-map_chapters",
+            "-1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "6",
+            "-preset",
+            "fast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "224k",
+            "-movflags",
+            "+faststart",
+            path.name,
+        ]
+    else:
+        cmd = [
+            ffmpeg_path(),
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-filter_threads",
+            "4",
+            "-i",
+            str(source.resolve()),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-map_chapters",
+            "-1",
+            "-vf",
+            ",".join(vf) or "null",
+            "-af",
+            ",".join(af),
+            "-c:v",
+            "libx264",
+            "-threads",
+            "6",
+            "-preset",
+            "fast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "224k",
+            "-movflags",
+            "+faststart",
+            path.name,
+        ]
     result = subprocess.run(
         cmd, check=False, cwd=output, capture_output=True, text=True
     )

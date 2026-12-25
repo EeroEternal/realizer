@@ -10,7 +10,7 @@ from pydantic import Field, ValidationError
 
 from .config import Settings
 from .director import complete_chat
-from .film_project import Project, Scene, Spec, Text
+from .film_project import AxisSide, GazeDirection, Project, Scene, Spec, Text
 
 
 class Production(Spec):
@@ -34,6 +34,11 @@ class Beat(Spec):
     movement: Text
     transition: Literal["cut", "continue", "return"] = "cut"
     outcome: Text
+    subtext: str = ""
+    axis_side: AxisSide | None = None
+    gaze: GazeDirection | None = None
+    target_duration: float | None = Field(default=None, ge=0.8, le=15)
+    audio_lead_s: float = Field(default=0.0, ge=-2.5, le=2.5)
 
 
 class Screenplay(Spec):
@@ -64,6 +69,11 @@ class Screenplay(Spec):
                     "prompt": f"{beat.action}\nEnd this shot with: {beat.outcome}",
                     "cast": {name: {} for name in beat.cast},
                     "lighting": beat.lighting,
+                    "subtext": beat.subtext,
+                    "axis_side": beat.axis_side,
+                    "gaze": beat.gaze,
+                    "target_duration": beat.target_duration,
+                    "audio_lead_s": beat.audio_lead_s,
                     "camera": {"lens_mm": beat.lens_mm, "movement": beat.movement},
                     "continue_previous": beat.transition == "continue",
                     "resume_scene": beat.transition == "return",
@@ -87,10 +97,16 @@ protagonist's occupation, key props and final revelation. Return only a JSON obj
 title (string), logline (string), actors (object keyed by invented actor names, each value an object
 with string fields appearance and costume), scenes (object keyed by short location IDs, each value
 an object with title and setting strings), shots (array).
-Every shot object has exactly these fields:
+Every shot object has these required fields:
 scene (one declared location ID), cast (array of visible actor names), action (string),
 lighting (string), lens_mm (number from 8 to 300), movement (string), transition (string),
-outcome (string). Vary lenses and framing. Include a meaningful insert or location change.
+outcome (string), plus optional director fields:
+subtext (string: unspoken inner motive expressed via physical behavior, never literal emotion clichés),
+axis_side ("left"|"right"|"center": preserve 180-degree screen direction across cuts),
+gaze ("left"|"right"|"camera"|"down"|"up": reciprocal eyeline match in shot-reverse-shot),
+target_duration (number 0.8..15: vary shot pacing across wide/reaction/insert beats),
+audio_lead_s (number -2.5..2.5: negative for J-Cut audio lead-in, positive for L-Cut audio linger).
+Vary lenses, framing, and pacing. Include a meaningful insert or reaction shot.
 Keep title and logline in the language of the premise. Use concise English visual directions.
 Use the requested number of shots with a clear setup, change and payoff. Each is one continuous
 filmable action. Show story through gestures, props and blocking, without text overlays or dialogue.
