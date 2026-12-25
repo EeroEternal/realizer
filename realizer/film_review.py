@@ -229,3 +229,63 @@ def grade(
     present = [k for k, v in values.items() if v is not None]
     total = sum(weights[k] * values[k] for k in present) / sum(weights[k] for k in present)
     return {"eligible": ok, "score": round(total, 2), "scores": values, "notes": reasons}
+
+
+class FrameIssue(Spec):
+    """Pinpoints an exact frame range, objective/visual evidence, and concrete repair action."""
+
+    start_frame: int = Field(ge=0)
+    end_frame: int = Field(ge=0)
+    dimension: str = Field(min_length=1)
+    evidence: str = Field(min_length=1, max_length=500)
+    repair_action: str = Field(min_length=1, max_length=500)
+    correction: str | None = None
+
+
+class BudgetLedger(Spec):
+    """Tracks retry limits and spend per shot so retakes never exceed budget."""
+
+    max_retakes: int = Field(ge=0)
+    retakes_used: int = Field(ge=0)
+    retakes_remaining: int = Field(ge=0)
+    unit_cost_usd: float = Field(default=0.0, ge=0.0)
+    spent_cost_usd: float = Field(default=0.0, ge=0.0)
+
+
+def build_review_record(
+    grade_result: dict,
+    *,
+    shot_index: int,
+    total_frames: int,
+    frame_issues: list[FrameIssue] | None = None,
+    max_retakes: int = 0,
+    retakes_used: int = 0,
+    unit_cost_usd: float = 0.0,
+    before_after: dict | None = None,
+) -> dict:
+    """Package a traceable Issue #11 review record with frame ranges, evidence, repair & budget."""
+    issues = []
+    for fi in frame_issues or []:
+        if fi.end_frame < fi.start_frame:
+            raise ValueError(f"invalid frame range: {fi.start_frame}..{fi.end_frame}")
+        issues.append(fi.model_dump())
+    remaining = max(0, max_retakes - retakes_used)
+    ledger = BudgetLedger(
+        max_retakes=max_retakes,
+        retakes_used=retakes_used,
+        retakes_remaining=remaining,
+        unit_cost_usd=unit_cost_usd,
+        spent_cost_usd=round((retakes_used + 1) * unit_cost_usd, 4),
+    )
+    return {
+        "shot": shot_index,
+        "total_frames": total_frames,
+        "eligible": bool(grade_result.get("eligible")),
+        "score": grade_result.get("score"),
+        "scores": grade_result.get("scores", {}),
+        "notes": grade_result.get("notes", []),
+        "frame_issues": issues,
+        "budget": ledger.model_dump(),
+        "can_retry": (not grade_result.get("eligible")) and remaining > 0,
+        "before_after": before_after,
+    }

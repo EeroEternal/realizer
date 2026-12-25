@@ -66,38 +66,118 @@ def align_text_embed(embed: torch.Tensor, target_len: int, dtype: torch.dtype, d
 
 @dataclass
 class DiffusionControlState:
-    """Per-request L3 inference-time control state attached to DistributedDiTProxy."""
+    """Per-request L3 inference-time control state with full per-step trace (Issue #11)."""
 
+    requested_steps: int = 4
     total_steps: int = 4
     step_index: int = 0
     text_embed_scale: float = 1.0
+    blend_mode: str = "replace"  # "replace" or "blend" (preserves base prompt conditioning)
+    base_weight: float = 0.0
     schedule: list[ScheduledPromptSegment] = field(default_factory=list)
+    step_trace: list[dict[str, Any]] = field(default_factory=list)
 
-    def reset(self, total_steps: int, text_embed_scale: float = 1.0, schedule: list[ScheduledPromptSegment] | None = None) -> None:
+    def reset(
+        self,
+        total_steps: int,
+        text_embed_scale: float = 1.0,
+        schedule: list[ScheduledPromptSegment] | None = None,
+        *,
+        requested_steps: int | None = None,
+        blend_mode: str = "replace",
+        base_weight: float = 0.0,
+    ) -> None:
         self.total_steps = max(1, int(total_steps))
+        self.requested_steps = max(1, int(requested_steps if requested_steps is not None else total_steps))
         self.step_index = 0
         self.text_embed_scale = max(0.1, min(3.0, float(text_embed_scale)))
+        self.blend_mode = blend_mode if blend_mode in ("replace", "blend") else "replace"
+        self.base_weight = max(0.0, min(2.0, float(base_weight))) if self.blend_mode == "blend" else 0.0
         self.schedule = list(schedule or [])
+        self.step_trace = []
 
     def resolve_encoder_hidden_states(self, base_states: torch.Tensor) -> tuple[torch.Tensor, float]:
-        """Return (effective_encoder_hidden_states, text_embed_scale) for the current step and advance counter."""
-        progress = 0.0 if self.total_steps <= 1 else min(1.0, self.step_index / (self.total_steps - 1))
+        """Return (effective_encoder_hidden_states, text_embed_scale), recording full step telemetry."""
+        call_idx = self.step_index
+        progress = 0.0 if self.total_steps <= 1 else min(1.0, call_idx / (self.total_steps - 1))
         self.step_index += 1
-        active: list[ScheduledPromptSegment] = [
-            seg for seg in self.schedule if seg.embed is not None and seg.start <= progress <= seg.end
-        ]
-        if not active:
+        target_len = int(base_states.shape[1])
+
+        if not self.schedule:
+            self.step_trace.append(
+                {
+                    "call": call_idx,
+                    "progress": round(progress, 4),
+                    "matched": [],
+                    "fallback_reason": "schedule_empty",
+                    "base_len": target_len,
+                    "text_embed_scale": self.text_embed_scale,
+                }
+            )
             return base_states, self.text_embed_scale
-        target_len = base_states.shape[1]
+
+        in_window = [
+            (idx, seg) for idx, seg in enumerate(self.schedule) if seg.start <= progress <= seg.end
+        ]
+        active = [(idx, seg) for idx, seg in in_window if seg.embed is not None]
+        if not active:
+            reason = "missing_embed" if in_window else "no_active_segment"
+            self.step_trace.append(
+                {
+                    "call": call_idx,
+                    "progress": round(progress, 4),
+                    "matched": [],
+                    "fallback_reason": reason,
+                    "base_len": target_len,
+                    "text_embed_scale": self.text_embed_scale,
+                }
+            )
+            return base_states, self.text_embed_scale
+
         blended = torch.zeros_like(base_states)
         total_w = 0.0
-        for seg in active:
+        align_info: list[dict[str, int]] = []
+        if self.blend_mode == "blend" and self.base_weight > 0.0:
+            blended = blended + base_states * self.base_weight
+            total_w += self.base_weight
+
+        for idx, seg in active:
             w = seg.weight if seg.weight > 0 else 1.0
+            src_len = int(seg.embed.shape[1])
             blended = blended + align_text_embed(seg.embed, target_len, base_states.dtype, base_states.device) * w
             total_w += w
+            align_info.append({"segment": idx, "src_len": src_len, "target_len": target_len})
+
         if total_w > 0:
             blended = blended / total_w
+
+        self.step_trace.append(
+            {
+                "call": call_idx,
+                "progress": round(progress, 4),
+                "matched": [idx for idx, _ in active],
+                "overlap": len(active) > 1,
+                "fallback_reason": None,
+                "blend_mode": self.blend_mode,
+                "base_weight": self.base_weight,
+                "alignments": align_info,
+                "text_embed_scale": self.text_embed_scale,
+            }
+        )
         return blended, self.text_embed_scale
+
+    def trace_summary(self) -> dict[str, Any]:
+        return {
+            "requested_steps": self.requested_steps,
+            "effective_steps": self.total_steps,
+            "transformer_calls": len(self.step_trace),
+            "blend_mode": self.blend_mode,
+            "base_weight": self.base_weight,
+            "text_embed_scale": self.text_embed_scale,
+            "fallback_count": sum(1 for s in self.step_trace if s.get("fallback_reason") is not None),
+            "overlap_count": sum(1 for s in self.step_trace if s.get("overlap")),
+            "steps": self.step_trace,
+        }
 
 
 def fuse_minimax_h3_lora(model: nn.Module, lora_path: str) -> int:
