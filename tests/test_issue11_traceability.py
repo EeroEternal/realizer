@@ -30,10 +30,13 @@ def test_capability_matrix_blocks_silent_drops_and_mutual_exclusion(tmp_path: Pa
 
     assert "omni" in BACKEND_CAPABILITIES and "h3" in BACKEND_CAPABILITIES
 
-    # 1. Omni lacks Ref2VA -> must reject r2v / reference_images instead of silently dropping
+    # 1. Omni now supports Ref2VA up to 9 reference_images, but still rejects reference_videos explicitly
     r2v_plan = ShotPlan(prompt="test", mode="r2v", reference_images=[p1, p2])
-    with pytest.raises(H3Error, match="does not support"):
-        validate_against_capabilities(r2v_plan, "omni")
+    ok_omni = validate_against_capabilities(r2v_plan, "omni")
+    assert len(ok_omni["assets"]) == 2
+    vid_plan = ShotPlan(prompt="test", mode="r2v", reference_videos=[p1])
+    with pytest.raises(H3Error, match="at most 0 reference_videos"):
+        validate_against_capabilities(vid_plan, "omni")
 
     # 2. Mutual exclusion between first_frame and reference_images
     conflict_plan = ShotPlan(prompt="test", mode="i2v", first_frame=p1, reference_images=[p2])
@@ -110,6 +113,37 @@ def test_omni_client_records_sanitized_audit_and_denoise_trace(tmp_path: Path):
     assert info.audit["effective_params"]["lora"].endswith(".safetensors")
     assert info.audit["denoise_trace"]["transformer_calls"] == 5
     assert [a["role"] for a in info.audit["assets"]] == ["first_frame", "last_frame"]
+
+
+def test_omni_client_sends_ref2va_multipart_images(tmp_path: Path):
+    r1 = _img(tmp_path / "actor_front.png")
+    r2 = _img(tmp_path / "scene_alley.png")
+    seen_body: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_body["raw"] = request.content.decode("utf-8", errors="replace")
+        return httpx.Response(
+            200,
+            content=b"ref2va-mp4",
+            headers={
+                "X-Model": "MiniMax-H3",
+                "X-Task-Mode": "ref2va",
+                "X-Reference-Count": "2",
+                "X-E2E-Seconds": "29.100",
+            },
+        )
+
+    plan = ShotPlan(prompt="actor walks through alley", mode="r2v", reference_images=[r1, r2])
+    settings = Settings(h3_provider="omni", omni_base_url="http://omni.test", clips_dir=tmp_path / "clips")
+    client = OmniClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    task_id = asyncio.run(client.create(plan, seed=77))
+    info = asyncio.run(client.query(task_id))
+
+    assert "name=\"reference_images\"; filename=\"actor_front.png\"" in seen_body["raw"]
+    assert "name=\"reference_images\"; filename=\"scene_alley.png\"" in seen_body["raw"]
+    assert info.audit["effective_params"]["task"] == "ref2va"
+    assert info.audit["effective_params"]["reference_count"] == 2
+    assert info.usage["input_image_count"] == 2
 
 
 def test_frame_level_review_record_and_budget_ledger():

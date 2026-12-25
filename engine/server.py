@@ -290,6 +290,7 @@ def main() -> None:
     pipe.update_components(
         text_encoder=text_encoder,
         transformer=proxy,
+        transformer_ref=proxy,
         vae=vae_proxy,
         scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=default_shift),
     )
@@ -299,7 +300,14 @@ def main() -> None:
 
     @app.get("/health")
     async def health():
-        return {"status": "healthy", "engine": "fast_h3_standalone", "world_size": world_size, "fp8": USE_FP8}
+        return {
+            "status": "healthy",
+            "engine": "fast_h3_standalone",
+            "world_size": world_size,
+            "fp8": USE_FP8,
+            "modes": ["t2va", "fl2va", "ref2va"],
+            "max_reference_images": 9,
+        }
 
     @app.post("/v1/videos/sync")
     async def videos_sync(
@@ -316,6 +324,7 @@ def main() -> None:
         extra_params: str = Form("{}"),
         input_reference: UploadFile | None = File(None),
         last_reference: UploadFile | None = File(None),
+        reference_images: list[UploadFile] | None = File(None),
     ):
         try:
             extra = json.loads(extra_params) if extra_params else {}
@@ -330,6 +339,15 @@ def main() -> None:
         base_weight = float(extra.get("prompt_base_weight", 0.5))
         schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
 
+        ref_uploads = [f for f in (reference_images or []) if f is not None and f.filename]
+        if (input_reference is not None or last_reference is not None) and ref_uploads:
+            raise HTTPException(
+                status_code=400,
+                detail="first/last frame roles cannot be combined with reference_images (Ref2VA)",
+            )
+        if len(ref_uploads) > 9:
+            raise HTTPException(status_code=400, detail="at most 9 reference_images are supported")
+
         image = None
         if input_reference is not None:
             raw_bytes = await input_reference.read()
@@ -338,6 +356,11 @@ def main() -> None:
         if last_reference is not None:
             raw_last = await last_reference.read()
             last_image = Image.open(io.BytesIO(raw_last)).convert("RGB")
+        ref_pil_images: list[Image.Image] = []
+        for rf in ref_uploads:
+            ref_pil_images.append(Image.open(io.BytesIO(await rf.read())).convert("RGB"))
+
+        task_mode = "ref2va" if ref_pil_images else ("fl2va" if (image is not None or last_image is not None) else "t2va")
 
         def _encode_prompt_tensor(text: str) -> torch.Tensor | None:
             try:
@@ -406,6 +429,10 @@ def main() -> None:
                 kwargs["image"] = image
             if last_image is not None and (not pipe_inputs or "last_image" in pipe_inputs):
                 kwargs["last_image"] = last_image
+            if ref_pil_images:
+                from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
+
+                kwargs["references"] = [MiniMaxH3ImageReference(image=im) for im in ref_pil_images]
             if eff_cfg is not None and (not pipe_inputs or "guidance_scale" in pipe_inputs):
                 kwargs["guidance_scale"] = float(eff_cfg)
                 applied_cfg = float(eff_cfg)
@@ -447,6 +474,8 @@ def main() -> None:
             "X-Engine": "fast_h3_standalone",
             "X-Model": Path(MODEL_ROOT).name,
             "X-LoRA": Path(LORA_PATH).name if LORA_PATH else "none",
+            "X-Task-Mode": task_mode,
+            "X-Reference-Count": str(len(ref_pil_images)),
             "X-E2E-Seconds": f"{t_e2e:.3f}",
             "X-Diffuse-Seconds": f"{proxy.diffuse_time_s:.3f}",
             "X-VAE-Seconds": f"{vae_proxy.decode_time_s:.3f}",

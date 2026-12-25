@@ -55,16 +55,15 @@ def test_context_ir_compiles_for_cloud_and_omni(tmp_path: Path):
     assert compiled_h3.plan.mode == "r2v" and compiled_h3.plan.reference_images == [p1]
     assert any("prompt_schedule" in r for r in compiled_h3.fallback_reasons)
 
-    # Local Omni auto-adapts portrait to text-only with explicit adaptation note (never silent)
+    # Local Omni now supports Ref2VA -> compiles portrait directly into r2v reference_images
     compiled_omni = compile_shot_control(ir, provider="omni")
-    assert compiled_omni.plan.mode == "t2v" and not compiled_omni.plan.reference_images
-    assert any("lacks Ref2VA" in a for a in compiled_omni.dropped_or_adapted)
+    assert compiled_omni.plan.mode == "r2v" and compiled_omni.plan.reference_images == [p1]
     assert len(compiled_omni.plan.prompt_schedule) == 2
 
-    # Forcing r2v on Omni raises H3Error explicitly
-    ir_forced = ir.model_copy(update={"preferred_mode": "r2v"})
-    with pytest.raises(H3Error, match="does not support"):
-        compile_shot_control(ir_forced, provider="omni")
+    # Forcing first_frame + r2v conflict still raises H3Error explicitly
+    ir_conflict = ir.model_copy(update={"first_frame": p1, "preferred_mode": "r2v"})
+    with pytest.raises(H3Error, match="cannot be combined"):
+        compile_shot_control(ir_conflict, provider="omni")
 
 
 def test_optical_flow_flicker_detects_jump_and_plans_repair(tmp_path: Path):
