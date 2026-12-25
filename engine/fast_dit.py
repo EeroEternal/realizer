@@ -72,8 +72,8 @@ class DiffusionControlState:
     total_steps: int = 4
     step_index: int = 0
     text_embed_scale: float = 1.0
-    blend_mode: str = "replace"  # "replace" or "blend" (preserves base prompt conditioning)
-    base_weight: float = 0.0
+    blend_mode: str = "blend"  # "blend" (default per 72-clip ablation) or "replace"
+    base_weight: float = 0.5
     schedule: list[ScheduledPromptSegment] = field(default_factory=list)
     step_trace: list[dict[str, Any]] = field(default_factory=list)
 
@@ -84,14 +84,14 @@ class DiffusionControlState:
         schedule: list[ScheduledPromptSegment] | None = None,
         *,
         requested_steps: int | None = None,
-        blend_mode: str = "replace",
-        base_weight: float = 0.0,
+        blend_mode: str = "blend",
+        base_weight: float = 0.5,
     ) -> None:
         self.total_steps = max(1, int(total_steps))
         self.requested_steps = max(1, int(requested_steps if requested_steps is not None else total_steps))
         self.step_index = 0
         self.text_embed_scale = max(0.1, min(3.0, float(text_embed_scale)))
-        self.blend_mode = blend_mode if blend_mode in ("replace", "blend") else "replace"
+        self.blend_mode = blend_mode if blend_mode in ("replace", "blend") else "blend"
         self.base_weight = max(0.0, min(2.0, float(base_weight))) if self.blend_mode == "blend" else 0.0
         self.schedule = list(schedule or [])
         self.step_trace = []

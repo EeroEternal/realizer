@@ -289,3 +289,119 @@ def build_review_record(
         "can_retry": (not grade_result.get("eligible")) and remaining > 0,
         "before_after": before_after,
     }
+
+
+def optical_flow_flicker_check(
+    video_path: Path,
+    *,
+    max_warp_error: float = 12.0,
+    max_luma_spike: float = 14.0,
+    sample_fps: float = 6.0,
+) -> dict:
+    """Motion-compensated temporal flicker probe (Issue #11 Priority #2).
+
+    Uses dense Farneback optical flow (OpenCV) when available, falling back to
+    FFmpeg-decoded luminance jump detection, to pinpoint exact anomalous frame ranges.
+    """
+    import subprocess
+    import numpy as np
+    from .media import ffmpeg_path
+
+    w, h = 240, 136
+    proc = subprocess.run(
+        [
+            ffmpeg_path(),
+            "-v",
+            "error",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"fps={sample_fps},scale={w}:{h}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {"passed": False, "mean_warp_error": None, "max_luma_spike": None, "frame_issues": [], "method": "error"}
+
+    raw = np.frombuffer(proc.stdout, dtype=np.uint8)
+    n = len(raw) // (w * h * 3)
+    if n < 2:
+        return {"passed": True, "mean_warp_error": 0.0, "max_luma_spike": 0.0, "frame_issues": [], "method": "short"}
+
+    frames = raw[: n * w * h * 3].reshape(n, h, w, 3)
+    luma = (
+        0.299 * frames[:, :, :, 0].astype(np.float32)
+        + 0.587 * frames[:, :, :, 1].astype(np.float32)
+        + 0.114 * frames[:, :, :, 2].astype(np.float32)
+    )
+    frame_luma = luma.mean(axis=(1, 2))
+    luma_diffs = np.abs(np.diff(frame_luma))
+
+    warp_errors: list[float] = []
+    method = "luma_diff"
+    try:
+        import cv2
+
+        method = "farneback_flow"
+        gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        for i in range(n - 1):
+            g1 = cv2.cvtColor(frames[i], cv2.COLOR_RGB2GRAY)
+            g2 = cv2.cvtColor(frames[i + 1], cv2.COLOR_RGB2GRAY)
+            flow = cv2.calcOpticalFlowFarneback(g1, g2, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            mx, my = gx + flow[:, :, 0], gy + flow[:, :, 1]
+            warped = cv2.remap(frames[i + 1], mx, my, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            valid = (mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1)
+            if valid.any():
+                warp_errors.append(float(np.abs(frames[i].astype(np.float32) - warped.astype(np.float32))[valid].mean()))
+    except ImportError:
+        warp_errors = [float(np.abs(frames[i].astype(np.float32) - frames[i + 1].astype(np.float32)).mean()) for i in range(n - 1)]
+
+    issues: list[FrameIssue] = []
+    stride_24 = max(1, round(24.0 / sample_fps))
+    for i, (ld, we) in enumerate(zip(luma_diffs, warp_errors)):
+        if ld > max_luma_spike or we > max_warp_error:
+            sf = i * stride_24
+            ef = (i + 1) * stride_24
+            issues.append(
+                FrameIssue(
+                    start_frame=sf,
+                    end_frame=ef,
+                    dimension="lighting" if ld > max_luma_spike else "physics",
+                    evidence=f"Frames {sf}..{ef}: luma_jump={ld:.2f}, warp_err={we:.2f} ({method})",
+                    repair_action="Use first_frame anchoring with blend-mode scheduling (base_weight=0.5) or adjust lighting cue.",
+                    correction="lighting" if ld > max_luma_spike else "physics",
+                )
+            )
+
+    mean_we = round(float(np.mean(warp_errors)), 3) if warp_errors else 0.0
+    peak_ld = round(float(np.max(luma_diffs)), 3) if len(luma_diffs) else 0.0
+    return {
+        "passed": len(issues) == 0,
+        "mean_warp_error": mean_we,
+        "max_luma_spike": peak_ld,
+        "frame_issues": issues,
+        "method": method,
+    }
+
+
+def plan_repair(frame_issues: list[FrameIssue], *, max_retakes: int, retakes_used: int) -> dict:
+    """Select the highest-priority deterministic repair action from localized frame issues."""
+    remaining = max(0, max_retakes - retakes_used)
+    if not frame_issues or remaining <= 0:
+        return {"action": "none", "correction": None, "direction": None, "retakes_remaining": remaining}
+    primary = frame_issues[0]
+    corr = primary.correction if primary.correction in DIRECTIONS else "lighting"
+    return {
+        "action": "retake_with_direction",
+        "target_frames": [primary.start_frame, primary.end_frame],
+        "correction": corr,
+        "direction": DIRECTIONS[corr],
+        "repair_action": primary.repair_action,
+        "retakes_remaining": remaining - 1,
+    }

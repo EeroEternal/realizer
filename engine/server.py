@@ -326,8 +326,8 @@ def main() -> None:
         eff_cfg = guidance_scale if guidance_scale is not None else extra.get("guidance_scale")
         eff_neg = negative_prompt if negative_prompt else extra.get("negative_prompt")
         text_embed_scale = float(extra.get("text_embed_scale", 1.0))
-        blend_mode = str(extra.get("prompt_blend_mode", "replace"))
-        base_weight = float(extra.get("prompt_base_weight", 0.0))
+        blend_mode = str(extra.get("prompt_blend_mode", "blend"))
+        base_weight = float(extra.get("prompt_base_weight", 0.5))
         schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
 
         image = None
