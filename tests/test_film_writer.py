@@ -145,3 +145,25 @@ def test_idea_cli_round_trip(monkeypatch, tmp_path):
     assert not (out / "film").exists()
     with pytest.raises(SystemExit):
         film.main()
+
+
+def test_screenplay_compiles_director_grammar_fields():
+    data = draft()
+    data["shots"][0].update(
+        {
+            "subtext": "hides trembling hands behind the brass lid",
+            "axis_side": "left",
+            "gaze": "right",
+            "target_duration": 3.5,
+            "audio_lead_s": -0.5,
+        }
+    )
+    screenplay = Screenplay.model_validate(data)
+    project = screenplay.compile(Production(shots=2, duration=5, takes=1, retakes=0))
+    shot0 = project.shots[0]
+    assert shot0.subtext == "hides trembling hands behind the brass lid"
+    assert shot0.axis_side == "left" and shot0.gaze == "right"
+    assert shot0.target_duration == 3.5 and shot0.audio_lead_s == -0.5
+    prompt0 = project.prompt(shot0)
+    assert "Subtext" in prompt0 and "hides trembling hands" in prompt0
+    assert "screen left" in prompt0 and "eyeline directed right" in prompt0

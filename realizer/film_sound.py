@@ -246,10 +246,29 @@ def soundtrack(project, picks, folder, temp=None):
     )
     beds = []
     lip_frames = {}
+    room_tones = []
+    scene_spans = []
     frames = 0
     for number, (shot, clip) in enumerate(zip(project.shots, picks, strict=True), 1):
         count = max(1, round(clip.video_duration_s * 24))
         arc.append((frames, count, shot.acoustics.intensity))
+        scene_obj = project.scenes.get(shot.scene) if shot.scene else None
+        if scene_obj and scene_obj.room_tone != "off":
+            if (
+                scene_spans
+                and scene_spans[-1]["scene"] == shot.scene
+                and scene_spans[-1]["end_frame"] == frames
+            ):
+                scene_spans[-1]["end_frame"] = frames + count
+            else:
+                scene_spans.append(
+                    {
+                        "scene": shot.scene,
+                        "room_tone": scene_obj.room_tone,
+                        "start_frame": frames,
+                        "end_frame": frames + count,
+                    }
+                )
         if effects:
             from .film_foley import render_scene
 
@@ -297,6 +316,10 @@ def soundtrack(project, picks, folder, temp=None):
                             {"status": "inconclusive", "reason": "overlap"},
                         )
             previous = start + length
+            if scene_obj and scene_obj.reverb != "off":
+                from .film_foley import apply_reverb
+
+                audio = apply_reverb(audio, 16000, scene_obj.reverb)
             path = folder / f"voice-{number:03}-{index + 1:02}.wav"
             write_wave(path, audio, 16000)
             spoken.append((start, path))
@@ -340,6 +363,35 @@ def soundtrack(project, picks, folder, temp=None):
         path = folder / "effects.wav"
         write_wave(path, np.concatenate(beds), 24000)
         tracks.append(Track(kind="ambience", file=path))
+    if scene_spans:
+        from .film_foley import render_room_tone
+
+        for idx, span in enumerate(scene_spans, 1):
+            span_frames = span["end_frame"] - span["start_frame"]
+            rt_path = folder / f"room-tone-{idx:02}-{span['scene']}.wav"
+            rt_audio = render_room_tone(
+                span["room_tone"],
+                span_frames,
+                project.seed + 500 + idx,
+                level_db=sound.room_tone_db,
+            )
+            write_wave(rt_path, rt_audio, 24000)
+            tracks.append(
+                Track(
+                    kind="ambience",
+                    file=rt_path,
+                    start_s=span["start_frame"] / 24,
+                    gain_db=0,
+                )
+            )
+            room_tones.append(
+                {
+                    "scene": span["scene"],
+                    "room_tone": span["room_tone"],
+                    "start": span["start_frame"] / 24,
+                    "end": span["end_frame"] / 24,
+                }
+            )
     if sound.music != "off":
         score = folder / "score.wav"
         compose_score(score, sound.music, frames, project.title, arc)
@@ -348,5 +400,6 @@ def soundtrack(project, picks, folder, temp=None):
         "lines": lines,
         "music": sound.music,
         "effects": effects,
+        "room_tones": room_tones,
         "lip_frames": lip_frames,
     }
