@@ -521,11 +521,25 @@ def summarize_paired_results(
             (c_st["total_gpu_seconds"] / max(1, c_st["runs"])) <= th.max_gpu_seconds_per_shot
             and (c_st["total_llm_cost_usd"] / max(1, c_st["runs"])) <= th.max_llm_cost_per_shot_usd
         )
-        flicker_ok = True
-        if c_st["mean_warp_error"] is not None and b_st["mean_warp_error"] is not None:
-            flicker_ok = (c_st["mean_warp_error"] - b_st["mean_warp_error"]) <= th.max_allowed_flicker_regression
+        warp_delta = (
+            round(c_st["mean_warp_error"] - b_st["mean_warp_error"], 3)
+            if (c_st["mean_warp_error"] is not None and b_st["mean_warp_error"] is not None)
+            else None
+        )
+        luma_delta = (
+            round(c_st["mean_luma_spike"] - b_st["mean_luma_spike"], 3)
+            if (c_st["mean_luma_spike"] is not None and b_st["mean_luma_spike"] is not None)
+            else None
+        )
+        warp_ok = warp_delta is None or warp_delta <= th.max_allowed_flicker_regression
+        luma_ok = luma_delta is None or luma_delta <= th.max_allowed_flicker_regression
+        flicker_ok = bool(warp_ok and luma_ok)
         release_gate["c_beats_b_pass_rate"] = gain >= th.min_pass_rate_gain_over_rule
         release_gate["within_cost_ceiling"] = cost_ok
+        release_gate["warp_error_delta_vs_b"] = warp_delta
+        release_gate["luma_spike_delta_vs_b"] = luma_delta
+        release_gate["no_warp_error_regression"] = warp_ok
+        release_gate["no_luma_spike_regression"] = luma_ok
         release_gate["no_flicker_regression"] = flicker_ok
         if release_gate["c_beats_b_pass_rate"] and cost_ok and flicker_ok:
             release_gate["recommendation"] = "ready_for_holdout_validation"

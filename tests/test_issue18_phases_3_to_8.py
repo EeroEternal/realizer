@@ -964,3 +964,59 @@ def test_phase3_llm_token_usage_cost_and_thinking_empty_content_handling(monkeyp
     assert prop_fb.source == "llm_fallback_rule"
     assert prop_fb.fallback_triggered is True
     assert any("empty content" in w for w in prop_fb.warnings)
+
+
+def test_phase8_release_gate_flags_luma_spike_flicker_regression():
+    """Regression: release_gate.no_flicker_regression must fail when mean_luma_spike exceeds allowance."""
+    from realizer.experiments.ablation_runner import ExperimentThresholds, summarize_paired_results
+
+    th = ExperimentThresholds(
+        min_pass_rate_gain_over_rule=0.05,
+        max_allowed_flicker_regression=1.0,
+        max_gpu_seconds_per_shot=240.0,
+        max_llm_cost_per_shot_usd=0.10,
+    )
+    runs = [
+        {
+            "run_id": "s1__B",
+            "scene_id": "station_turn",
+            "seed": 101,
+            "group": "B_fixed_rule",
+            "approved": False,
+            "first_take_eligible": False,
+            "first_take_score": 93.0,
+            "final_score": 93.0,
+            "final_warp_error": 3.936,
+            "final_luma_spike": 6.897,
+            "final_seam_psnr_db": 36.2,
+            "retakes_used": 1,
+            "total_gpu_seconds": 52.0,
+            "total_llm_cost_usd": 0.0,
+        },
+        {
+            "run_id": "s1__C",
+            "scene_id": "station_turn",
+            "seed": 101,
+            "group": "C_llm_autonomous",
+            "approved": True,
+            "first_take_eligible": True,
+            "first_take_score": 95.0,
+            "final_score": 95.0,
+            "final_warp_error": 4.925,  # +0.989 <= 1.0 (OK)
+            "final_luma_spike": 9.385,  # +2.488 > 1.0 (REGRESSION!)
+            "final_seam_psnr_db": 36.3,
+            "retakes_used": 0,
+            "total_gpu_seconds": 60.0,
+            "total_llm_cost_usd": 0.03,
+        },
+    ]
+    summ = summarize_paired_results(runs, thresholds=th)
+    gate = summ["release_gate"]
+    assert gate["c_beats_b_pass_rate"] is True
+    assert gate["within_cost_ceiling"] is True
+    assert gate["warp_error_delta_vs_b"] == pytest.approx(0.989, abs=1e-3)
+    assert gate["luma_spike_delta_vs_b"] == pytest.approx(2.488, abs=1e-3)
+    assert gate["no_warp_error_regression"] is True
+    assert gate["no_luma_spike_regression"] is False
+    assert gate["no_flicker_regression"] is False
+    assert gate["recommendation"] == "keep_experimental"

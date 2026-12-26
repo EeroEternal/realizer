@@ -135,7 +135,11 @@
       "c_beats_b_pass_rate": false,
       "within_cost_ceiling": true,
       "recommendation": "keep_experimental",
-      "no_flicker_regression": true
+      "warp_error_delta_vs_b": 0.989,
+      "luma_spike_delta_vs_b": 2.488,
+      "no_warp_error_regression": true,
+      "no_luma_spike_regression": false,
+      "no_flicker_regression": false
     }
   },
   "experience_store_summary": {
