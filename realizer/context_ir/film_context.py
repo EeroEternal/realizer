@@ -41,10 +41,14 @@ def _extract_timeline(shot: Shot) -> list[TimelineBeat]:
             )
             if t1 <= t0:
                 t1 = min(float(shot.duration), t0 + 0.5)
-            if t1 > t0:
+            r0 = round(t0, 4)
+            r1 = round(t1, 4)
+            if r1 <= r0 and r1 > 0.0:
+                r0 = max(0.0, round(r1 - 0.001, 4))
+            if r1 > r0:
                 beats.append(
                     TimelineBeat(
-                        time=(round(t0, 2), round(t1, 2)),
+                        time=(r0, r1),
                         action=f"{line.actor} speaks ({line.emotion}): {line.text}",
                         lighting_cue=shot.lighting,
                     )

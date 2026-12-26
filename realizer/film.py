@@ -814,6 +814,63 @@ def _revalidate_all_eligible_takes(
             completed_pos += 1
 
 
+def _generation_config(
+    settings: Settings,
+    *,
+    provider: str,
+    vision: bool,
+    previs_engine: str | None = None,
+) -> dict:
+    """Capture all generation parameters that affect rendered video output."""
+    return {
+        "provider": provider,
+        "h3_model": settings.h3_model,
+        "h3_resolution": settings.h3_resolution,
+        "h3_ratio": settings.h3_ratio,
+        "h3_duration": settings.h3_duration,
+        "h3_max_duration": settings.h3_max_duration,
+        "h3_audio": bool(settings.h3_audio),
+        "steps": settings.omni_steps if provider == "omni" else None,
+        "flow_shift": settings.omni_flow_shift if provider == "omni" else None,
+        "vision_model": settings.llm_model if vision else None,
+        "previs_engine": previs_engine,
+    }
+
+
+def _has_unconfirmed_take(rec: dict) -> bool:
+    """Return True if a shot record holds any unconfirmed/in-flight task that must not be dropped."""
+    for take in rec.get("takes") or []:
+        if take.get("status") in ("submitted", "uncertain", "running", "reviewing"):
+            return True
+    return False
+
+
+def _plan_matches_settings(shot: Shot, prior_rec: dict, settings: Settings) -> bool:
+    """Verify a prior shot's clamped plan (duration, resolution, ratio) still matches current settings."""
+    from .h3 import clamp_plan
+    from .world import ShotPlan
+
+    prior_plan = prior_rec.get("plan")
+    if not isinstance(prior_plan, dict):
+        return True
+    mode = prior_plan.get("mode") if prior_plan.get("mode") in ("t2v", "i2v", "r2v") else "t2v"
+    expected = clamp_plan(
+        ShotPlan(
+            prompt=shot.prompt,
+            mode=mode,
+            duration=shot.duration,
+        ),
+        settings,
+    )
+    if prior_plan.get("duration") is not None and int(prior_plan["duration"]) != int(expected.duration):
+        return False
+    if prior_plan.get("resolution") is not None and prior_plan["resolution"] != expected.resolution:
+        return False
+    if prior_plan.get("ratio") is not None and prior_plan["ratio"] != expected.ratio:
+        return False
+    return True
+
+
 def _load_resumed_state(
     output: Path,
     project: Project,
@@ -821,23 +878,40 @@ def _load_resumed_state(
     *,
     vision: bool,
     auto_flow_qa: bool,
-) -> tuple[dict[int, dict], dict[int, dict]]:
-    """Validate and load the reusable completed prefix plus first incomplete shot history."""
+    previs_engine: str | None = None,
+) -> tuple[dict[int, dict], dict[int, dict], dict[int, dict]]:
+    """Validate and load reusable completed prefix, first incomplete shot, and any later unconfirmed tasks."""
     report_path = output / "report.json"
     if not report_path.is_file():
-        return {}, {}
+        return {}, {}, {}
     prior = json.loads(report_path.read_text(encoding="utf8"))
     provider = settings.h3_provider
     expected_steps = settings.omni_steps if provider == "omni" else None
     expected_shift = settings.omni_flow_shift if provider == "omni" else None
     expected_vision = settings.llm_model if vision else None
+    expected_gen_cfg = _generation_config(
+        settings, provider=provider, vision=vision, previs_engine=previs_engine
+    )
+
+    prior_shots_list = prior.get("shots") or []
+
+    def _collect_unconfirmed_from(start_idx: int) -> dict[int, dict]:
+        tail: dict[int, dict] = {}
+        for j in range(start_idx, min(len(prior_shots_list), len(project.shots))):
+            later_rec = prior_shots_list[j]
+            if isinstance(later_rec, dict) and _has_unconfirmed_take(later_rec):
+                tail[j] = json.loads(json.dumps(later_rec))
+        return tail
+
+    prior_gen_cfg = prior.get("generation_config")
     if (
         prior.get("provider") != provider
         or prior.get("steps") != expected_steps
         or prior.get("flow_shift") != expected_shift
         or prior.get("vision_model") != expected_vision
+        or (isinstance(prior_gen_cfg, dict) and prior_gen_cfg != expected_gen_cfg)
     ):
-        return {}, {}
+        return {}, {}, _collect_unconfirmed_from(0)
 
     prior_project = prior.get("project") or {}
     curr_project = project.model_dump(mode="json")
@@ -845,15 +919,19 @@ def _load_resumed_state(
         prior_project.get("seed") != curr_project.get("seed")
         or prior_project.get("story") != curr_project.get("story")
     ):
-        return {}, {}
+        return {}, {}, _collect_unconfirmed_from(0)
 
     resumed_completed: dict[int, dict] = {}
     resumed_incomplete: dict[int, dict] = {}
-    for idx, rec in enumerate(prior.get("shots", [])):
+    break_idx = len(prior_shots_list)
+    for idx, rec in enumerate(prior_shots_list):
         if idx >= len(project.shots):
             break
         expected_seed = project.seed + 12 * idx
-        if not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed):
+        if not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed) or not _plan_matches_settings(
+            project.shots[idx], rec, settings
+        ):
+            break_idx = idx
             break
         rec_copy = json.loads(json.dumps(rec))
         selected_name = rec_copy.get("selected")
@@ -869,6 +947,7 @@ def _load_resumed_state(
                     auto_flow_qa=auto_flow_qa,
                 )
                 resumed_incomplete[idx] = rec_copy
+            break_idx = idx + 1
             break
         winner = next((t for t in takes if t.get("name") == selected_name), None)
         if not winner or not winner.get("eligible") or not winner.get("inspection"):
@@ -883,10 +962,18 @@ def _load_resumed_state(
                     auto_flow_qa=auto_flow_qa,
                 )
                 resumed_incomplete[idx] = rec_copy
+            break_idx = idx + 1
             break
         clip_path_str = winner["inspection"].get("clip_path")
         clip_path = Path(clip_path_str) if clip_path_str else None
         if clip_path is None or not clip_path.is_file():
+            # Preserve any unconfirmed/pending takes on this shot (and scan later shots below).
+            if _has_unconfirmed_take(rec_copy):
+                rec_copy.pop("selected", None)
+                winner["eligible"] = False
+                winner["status"] = "rejected"
+                resumed_incomplete[idx] = rec_copy
+            break_idx = idx + 1
             break
         _revalidate_all_eligible_takes(
             idx,
@@ -899,9 +986,12 @@ def _load_resumed_state(
         if not winner.get("eligible"):
             rec_copy.pop("selected", None)
             resumed_incomplete[idx] = rec_copy
+            break_idx = idx + 1
             break
         resumed_completed[idx] = rec_copy
-    return resumed_completed, resumed_incomplete
+
+    unconfirmed_tail = _collect_unconfirmed_from(break_idx)
+    return resumed_completed, resumed_incomplete, unconfirmed_tail
 
 
 async def produce(
@@ -940,26 +1030,32 @@ async def produce(
     if strict_audit and not audit_report.passed:
         raise ValueError(f"pre-shoot table read failed: {audit_report.summary}")
 
+    previs_engine = "bob" if bob else ("blender" if blender else None)
     output = output.resolve()
     resumed_reuse: dict[int, dict] = dict(reuse or {})
     resumed_incomplete: dict[int, dict] = {}
     preserved_prior: dict[int, dict] = {}
     if resume and output.exists():
-        completed_prefix, incomplete_map = await asyncio.to_thread(
+        completed_prefix, incomplete_map, unconfirmed_tail = await asyncio.to_thread(
             _load_resumed_state,
             output,
             project,
             settings,
             vision=vision,
             auto_flow_qa=auto_flow_qa,
+            previs_engine=previs_engine,
         )
         for idx, rec in completed_prefix.items():
             resumed_reuse.setdefault(idx, rec)
         resumed_incomplete.update(incomplete_map)
+        for idx, rec in unconfirmed_tail.items():
+            resumed_incomplete.setdefault(idx, rec)
         for idx, rec in completed_prefix.items():
             preserved_prior[idx] = json.loads(json.dumps(rec))
         for idx, rec in incomplete_map.items():
             preserved_prior[idx] = json.loads(json.dumps(rec))
+        for idx, rec in unconfirmed_tail.items():
+            preserved_prior.setdefault(idx, json.loads(json.dumps(rec)))
         output.mkdir(parents=True, exist_ok=True)
     else:
         output.mkdir(parents=True, exist_ok=False)
@@ -975,6 +1071,9 @@ async def produce(
         "steps": settings.omni_steps if provider == "omni" else None,
         "flow_shift": settings.omni_flow_shift if provider == "omni" else None,
         "vision_model": settings.llm_model if vision else None,
+        "generation_config": _generation_config(
+            settings, provider=provider, vision=vision, previs_engine=previs_engine
+        ),
         "auto_flow_qa": bool(auto_flow_qa),
         "seam_psnr_warn": float(settings.seam_psnr_warn),
         "resumed": bool(resume and (resumed_reuse or resumed_incomplete)),

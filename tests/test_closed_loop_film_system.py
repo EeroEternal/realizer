@@ -1240,3 +1240,145 @@ def test_resume_revalidates_interrupted_batch_alternates_under_auto_flow_qa_and_
     assert rep["shots"][0]["selected"] == "take-04"
     assert takes[3]["repair_plan"]["action"] == "retake_with_repair"
     assert takes[3]["optical_flow"]["passed"] is True
+
+
+def test_resume_preserves_later_unconfirmed_task_when_earlier_clip_missing(
+    tmp_path: Path, monkeypatch
+):
+    """P1 regression (film.py:889): missing clip on Shot 1 must not drop Shot 2's unconfirmed task."""
+    out = tmp_path / "missing_s1_pending_s2"
+    (out / "shot-001").mkdir(parents=True)
+    (out / "shot-002").mkdir(parents=True)
+
+    project = Project(
+        title="Missing Prefix With Pending Tail",
+        seed=810,
+        shots=[
+            {"prompt": "shot one", "takes": 1, "allow_static": True, "threshold": 10},
+            {"prompt": "shot two", "takes": 1, "allow_static": True, "threshold": 10},
+        ],
+    )
+    missing_clip = out / "shot-001" / "deleted-take-01.mp4"
+    prior_report = {
+        "provider": "mock",
+        "steps": None,
+        "flow_shift": None,
+        "vision_model": None,
+        "auto_flow_qa": False,
+        "seam_psnr_warn": 25.0,
+        "project": project.model_dump(mode="json"),
+        "status": "failed",
+        "shots": [
+            {
+                "scene": None,
+                "anchor_shot": None,
+                "seed_base": 810,
+                "selected": "take-01",
+                "takes": [
+                    {
+                        "name": "take-01",
+                        "seed": 810,
+                        "status": "selected",
+                        "eligible": True,
+                        "score": 80.0,
+                        "inspection": {"clip_path": str(missing_clip)},
+                    }
+                ],
+            },
+            {
+                "scene": None,
+                "anchor_shot": None,
+                "seed_base": 822,
+                "takes": [
+                    {
+                        "name": "take-01",
+                        "seed": 822,
+                        "status": "uncertain",
+                        "error": "network timeout after submit",
+                    }
+                ],
+            },
+        ],
+    }
+    (out / "report.json").write_text(json.dumps(prior_report))
+
+    # Resuming must re-render Shot 1 cleanly, then STOP at Shot 2 due to its uncertain task (no duplicate submit!)
+    with pytest.raises(Exception, match="uncertain|unconfirmed|take-01"):
+        asyncio.run(film.produce(project, out, Settings(h3_provider="mock"), resume=True))
+
+    after = json.loads((out / "report.json").read_text())
+    assert len(after["shots"]) == 2
+    assert after["shots"][1]["takes"][0]["status"] == "uncertain"
+
+
+def test_resume_invalidates_old_clip_when_ratio_resolution_or_duration_changes(tmp_path: Path):
+    """P1 regression (film.py:834): changing 10s landscape -> 5s portrait must NOT reuse old clip."""
+    good = _make_video(tmp_path / "old_10s_16x9.mp4", flicker=False, duration=1)
+    out = tmp_path / "changed_params"
+    s1_clip = out / "shot-001" / "take-01.mp4"
+    (out / "shot-001").mkdir(parents=True)
+    s1_clip.write_bytes(good.read_bytes())
+
+    project = Project(
+        title="Param Change",
+        seed=900,
+        shots=[{"prompt": "wide skyline", "duration": 10, "takes": 1, "allow_static": True}],
+    )
+    insp = {
+        "name": "take-01", "clip_path": str(s1_clip), "contact_sheet_path": None,
+        "width": 1280, "height": 720, "video_duration_s": 10.0, "audio_duration_s": 10.0,
+        "av_sync_drift_s": 0.0, "mean_luma": 80.0, "motion_score": 1.0, "seam_psnr_db": None, "passed": True,
+    }
+    old_settings = Settings(h3_provider="mock", h3_ratio="16:9", h3_resolution="768P", h3_max_duration=15)
+    new_settings = Settings(h3_provider="mock", h3_ratio="9:16", h3_resolution="480P", h3_max_duration=5)
+
+    # Case 1: With generation_config recorded
+    prior_with_cfg = {
+        "provider": "mock",
+        "steps": None,
+        "flow_shift": None,
+        "vision_model": None,
+        "generation_config": film._generation_config(old_settings, provider="mock", vision=False),
+        "project": project.model_dump(mode="json"),
+        "shots": [
+            {
+                "scene": None, "anchor_shot": None, "seed_base": 900, "selected": "take-01",
+                "plan": {"mode": "t2v", "duration": 10, "resolution": "768P", "ratio": "16:9"},
+                "takes": [{"name": "take-01", "seed": 900, "status": "selected", "eligible": True, "score": 85.0, "inspection": insp}],
+            }
+        ],
+    }
+    (out / "report.json").write_text(json.dumps(prior_with_cfg))
+    comp1, inc1, _ = film._load_resumed_state(out, project, new_settings, vision=False, auto_flow_qa=False)
+    assert comp1 == {} and inc1 == {}
+
+    # Case 2: Legacy report without generation_config (must still catch plan duration/ratio mismatch!)
+    prior_legacy = {k: v for k, v in prior_with_cfg.items() if k != "generation_config"}
+    (out / "report.json").write_text(json.dumps(prior_legacy))
+    comp2, inc2, _ = film._load_resumed_state(out, project, new_settings, vision=False, auto_flow_qa=False)
+    assert comp2 == {} and inc2 == {}
+
+
+def test_film_context_extract_timeline_handles_late_dialogue_precision():
+    """P2 regression (film_context.py:47): 4.999s dialogue in a 5s shot must not round to (5.0, 5.0)."""
+    from realizer.context_ir.film_context import shot_to_control_plan
+
+    project = Project.model_validate(
+        {
+            "title": "Late Cue",
+            "actors": {"Lin": {"appearance": "short hair"}},
+            "shots": [
+                {
+                    "prompt": "Lin whispers at the very end",
+                    "duration": 5,
+                    "cast": {"Lin": {}},
+                    "dialogue": [{"actor": "Lin", "text": "走吧", "start": 4.999}],
+                }
+            ],
+        }
+    )
+    ir = shot_to_control_plan(project, 1)
+    assert len(ir.timeline) == 1
+    t0, t1 = ir.timeline[0].time
+    assert t0 < t1 and t0 == pytest.approx(4.999) and t1 == pytest.approx(5.0)
+
