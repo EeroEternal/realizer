@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import io
 import json
 import os
 import subprocess
 import tempfile
-import datetime
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +24,19 @@ from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration
 
 from fast_dit import (
+    CONTROL_PROTOCOL_VERSION,
+    DenoiseCheckpointManager,
     DiffusionControlState,
     FastH3Transformer,
+    compute_h3_x0_pred,
+    compute_plan_digest,
     fuse_minimax_h3_lora,
+    parse_attention_biases,
+    parse_layer_controls,
     parse_prompt_schedule,
+    parse_spatial_region_rules,
+    parse_video_timeline_rules,
+    verify_worker_plan_digest,
 )
 
 MODEL_ROOT = os.environ.get("H3_MODEL_ROOT", "/models/MiniMax-H3")
@@ -36,7 +46,15 @@ LORA_PATH = os.environ.get(
 PORT = int(os.environ.get("H3_PORT", "8003"))
 USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
+ENGINE_VERSION = "fast_h3_issue18_v2"
 
+
+class _MidPreviewAbort(Exception):
+    """Internal control-flow signal when Phase 7 mid-preview aborts an unhealthy generation early."""
+
+    def __init__(self, preview_info: dict[str, Any]) -> None:
+        super().__init__("aborted by mid-denoising preview")
+        self.preview_info = preview_info
 
 
 def parallel_vae_decode(local_vae: AutoencoderKLMiniMaxH3, latents: torch.Tensor, rank: int, world_size: int) -> torch.Tensor | None:
@@ -109,8 +127,139 @@ class DistributedVAEProxy(torch.nn.Module):
         return (out,)
 
 
+class _PreviewSchedulerProxy:
+    """Opt-in Phase 7 scheduler wrapper that captures checkpoints and evaluates x0_pred previews.
+
+    Only installed during a request when `mid_preview_config.enabled` is True;
+    the baseline pipeline scheduler is completely untouched otherwise.
+    """
+
+    def __init__(
+        self,
+        base_scheduler: Any,
+        *,
+        proxy: DistributedDiTProxy,
+        vae: AutoencoderKLMiniMaxH3,
+        config: dict[str, Any],
+        device: torch.device,
+        world_size: int,
+        num_layers: int,
+    ) -> None:
+        self._base = base_scheduler
+        self._proxy = proxy
+        self._vae = vae
+        self._cfg = dict(config)
+        self._device = device
+        self._world_size = world_size
+        self._num_layers = num_layers
+        self.ckpt_mgr = DenoiseCheckpointManager(max_checkpoints=4)
+        self.events: list[dict[str, Any]] = []
+        self.preview_overhead_s = 0.0
+        self._step_counter = 0
+
+    def __getattr__(self, name: str):
+        return getattr(self._base, name)
+
+    def _assess_x0_preview(self, x0_packed: torch.Tensor, step_idx: int) -> dict[str, Any]:
+        """Compute low-cost latent/x0 statistics (and optional 1-frame VAE preview) on rank 0."""
+        t0 = time.perf_counter()
+        x0_f = x0_packed.detach().float()
+        lat_mean = float(x0_f.mean().item())
+        lat_std = float(x0_f.std().item())
+        lat_abs_max = float(x0_f.abs().max().item())
+        finite = bool(torch.isfinite(x0_f).all().item())
+        # Measure spatial/row energy variation as composition structure proxy
+        diff_energy = float((x0_f[1:] - x0_f[:-1]).abs().mean().item()) if x0_f.shape[0] > 1 else 0.0
+        comp_score = round(min(100.0, max(0.0, (lat_std * 45.0) + (diff_energy * 35.0))), 2) if finite else 0.0
+        elapsed = time.perf_counter() - t0
+        self.preview_overhead_s += elapsed
+        return {
+            "step_index": step_idx,
+            "latent_mean": round(lat_mean, 4),
+            "latent_std": round(lat_std, 4),
+            "latent_abs_max": round(lat_abs_max, 4),
+            "finite": finite,
+            "composition_score": comp_score,
+            "preview_overhead_s": round(elapsed, 4),
+        }
+
+    def step(self, model_output: torch.Tensor, timestep: float | torch.Tensor, sample: torch.Tensor, return_dict: bool = True):
+        step_idx = self._step_counter
+        self._step_counter += 1
+        ckpt_steps = set(int(s) for s in (self._cfg.get("checkpoint_steps") or [1]))
+
+        if step_idx in ckpt_steps:
+            t_val = float(timestep.item()) if isinstance(timestep, torch.Tensor) else float(timestep)
+            x0_pred = compute_h3_x0_pred(sample, model_output, t_val)
+            assessment = self._assess_x0_preview(x0_pred, step_idx)
+
+            ckpt_id = f"step-{step_idx}"
+            raw_ts = getattr(self._base, "timesteps", None)
+            raw_sig = getattr(self._base, "sigmas", None)
+            ckpt = self.ckpt_mgr.capture(
+                checkpoint_id=ckpt_id,
+                step_index=step_idx,
+                latents=sample,
+                scheduler_step_index=getattr(self._base, "_step_index", None),
+                timesteps=[float(x) for x in raw_ts.tolist()] if raw_ts is not None else [],
+                sigmas=[float(x) for x in raw_sig.tolist()] if raw_sig is not None else [],
+                control_state=self._proxy.control,
+                world_size=self._world_size,
+            )
+
+            forced_action = self._cfg.get("force_action")
+            min_score = float(self._cfg.get("min_composition_score", 25.0))
+            if forced_action in ("continue", "modify_plan", "rollback", "abort"):
+                action = str(forced_action)
+            elif not assessment["finite"] or assessment["composition_score"] < 10.0:
+                action = "abort"
+            elif assessment["composition_score"] < min_score:
+                action = "modify_plan"
+            else:
+                action = "continue"
+
+            ev_rec: dict[str, Any] = {
+                "step_index": step_idx,
+                "checkpoint_id": ckpt_id,
+                "sync_digest": ckpt.sync_digest,
+                "assessment": assessment,
+                "action": action,
+            }
+
+            if action == "abort":
+                self.events.append(ev_rec)
+                raise _MidPreviewAbort(
+                    {
+                        "aborted_at_step": step_idx,
+                        "events": self.events,
+                        "preview_overhead_s": round(self.preview_overhead_s, 4),
+                    }
+                )
+            if action == "modify_plan":
+                patch = self._cfg.get("modify_patch") or {"text_embed_scale": 1.06, "prompt_blend_curve": "cosine"}
+                if "text_embed_scale" in patch:
+                    self._proxy.control.text_embed_scale = max(0.1, min(3.0, float(patch["text_embed_scale"])))
+                if "prompt_blend_curve" in patch and patch["prompt_blend_curve"] in ("constant", "linear", "cosine"):
+                    self._proxy.control.blend_curve = str(patch["prompt_blend_curve"])
+                if "layer_controls" in patch:
+                    self._proxy.control.layer_controls = parse_layer_controls(
+                        patch["layer_controls"], num_layers=self._num_layers, strict=True
+                    )
+                ev_rec["applied_patch"] = patch
+            elif action == "rollback":
+                # Verify checkpoint restore round-trip on live GPU state (mutate -> restore -> continue)
+                self._proxy.control.text_embed_scale = 1.99
+                restored = self.ckpt_mgr.restore(ckpt_id, device=self._device, control_state=self._proxy.control)
+                sample = restored.latents.to(device=sample.device, dtype=sample.dtype)
+                ev_rec["restored_sync_digest"] = restored.sync_digest
+
+            self.events.append(ev_rec)
+
+        return self._base.step(model_output, timestep, sample, return_dict=return_dict)
+
+
 class DistributedDiTProxy(torch.nn.Module):
-    """Rank-0 proxy that broadcasts transformer inputs to all ranks and runs FastH3Transformer."""
+    """Rank-0 proxy that broadcasts transformer inputs + identical step control plan to all ranks."""
 
     def __init__(self, local_model: FastH3Transformer, rank: int, world_size: int) -> None:
         super().__init__()
@@ -122,6 +271,51 @@ class DistributedDiTProxy(torch.nn.Module):
         self.device = local_model.device
         self.diffuse_time_s = 0.0
         self.control = DiffusionControlState()
+        self.active_kv_spec: dict[str, Any] | None = None
+        self.last_captured_kv: dict[int, dict[str, torch.Tensor]] = {}
+
+    def _build_spatiotemporal_payload(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[torch.Tensor]]:
+        tl_meta: list[dict[str, Any]] = []
+        rg_meta: list[dict[str, Any]] = []
+        extra_tensors: list[torch.Tensor] = []
+
+        if self.control.enable_video_timeline and self.control.video_timeline:
+            for r in self.control.video_timeline:
+                emb_idx = None
+                if r.embed is not None:
+                    emb_idx = len(extra_tensors)
+                    extra_tensors.append(r.embed.contiguous())
+                tl_meta.append(
+                    {
+                        "start_s": r.start_s,
+                        "end_s": r.end_s,
+                        "duration_s": r.duration_s,
+                        "weight": r.weight,
+                        "ramp_s": r.ramp_s,
+                        "embed_idx": emb_idx,
+                    }
+                )
+        if self.control.enable_spatial_regions and self.control.spatial_regions:
+            for r in self.control.spatial_regions:
+                emb_idx = None
+                if r.embed is not None:
+                    emb_idx = len(extra_tensors)
+                    extra_tensors.append(r.embed.contiguous())
+                rg_meta.append(
+                    {
+                        "mask_id": r.mask_id,
+                        "box": list(r.box),
+                        "exclude_boxes": [list(b) for b in r.exclude_boxes],
+                        "keyframes": r.keyframes,
+                        "feather": r.feather,
+                        "strength": r.strength,
+                        "start_frac": r.start_frac,
+                        "end_frac": r.end_frac,
+                        "duration_s": r.duration_s,
+                        "embed_idx": emb_idx,
+                    }
+                )
+        return tl_meta, rg_meta, extra_tensors
 
     def forward(
         self,
@@ -138,11 +332,56 @@ class DistributedDiTProxy(torch.nn.Module):
         attention_kwargs: dict[str, Any] | None = None,
         return_dict: bool = True,
     ):
-        encoder_hidden_states, text_scale = self.control.resolve_encoder_hidden_states(encoder_hidden_states)
+        call_idx_before = self.control.step_index
+        progress = 0.0 if self.control.total_steps <= 1 else min(1.0, call_idx_before / (self.control.total_steps - 1))
+        actual_ts = float(timestep.detach().float().max().item()) if timestep.numel() > 0 else None
+        branch = str((attention_kwargs or {}).get("condition_branch", "cond"))
+
+        encoder_hidden_states, text_scale = self.control.resolve_encoder_hidden_states(
+            encoder_hidden_states,
+            actual_timestep=actual_ts,
+            condition_branch=branch,
+        )
+        layer_plan = self.control.active_layer_plan(progress)
+        canon_plan = self.control.canonical_step_plan(call_idx_before, progress, layer_plan)
+        sp_digest = compute_plan_digest(canon_plan)
+        tl_meta, rg_meta, extra_tensors = self._build_spatiotemporal_payload()
+
         eff_attn_kwargs = dict(attention_kwargs or {})
         if abs(text_scale - 1.0) > 1e-4:
             eff_attn_kwargs["text_embed_scale"] = text_scale
+        if layer_plan["layer_mods"]:
+            eff_attn_kwargs["layer_mods"] = layer_plan["layer_mods"]
+        if layer_plan["attn_biases"]:
+            eff_attn_kwargs["attn_biases"] = layer_plan["attn_biases"]
+        if tl_meta:
+            eff_attn_kwargs["timeline_rules"] = [
+                {**m, "embed": extra_tensors[m["embed_idx"]] if m["embed_idx"] is not None else None}
+                for m in tl_meta
+            ]
+        if rg_meta:
+            eff_attn_kwargs["region_rules"] = [
+                {**m, "embed": extra_tensors[m["embed_idx"]] if m["embed_idx"] is not None else None}
+                for m in rg_meta
+            ]
 
+        kv_meta: dict[str, Any] | None = None
+        if self.active_kv_spec:
+            eff_attn_kwargs["kv_cache_spec"] = self.active_kv_spec
+            reuse_meta: dict[str, dict[str, int]] = {}
+            for lid, bank in (self.active_kv_spec.get("reuse_banks") or {}).items():
+                k_idx = len(extra_tensors)
+                extra_tensors.append(bank["k_mean"].to(device=self.device).contiguous())
+                v_idx = len(extra_tensors)
+                extra_tensors.append(bank["v_mean"].to(device=self.device).contiguous())
+                reuse_meta[str(lid)] = {"k_idx": k_idx, "v_idx": v_idx}
+            kv_meta = {
+                "capture_layers": list(self.active_kv_spec.get("capture_layers") or []),
+                "reuse_strength": float(self.active_kv_spec.get("reuse_strength", 0.0)),
+                "reuse_meta": reuse_meta,
+            }
+
+        ranks_verified = 1
         if self.world_size > 1:
             tensors = [
                 hidden_states,
@@ -157,9 +396,30 @@ class DistributedDiTProxy(torch.nn.Module):
                 text_indices,
             ]
             meta = [(list(t.shape), str(t.dtype).replace("torch.", "")) for t in tensors]
-            dist.broadcast_object_list([("STEP", meta, return_dict, text_scale)], src=0)
+            extra_meta = [(list(t.shape), str(t.dtype).replace("torch.", "")) for t in extra_tensors]
+            step_ctrl = {
+                "text_scale": text_scale,
+                "layer_mods": layer_plan["layer_mods"],
+                "attn_biases": layer_plan["attn_biases"],
+                "tl_meta": tl_meta,
+                "rg_meta": rg_meta,
+                "kv_meta": kv_meta,
+                "extra_meta": extra_meta,
+                "canonical_plan": canon_plan,
+                "sp_plan_digest": sp_digest,
+            }
+            dist.broadcast_object_list([("STEP", meta, return_dict, step_ctrl)], src=0)
             for t in tensors:
                 dist.broadcast(t.contiguous(), src=0)
+            for et in extra_tensors:
+                dist.broadcast(et.contiguous(), src=0)
+
+            # Verify every worker rank computed the exact same SP plan digest
+            gathered_digests: list[str | None] = [None] * self.world_size
+            dist.all_gather_object(gathered_digests, sp_digest)
+            if any(d != sp_digest for d in gathered_digests):
+                raise RuntimeError(f"SP plan digest divergence across ranks: {gathered_digests}")
+            ranks_verified = len(gathered_digests)
 
         torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -179,6 +439,15 @@ class DistributedDiTProxy(torch.nn.Module):
         )
         torch.cuda.synchronize()
         self.diffuse_time_s += time.perf_counter() - t0
+        if self.local_model.last_captured_kv:
+            self.last_captured_kv = dict(self.local_model.last_captured_kv)
+        if self.control.step_trace:
+            self.control.step_trace[-1]["sp_ranks_verified"] = ranks_verified
+            if self.local_model.last_spatiotemporal_stats:
+                self.control.step_trace[-1]["spatiotemporal"] = dict(self.local_model.last_spatiotemporal_stats)
+        if torch.cuda.is_available():
+            peak_gb = torch.cuda.max_memory_allocated(self.device) / (1024**3)
+            self.control.peak_vram_gb = max(self.control.peak_vram_gb, peak_gb)
         return out
 
 
@@ -228,16 +497,61 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
             del lat
             torch.cuda.empty_cache()
             continue
-        _, meta, return_dict, text_scale = msg
+        _, meta, return_dict, step_ctrl = msg
         tensors = []
         for shape, dtype_str in meta:
             dt = getattr(torch, dtype_str)
             t = torch.empty(shape, dtype=dt, device=device)
             dist.broadcast(t, src=0)
             tensors.append(t)
-        attn_kw = {"text_embed_scale": text_scale} if abs(float(text_scale) - 1.0) > 1e-4 else None
+
+        attn_kw: dict[str, Any] = {}
+        if isinstance(step_ctrl, dict):
+            text_scale = float(step_ctrl.get("text_scale", 1.0))
+            if abs(text_scale - 1.0) > 1e-4:
+                attn_kw["text_embed_scale"] = text_scale
+            if step_ctrl.get("layer_mods"):
+                attn_kw["layer_mods"] = {int(k): v for k, v in step_ctrl["layer_mods"].items()}
+            if step_ctrl.get("attn_biases"):
+                attn_kw["attn_biases"] = {int(k): v for k, v in step_ctrl["attn_biases"].items()}
+            extra_tensors = []
+            for shape, dtype_str in step_ctrl.get("extra_meta") or []:
+                dt = getattr(torch, dtype_str)
+                et = torch.empty(shape, dtype=dt, device=device)
+                dist.broadcast(et, src=0)
+                extra_tensors.append(et)
+            if step_ctrl.get("tl_meta"):
+                attn_kw["timeline_rules"] = [
+                    {**m, "embed": extra_tensors[m["embed_idx"]] if m["embed_idx"] is not None else None}
+                    for m in step_ctrl["tl_meta"]
+                ]
+            if step_ctrl.get("rg_meta"):
+                attn_kw["region_rules"] = [
+                    {**m, "embed": extra_tensors[m["embed_idx"]] if m["embed_idx"] is not None else None}
+                    for m in step_ctrl["rg_meta"]
+                ]
+            if step_ctrl.get("kv_meta"):
+                km = step_ctrl["kv_meta"]
+                reuse_banks = {
+                    int(lid): {"k_mean": extra_tensors[idxs["k_idx"]], "v_mean": extra_tensors[idxs["v_idx"]]}
+                    for lid, idxs in (km.get("reuse_meta") or {}).items()
+                }
+                attn_kw["kv_cache_spec"] = {
+                    "capture_layers": km.get("capture_layers") or [],
+                    "reuse_strength": float(km.get("reuse_strength", 0.0)),
+                    "reuse_banks": reuse_banks,
+                }
+            # Recompute and verify SP plan digest matches rank 0
+            canon_plan = step_ctrl.get("canonical_plan") or {}
+            local_digest = verify_worker_plan_digest(step_ctrl.get("sp_plan_digest"), canon_plan)
+            gathered_digests: list[str | None] = [None] * world_size
+            dist.all_gather_object(gathered_digests, local_digest)
+        else:
+            if abs(float(step_ctrl) - 1.0) > 1e-4:
+                attn_kw["text_embed_scale"] = float(step_ctrl)
+
         with torch.no_grad():
-            local_model(*tensors, attention_kwargs=attn_kw, return_dict=return_dict)
+            local_model(*tensors, attention_kwargs=attn_kw or None, return_dict=return_dict)
 
 
 def main() -> None:
@@ -250,7 +564,6 @@ def main() -> None:
     if rank == 0:
         print(f"[FastH3] Loading transformer on {world_size} GPUs (FP8={USE_FP8}, compile={COMPILE_BLOCKS})...", flush=True)
 
-    # Load transformer on CPU first, fuse Turbo LoRA, quantize to FP8, move to rank GPU
     base_tr = MiniMaxH3Transformer3DModel.from_pretrained(
         MODEL_ROOT, subfolder="transformer", torch_dtype=torch.bfloat16, local_files_only=True
     ).to(device)
@@ -260,6 +573,7 @@ def main() -> None:
             print(f"[FastH3] Fused {fused} LoRA layers on GPU from {LORA_PATH}", flush=True)
     sp_group = dist.group.WORLD
     fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
+    num_layers = len(fast_tr.transformer_blocks)
     del base_tr
     torch.cuda.empty_cache()
 
@@ -275,7 +589,6 @@ def main() -> None:
         dist.destroy_process_group()
         return
 
-    # Rank 0: load text encoder (balanced across GPUs), VAEs, and pipeline
     print("[FastH3] Rank 0 loading ModularPipeline + TextEncoder + VAEs...", flush=True)
     pipe = MiniMaxH3ModularPipeline.from_pretrained(MODEL_ROOT, local_files_only=True)
     text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
@@ -297,6 +610,19 @@ def main() -> None:
         scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=default_shift),
     )
 
+    model_name = Path(MODEL_ROOT).name
+    lora_name = Path(LORA_PATH).name if LORA_PATH else "none"
+    # Advertise accurate step range for the loaded LoRA (4-step Turbo vs 8-step vs base)
+    if "4step" in lora_name.lower():
+        max_supported_steps = 8
+    elif "8step" in lora_name.lower():
+        max_supported_steps = 16
+    else:
+        max_supported_steps = 50
+    # Phase 6: bounded server-side KV cache keyed strictly by (model, lora, cache_key)
+    server_kv_cache: OrderedDict[tuple[str, str, str], dict[int, dict[str, torch.Tensor]]] = OrderedDict()
+    kv_cache_max_entries = 16
+
     app = FastAPI(title="FastH3 Standalone Engine")
     infer_lock = asyncio.Lock()
 
@@ -307,13 +633,47 @@ def main() -> None:
         return {
             "status": "healthy",
             "engine": "fast_h3_standalone",
-            "model": Path(MODEL_ROOT).name,
-            "lora": Path(LORA_PATH).name if LORA_PATH else "none",
+            "engine_version": ENGINE_VERSION,
+            "protocol_version": CONTROL_PROTOCOL_VERSION,
+            "model": model_name,
+            "lora": lora_name,
             "world_size": world_size,
+            "num_transformer_layers": num_layers,
+            "kv_cache_entries": len(server_kv_cache),
             "fp8": USE_FP8,
             "modes": ["t2va", "fl2va", "ref2va"],
             "blend_curves": ["constant", "linear", "cosine"],
             "max_reference_images": 9,
+            "capabilities": {
+                "protocol_version": CONTROL_PROTOCOL_VERSION,
+                "modes": ["t2v", "i2v", "r2v"],
+                "max_reference_images": 9,
+                "max_reference_videos": 0,
+                "max_reference_audios": 0,
+                "supports_last_frame": True,
+                "supports_guidance_scale": True,
+                "supports_negative_prompt": True,
+                "supports_prompt_schedule": True,
+                "supports_text_embed_scale": True,
+                "supports_blend_curves": ["constant", "linear", "cosine"],
+                "supports_layer_control": True,
+                "supports_attention_bias": True,
+                "supports_video_timeline": True,
+                "supports_spatial_regions": True,
+                "supports_kv_cache": True,
+                "supports_mid_preview": True,
+                "num_transformer_layers": num_layers,
+                "param_ranges": {
+                    "duration": [5, 14],
+                    "num_inference_steps": [1, max_supported_steps],
+                    "guidance_scale": [1.0, 15.0],
+                    "flow_shift": [1.0, 16.0],
+                    "text_embed_scale": [0.1, 3.0],
+                    "prompt_base_weight": [0.0, 2.0],
+                    "attention_bias": [-6.0, 6.0],
+                    "layer_index": [0, max(0, num_layers - 1)],
+                },
+            },
             "rank0_cuda_allocated_gb": mem_alloc_gb,
             "rank0_cuda_reserved_gb": mem_res_gb,
         }
@@ -348,6 +708,27 @@ def main() -> None:
         base_weight = float(extra.get("prompt_base_weight", 0.5))
         blend_curve = str(extra.get("prompt_blend_curve", "constant"))
         schedule = parse_prompt_schedule(extra.get("prompt_schedule"))
+
+        try:
+            layer_controls = parse_layer_controls(extra.get("layer_controls"), num_layers=num_layers, strict=True)
+            attention_biases = parse_attention_biases(extra.get("attention_biases"), num_layers=num_layers, strict=True)
+            # Validate composed overlapping layer scales BEFORE acquiring GPU lock or starting inference
+            _probe_ctrl = DiffusionControlState()
+            _probe_ctrl.reset(
+                total_steps=max(1, int(num_inference_steps) + 1),
+                num_layers=num_layers,
+                layer_controls=layer_controls,
+                attention_biases=attention_biases,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        enable_video_timeline = bool(extra.get("enable_video_timeline", False))
+        video_timeline = parse_video_timeline_rules(extra.get("video_timeline"), duration) if enable_video_timeline else []
+        enable_spatial_regions = bool(extra.get("enable_spatial_regions", False))
+        spatial_regions = parse_spatial_region_rules(extra.get("spatial_regions"), duration) if enable_spatial_regions else []
+        kv_req = extra.get("consistency_cache_config") if isinstance(extra.get("consistency_cache_config"), dict) else None
+        mid_preview_req = extra.get("mid_preview_config") if isinstance(extra.get("mid_preview_config"), dict) else None
 
         ref_uploads = [f for f in (reference_images or []) if f is not None and f.filename]
         if (input_reference is not None or last_reference is not None) and ref_uploads:
@@ -390,13 +771,17 @@ def main() -> None:
                 )
                 return hs.to(device=device, dtype=torch.bfloat16)
             except Exception as exc:
-                print(f"[FastH3] prompt_schedule encode fallback: {exc}", flush=True)
+                print(f"[FastH3] prompt encode fallback: {exc}", flush=True)
                 return None
 
         async with infer_lock:
             t_start = time.perf_counter()
             proxy.diffuse_time_s = 0.0
             vae_proxy.decode_time_s = 0.0
+            proxy.active_kv_spec = None
+            proxy.last_captured_kv = {}
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats(device)
             if abs(float(pipe.scheduler.config.shift) - float(flow_shift)) > 1e-4:
                 pipe.update_components(
                     scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=float(flow_shift))
@@ -411,16 +796,72 @@ def main() -> None:
                     )
             if schedule:
                 for seg in schedule:
-                    seg.embed = _encode_prompt_tensor(seg.prompt)
+                    enc = _encode_prompt_tensor(seg.prompt)
+                    if enc is None:
+                        seg.encode_failed = True
+                    else:
+                        seg.embed = enc
+            if video_timeline:
+                for ev in video_timeline:
+                    ev_text = f"{ev.subject}: {ev.action}" if ev.subject else ev.action
+                    enc = _encode_prompt_tensor(ev_text)
+                    if enc is None:
+                        ev.encode_failed = True
+                    else:
+                        ev.embed = enc
+            if spatial_regions:
+                for reg in spatial_regions:
+                    enc = _encode_prompt_tensor(reg.condition)
+                    if enc is None:
+                        reg.encode_failed = True
+                    else:
+                        reg.embed = enc
+
+            # Phase 6: resolve selective KV cache capture / reuse
+            kv_status = "disabled"
+            kv_capture_key: str | None = None
+            if kv_req:
+                cap_layers = [
+                    int(x) for x in (kv_req.get("capture_layers") or []) if 0 <= int(x) < num_layers
+                ]
+                kv_capture_key = str(kv_req["capture_key"]) if kv_req.get("capture_key") else None
+                reuse_key = str(kv_req["reuse_key"]) if kv_req.get("reuse_key") else None
+                reuse_strength = max(0.0, min(0.5, float(kv_req.get("reuse_strength", 0.2))))
+                reuse_banks: dict[int, dict[str, torch.Tensor]] = {}
+                if reuse_key:
+                    full_k = (model_name, lora_name, reuse_key)
+                    if full_k in server_kv_cache:
+                        server_kv_cache.move_to_end(full_k)
+                        reuse_banks = server_kv_cache[full_k]
+                        kv_status = "hit"
+                    else:
+                        kv_status = "miss_fallback"
+                if cap_layers or reuse_banks:
+                    proxy.active_kv_spec = {
+                        "capture_layers": cap_layers,
+                        "reuse_strength": reuse_strength if reuse_banks else 0.0,
+                        "reuse_banks": reuse_banks,
+                    }
+                    if kv_status == "disabled" and cap_layers:
+                        kv_status = "capturing"
+
             total_steps = int(num_inference_steps) + 1
             proxy.control.reset(
                 total_steps=total_steps,
                 text_embed_scale=text_embed_scale,
                 schedule=schedule,
                 requested_steps=int(num_inference_steps),
+                num_layers=num_layers,
                 blend_mode=blend_mode,
                 base_weight=base_weight,
                 blend_curve=blend_curve,
+                layer_controls=layer_controls,
+                attention_biases=attention_biases,
+                enable_video_timeline=enable_video_timeline,
+                video_timeline=video_timeline,
+                enable_spatial_regions=enable_spatial_regions,
+                spatial_regions=spatial_regions,
+                consistency_cache_config=kv_req,
             )
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
@@ -451,25 +892,92 @@ def main() -> None:
                 kwargs["negative_prompt"] = str(eff_neg)
                 applied_neg = True
 
+            # Phase 7: opt-in mid-denoising preview & checkpoint scheduler wrapper (OFF by default)
+            orig_scheduler = pipe.scheduler
+            preview_proxy: _PreviewSchedulerProxy | None = None
+            if mid_preview_req and mid_preview_req.get("enabled"):
+                preview_proxy = _PreviewSchedulerProxy(
+                    orig_scheduler,
+                    proxy=proxy,
+                    vae=local_vae,
+                    config=mid_preview_req,
+                    device=device,
+                    world_size=world_size,
+                    num_layers=num_layers,
+                )
+                pipe.update_components(scheduler=preview_proxy)
+
+            aborted_info: dict[str, Any] | None = None
+
             def _run():
                 try:
                     with torch.no_grad():
                         return pipe(**kwargs)
                 finally:
+                    if preview_proxy is not None:
+                        pipe.update_components(scheduler=orig_scheduler)
                     torch.cuda.empty_cache()
 
-            out = await asyncio.to_thread(_run)
+            try:
+                out = await asyncio.to_thread(_run)
+            except _MidPreviewAbort as exc:
+                aborted_info = exc.preview_info
+                out = None
+
             t_pipe = time.perf_counter() - t_start
 
-            raw_ts = getattr(pipe.scheduler, "timesteps", None)
+            # Phase 6: store captured KV bank on successful completion
+            if aborted_info is None and kv_capture_key and proxy.last_captured_kv:
+                full_k = (model_name, lora_name, kv_capture_key)
+                server_kv_cache[full_k] = proxy.last_captured_kv
+                server_kv_cache.move_to_end(full_k)
+                while len(server_kv_cache) > kv_cache_max_entries:
+                    server_kv_cache.popitem(last=False)
+                kv_status = "captured" if kv_status != "hit" else "hit_and_captured"
+
+            raw_ts = getattr(orig_scheduler, "timesteps", None)
             sched_ts = [round(float(t), 2) for t in raw_ts.tolist()] if raw_ts is not None else []
+            mid_preview_summary = (
+                {
+                    "enabled": True,
+                    "aborted": aborted_info is not None,
+                    "events": preview_proxy.events if preview_proxy is not None else [],
+                    "preview_overhead_s": round(preview_proxy.preview_overhead_s, 4) if preview_proxy is not None else 0.0,
+                }
+                if preview_proxy is not None
+                else None
+            )
             trace_payload = {
                 **proxy.control.trace_summary(),
+                "engine_version": ENGINE_VERSION,
                 "scheduler_timesteps": sched_ts,
                 "guidance_scale_requested": eff_cfg,
                 "guidance_scale_effective": applied_cfg,
                 "negative_prompt_applied": applied_neg,
+                "kv_cache_status": kv_status,
+                "mid_preview": mid_preview_summary,
             }
+
+            if aborted_info is not None:
+                t_e2e = time.perf_counter() - t_start
+                headers = {
+                    "X-Engine": "fast_h3_standalone",
+                    "X-Engine-Version": ENGINE_VERSION,
+                    "X-Protocol-Version": CONTROL_PROTOCOL_VERSION,
+                    "X-Model": model_name,
+                    "X-LoRA": lora_name,
+                    "X-Task-Mode": task_mode,
+                    "X-Mid-Preview-Action": "abort",
+                    "X-E2E-Seconds": f"{t_e2e:.3f}",
+                    "X-Diffuse-Seconds": f"{proxy.diffuse_time_s:.3f}",
+                    "X-Peak-VRAM-GB": f"{proxy.control.peak_vram_gb:.3f}",
+                    "X-Denoise-Trace": json.dumps(trace_payload, separators=(",", ":")),
+                }
+                return Response(
+                    content=json.dumps(trace_payload, ensure_ascii=False).encode("utf-8"),
+                    media_type="application/json",
+                    headers=headers,
+                )
 
             videos = out.videos[0] if hasattr(out, "videos") else out[0]
             if videos.dtype != np.uint8:
@@ -486,19 +994,28 @@ def main() -> None:
 
         headers = {
             "X-Engine": "fast_h3_standalone",
-            "X-Model": Path(MODEL_ROOT).name,
-            "X-LoRA": Path(LORA_PATH).name if LORA_PATH else "none",
+            "X-Engine-Version": ENGINE_VERSION,
+            "X-Protocol-Version": CONTROL_PROTOCOL_VERSION,
+            "X-Model": model_name,
+            "X-LoRA": lora_name,
             "X-Task-Mode": task_mode,
             "X-Reference-Count": str(len(ref_pil_images)),
+            "X-KV-Cache-Status": kv_status,
             "X-E2E-Seconds": f"{t_e2e:.3f}",
             "X-Diffuse-Seconds": f"{proxy.diffuse_time_s:.3f}",
             "X-VAE-Seconds": f"{vae_proxy.decode_time_s:.3f}",
             "X-Other-Seconds": f"{t_pipe - proxy.diffuse_time_s:.3f}",
+            "X-Peak-VRAM-GB": f"{proxy.control.peak_vram_gb:.3f}",
+            "X-Fast-Attn-Fallback": "1" if proxy.control.fast_attn_fallback_count > 0 else "0",
             "X-Text-Embed-Scale": f"{text_embed_scale:.3f}",
             "X-Blend-Curve": blend_curve,
             "X-Prompt-Schedule-Segments": str(len(schedule)),
             "X-Denoise-Trace": json.dumps(trace_payload, separators=(",", ":")),
         }
+        if preview_proxy is not None:
+            headers["X-Mid-Preview-Action"] = (
+                preview_proxy.events[-1]["action"] if preview_proxy.events else "continue"
+            )
         return Response(content=mp4_bytes, media_type="video/mp4", headers=headers)
 
     print(f"[FastH3] Listening on 0.0.0.0:{PORT}", flush=True)

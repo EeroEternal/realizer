@@ -8,6 +8,7 @@ from ..film_project import Spec
 from ..h3 import BACKEND_CAPABILITIES, validate_against_capabilities
 from ..world import ShotPlan
 from .shot_control import ShotControlPlan
+from .spatiotemporal import compile_video_timeline
 
 
 class CompiledShot(Spec):
@@ -132,13 +133,67 @@ def compile_shot_control(ir: ShotControlPlan, provider: str = "omni") -> Compile
     schedule = []
     blend_mode = None
     base_weight = None
-    if ir.prefer_schedule:
+    blend_curve = None
+    num_steps = None
+    guidance_scale = None
+    flow_shift = None
+    text_embed_scale = None
+    negative_prompt = None
+    layer_controls: list[dict] = []
+    attention_biases: list[dict] = []
+    enable_video_timeline = False
+    enable_spatial_regions = False
+    compiled_timeline: list[dict] = []
+    compiled_regions: list[dict] = []
+
+    if ir.diffusion is not None:
+        d = ir.diffusion
+        num_steps = d.num_inference_steps
+        guidance_scale = d.guidance_scale
+        flow_shift = d.flow_shift
+        text_embed_scale = d.text_embed_scale
+        blend_mode = d.prompt_blend_mode
+        blend_curve = d.prompt_blend_curve
+        base_weight = d.prompt_base_weight
+        negative_prompt = d.negative_prompt
+        if d.prompt_schedule:
+            schedule = list(d.prompt_schedule)
+        layer_controls = list(d.layer_controls)
+        attention_biases = list(d.attention_biases)
+        enable_video_timeline = bool(d.enable_video_timeline)
+        enable_spatial_regions = bool(d.enable_spatial_regions)
+
+    if ir.prefer_schedule and not schedule:
         schedule = [
             {"start": 0.0, "end": 0.45, "weight": 1.0, "prompt": early_prompt},
             {"start": 0.45, "end": 1.0, "weight": 1.0, "prompt": late_prompt},
         ]
-        blend_mode = "blend"
-        base_weight = 0.5
+        if blend_mode is None:
+            blend_mode = "blend"
+        if base_weight is None:
+            base_weight = 0.5
+
+    if ir.timeline and (enable_video_timeline or ir.diffusion is not None):
+        raw_events = [
+            {
+                "seconds": list(b.time),
+                "subject": b.subject,
+                "action": b.action,
+                "lighting_cue": b.lighting_cue,
+                "ramp_s": b.ramp_s,
+                "weight": b.weight,
+            }
+            for b in ir.timeline
+        ]
+        compiled_timeline = compile_video_timeline(raw_events, duration_s=float(ir.duration), fps=ir.fps)
+
+    if ir.regions:
+        compiled_regions = [r.model_dump(mode="json") for r in ir.regions]
+        if ir.diffusion is None:
+            enable_spatial_regions = bool(caps.get("supports_spatial_regions"))
+
+    if ir.constraints:
+        adapted.append(f"recorded {len(ir.constraints)} immutable shot constraints")
 
     plan = ShotPlan(
         prompt=full_prompt,
@@ -147,9 +202,21 @@ def compile_shot_control(ir: ShotControlPlan, provider: str = "omni") -> Compile
         last_frame=last_frame,
         reference_images=ref_images,
         duration=ir.duration,
+        num_inference_steps=num_steps,
+        guidance_scale=guidance_scale,
+        flow_shift=flow_shift,
+        text_embed_scale=text_embed_scale,
+        negative_prompt=negative_prompt,
         prompt_schedule=schedule,
         prompt_blend_mode=blend_mode,
         prompt_base_weight=base_weight,
+        prompt_blend_curve=blend_curve,
+        layer_controls=layer_controls,
+        attention_biases=attention_biases,
+        video_timeline=compiled_timeline,
+        spatial_regions=compiled_regions,
+        enable_video_timeline=enable_video_timeline,
+        enable_spatial_regions=enable_spatial_regions,
         hard_cut=first_frame is None,
         rationale=f"compiled from Context IR {ir.shot_id} for {provider}",
     )

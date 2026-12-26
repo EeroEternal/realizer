@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import subprocess
 from collections.abc import Callable
@@ -13,10 +14,14 @@ from pathlib import Path
 from .config import Settings
 from .context_ir import compile_project_shot
 from .feedback import (
+    BudgetGuard,
     FailureDiagnosis,
     analyze_take_failure,
     apply_repair_to_plan,
     build_repair_plan,
+    build_strategy_policy,
+    compute_strategy_diff,
+    strategy_signature,
     summarize_before_after,
 )
 from .film_crew_audit import table_read
@@ -312,6 +317,9 @@ async def choose(
     shot_index: int = 1,
     memory: FilmMemory | None = None,
     auto_flow_qa: bool = False,
+    policy=None,
+    budget_guard: BudgetGuard | None = None,
+    shot_ir=None,
 ) -> ShotQualityReport:
     """Generate each seed once. Only rejected, completed takes trigger additional attempts."""
     batch = len(shot.sources) or shot.takes
@@ -319,6 +327,8 @@ async def choose(
     best_score = -1.0
     total_frames = int((plan.duration or shot.duration) * 24)
     prev_scene_frame = memory.scenes.previous_frame_for_scene(shot.scene) if memory else None
+    last_plan_used = plan
+    last_seed_used = record["seed_base"]
 
     # Reconcile any pre-existing takes carried over from an interrupted run before resubmitting.
     completed_statuses = {"rejected", "alternate", "selected"}
@@ -467,6 +477,12 @@ async def choose(
         current = plan
         repair_source: dict | None = None
         active_repair = None
+        chosen_seed = record["seed_base"] + next_take_idx
+        if budget_guard is not None:
+            ok_b, b_reason = budget_guard.check_next_generation(is_retake=completed_attempts >= batch)
+            if not ok_b:
+                record["stop_reason"] = b_reason
+                break
         if completed_attempts >= batch:
             completed_takes = [t for t in record["takes"] if t.get("status") in completed_statuses]
             rejected = completed_takes[:batch] if completed_attempts == batch else completed_takes[-1:]
@@ -484,24 +500,73 @@ async def choose(
                     causes=[source["correction"]] if source.get("correction") else [],
                 )
             retakes_used = completed_attempts - batch
-            active_repair = build_repair_plan(
-                diag,
-                plan,
-                provider=settings.h3_provider,
-                max_retakes=shot.retakes,
-                retakes_used=retakes_used,
-            )
-            if active_repair.action == "retake_with_repair" and (
-                active_repair.direction or active_repair.param_adjustments
-            ):
-                current = apply_repair_to_plan(plan, active_repair)
+            if policy is not None and policy.name != "rule":
+                eff_budget = budget_guard or BudgetGuard(
+                    max_retakes=shot.retakes,
+                    max_total_requests=batch + shot.retakes + 1,
+                    retakes_used=retakes_used,
+                    requests_used=completed_attempts,
+                )
+                proposal = await policy.plan_retake(
+                    base_plan=plan,
+                    last_plan=last_plan_used,
+                    last_seed=last_seed_used,
+                    next_seed=chosen_seed,
+                    diagnosis=diag,
+                    history=completed_takes,
+                    provider=settings.h3_provider,
+                    budget=eff_budget,
+                    shot_ir=shot_ir,
+                )
+                if proposal.stop_recommended:
+                    record["stop_reason"] = proposal.stop_reason
+                    break
+                current = proposal.plan
+                if proposal.seed is not None:
+                    chosen_seed = proposal.seed
                 take["revised_from"] = source["name"]
-                take["repair_plan"] = active_repair.model_dump(mode="json")
+                take["strategy_source"] = proposal.source
+                take["policy_version"] = proposal.policy_version
+                take["signature"] = proposal.signature
+                take["strategy_diff"] = proposal.diff.model_dump(mode="json") if proposal.diff else None
+                take["rationale"] = proposal.rationale
+                take["llm_cost_usd"] = proposal.llm_cost_usd
+                take["fallback_triggered"] = proposal.fallback_triggered
+            else:
+                active_repair = build_repair_plan(
+                    diag,
+                    plan,
+                    provider=settings.h3_provider,
+                    max_retakes=shot.retakes,
+                    retakes_used=retakes_used,
+                )
+                if active_repair.action == "retake_with_repair" and (
+                    active_repair.direction or active_repair.param_adjustments
+                ):
+                    current = apply_repair_to_plan(plan, active_repair)
+                    take["revised_from"] = source["name"]
+                    take["repair_plan"] = active_repair.model_dump(mode="json")
+                    take["strategy_diff"] = compute_strategy_diff(
+                        last_plan_used,
+                        current,
+                        before_seed=last_seed_used,
+                        after_seed=chosen_seed,
+                        expected_improvement=active_repair.rationale,
+                    ).model_dump(mode="json")
+                    take["signature"] = strategy_signature(current)
+        else:
+            take["signature"] = strategy_signature(current)
+            take["strategy_source"] = current.strategy_source or (policy.name if policy else "rule")
+            if current.policy_version:
+                take["policy_version"] = current.policy_version
+        take["effective_plan"] = current.model_dump(mode="json")
+        last_plan_used = current
+        last_seed_used = chosen_seed
         record["takes"].append(take)
         if shot.sources:
             clip = shot.sources[next_take_idx]
         else:
-            seed = record["seed_base"] + next_take_idx
+            seed = chosen_seed
             take.update(seed=seed, status="submitting", prompt=current.prompt)
             checkpoint()
             try:
@@ -511,6 +576,16 @@ async def choose(
                 info = await client.wait(task)
                 if info.audit is not None:
                     take["audit"] = info.audit
+                if budget_guard is not None:
+                    e2e_s = 0.0
+                    if info.audit and isinstance(info.audit.get("effective_params"), dict):
+                        raw_e2e = info.audit["effective_params"].get("e2e_seconds")
+                        if raw_e2e is not None:
+                            try:
+                                e2e_s = float(raw_e2e)
+                            except (TypeError, ValueError):
+                                e2e_s = 0.0
+                    budget_guard.record_generation(is_retake=completed_attempts >= batch, gpu_seconds=e2e_s)
                 if info.status != "succeeded" or not info.url:
                     raise H3Error(info.error or f"task {task}: {info.status}")
                 clip = await client.download(info.url, folder / f"{name}.mp4")
@@ -814,17 +889,63 @@ def _revalidate_all_eligible_takes(
             completed_pos += 1
 
 
+def _asset_fingerprint(path_like: str | Path | None) -> dict[str, object] | None:
+    """Compute a sanitized, content-based fingerprint for reuse invalidation when assets change."""
+    if not path_like:
+        return None
+    p = Path(str(path_like))
+    if not p.is_file():
+        return {"name": p.name, "missing": True}
+    data = p.read_bytes()
+    return {
+        "name": p.name,
+        "size": len(data),
+        "sha256_16": hashlib.sha256(data).hexdigest()[:16],
+    }
+
+
+def _shot_asset_fingerprints(project: Project, shot: Shot) -> dict[str, object]:
+    """Fingerprint every referenced visual asset for one shot so asset edits invalidate reuse."""
+    fps: dict[str, object] = {}
+    if shot.first_frame is not None:
+        fps["first_frame"] = _asset_fingerprint(shot.first_frame)
+    if shot.last_frame is not None:
+        fps["last_frame"] = _asset_fingerprint(shot.last_frame)
+    if shot.reference_images:
+        fps["reference_images"] = [_asset_fingerprint(r) for r in shot.reference_images]
+    actor_fps: dict[str, object] = {}
+    for actor_name in sorted(shot.cast):
+        actor = project.actors.get(actor_name)
+        if actor is None:
+            continue
+        actor_fps[actor_name] = {
+            "portraits": [_asset_fingerprint(p) for p in actor.portraits],
+            "costume": _asset_fingerprint(actor.costume_reference.image)
+            if actor.costume_reference is not None
+            else None,
+        }
+    if actor_fps:
+        fps["actors"] = actor_fps
+    if shot.scene and shot.scene in project.scene_references:
+        fps["scene_ref"] = _asset_fingerprint(project.scene_references[shot.scene].image)
+    return fps
+
+
 def _generation_config(
     settings: Settings,
     *,
     provider: str,
     vision: bool,
     previs_engine: str | None = None,
+    lora: str | None = None,
+    policy_mode: str = "rule",
 ) -> dict:
     """Capture all generation parameters that affect rendered video output."""
     return {
         "provider": provider,
         "h3_model": settings.h3_model,
+        "lora": lora,
+        "policy_mode": policy_mode,
         "h3_resolution": settings.h3_resolution,
         "h3_ratio": settings.h3_ratio,
         "h3_duration": settings.h3_duration,
@@ -837,12 +958,77 @@ def _generation_config(
     }
 
 
+_UNCONFIRMED_STATUSES = ("submitting", "submitted", "uncertain", "running", "reviewing")
+
+
 def _has_unconfirmed_take(rec: dict) -> bool:
     """Return True if a shot record holds any unconfirmed/in-flight task that must not be dropped."""
     for take in rec.get("takes") or []:
-        if take.get("status") in ("submitted", "uncertain", "running", "reviewing"):
+        if take.get("status") in _UNCONFIRMED_STATUSES:
             return True
     return False
+
+
+def _extract_unconfirmed_ledger(shots: list[dict]) -> dict[str, dict]:
+    """Extract only unconfirmed/pending takes into a dedicated ledger separated from reusable shots."""
+    ledger: dict[str, dict] = {}
+    for idx, rec in enumerate(shots):
+        if not isinstance(rec, dict):
+            continue
+        pending = [t for t in (rec.get("takes") or []) if t.get("status") in _UNCONFIRMED_STATUSES]
+        if pending:
+            ledger[str(idx)] = {
+                "shot_index": idx + 1,
+                "seed_base": rec.get("seed_base"),
+                "takes": json.loads(json.dumps(pending)),
+            }
+    return ledger
+
+
+def _extract_failed_samples(shots: list[dict]) -> list[dict]:
+    """Collect rejected/failed takes separately from approved memory for offline evaluation."""
+    samples: list[dict] = []
+    for idx, rec in enumerate(shots):
+        if not isinstance(rec, dict):
+            continue
+        for take in rec.get("takes") or []:
+            if take.get("status") in ("rejected", "failed"):
+                samples.append(
+                    {
+                        "shot_index": idx + 1,
+                        "scene": rec.get("scene"),
+                        "take_name": take.get("name"),
+                        "seed": take.get("seed"),
+                        "status": take.get("status"),
+                        "score": take.get("score"),
+                        "strategy_source": take.get("strategy_source"),
+                        "signature": take.get("signature"),
+                        "strategy_diff": take.get("strategy_diff"),
+                        "repair_plan": take.get("repair_plan"),
+                        "diagnosis": take.get("diagnosis"),
+                        "audit": take.get("audit"),
+                        "error": take.get("error"),
+                    }
+                )
+    return samples
+
+
+def _gen_config_matches(prior_cfg: dict | None, expected_cfg: dict) -> bool:
+    """Compare generation_config while staying compatible with legacy pre-Phase-3 reports."""
+    if not isinstance(prior_cfg, dict):
+        return True
+    for k, exp_v in expected_cfg.items():
+        if k in prior_cfg:
+            if prior_cfg[k] != exp_v:
+                return False
+        elif k in ("lora", "policy_mode"):
+            # Legacy report omitted lora/policy_mode; only match when current run uses defaults.
+            default_v = None if k == "lora" else "rule"
+            if exp_v != default_v:
+                return False
+        else:
+            return False
+    return True
 
 
 def _plan_matches_settings(shot: Shot, prior_rec: dict, settings: Settings) -> bool:
@@ -879,18 +1065,42 @@ def _load_resumed_state(
     vision: bool,
     auto_flow_qa: bool,
     previs_engine: str | None = None,
+    lora: str | None = None,
+    policy_mode: str = "rule",
 ) -> tuple[dict[int, dict], dict[int, dict], dict[int, dict]]:
-    """Validate and load reusable completed prefix, first incomplete shot, and any later unconfirmed tasks."""
+    """Validate and load reusable completed prefix, first incomplete shot, and any later unconfirmed tasks.
+
+    Reads both `report.json` and the separate `unconfirmed_tasks.json` ledger so unknown-status
+    tasks are ALWAYS reconciled even if earlier shots or global settings were invalidated.
+    """
     report_path = output / "report.json"
+    unconfirmed_path = output / "unconfirmed_tasks.json"
+    separate_unconfirmed: dict[int, dict] = {}
+    if unconfirmed_path.is_file():
+        try:
+            raw_ledger = json.loads(unconfirmed_path.read_text(encoding="utf8"))
+            if isinstance(raw_ledger, dict):
+                for k_str, entry in raw_ledger.items():
+                    j = int(k_str)
+                    if 0 <= j < len(project.shots) and isinstance(entry, dict) and _has_unconfirmed_take(entry):
+                        separate_unconfirmed[j] = json.loads(json.dumps(entry))
+        except (OSError, ValueError, TypeError):
+            pass
+
     if not report_path.is_file():
-        return {}, {}, {}
+        return {}, {}, separate_unconfirmed
     prior = json.loads(report_path.read_text(encoding="utf8"))
     provider = settings.h3_provider
     expected_steps = settings.omni_steps if provider == "omni" else None
     expected_shift = settings.omni_flow_shift if provider == "omni" else None
     expected_vision = settings.llm_model if vision else None
     expected_gen_cfg = _generation_config(
-        settings, provider=provider, vision=vision, previs_engine=previs_engine
+        settings,
+        provider=provider,
+        vision=vision,
+        previs_engine=previs_engine,
+        lora=lora,
+        policy_mode=policy_mode,
     )
 
     prior_shots_list = prior.get("shots") or []
@@ -901,6 +1111,9 @@ def _load_resumed_state(
             later_rec = prior_shots_list[j]
             if isinstance(later_rec, dict) and _has_unconfirmed_take(later_rec):
                 tail[j] = json.loads(json.dumps(later_rec))
+        for j, sep_rec in separate_unconfirmed.items():
+            if j >= start_idx and j not in tail:
+                tail[j] = json.loads(json.dumps(sep_rec))
         return tail
 
     prior_gen_cfg = prior.get("generation_config")
@@ -909,7 +1122,7 @@ def _load_resumed_state(
         or prior.get("steps") != expected_steps
         or prior.get("flow_shift") != expected_shift
         or prior.get("vision_model") != expected_vision
-        or (isinstance(prior_gen_cfg, dict) and prior_gen_cfg != expected_gen_cfg)
+        or not _gen_config_matches(prior_gen_cfg, expected_gen_cfg)
     ):
         return {}, {}, _collect_unconfirmed_from(0)
 
@@ -928,8 +1141,13 @@ def _load_resumed_state(
         if idx >= len(project.shots):
             break
         expected_seed = project.seed + 12 * idx
-        if not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed) or not _plan_matches_settings(
-            project.shots[idx], rec, settings
+        prior_fps = rec.get("asset_fingerprints")
+        curr_fps = _shot_asset_fingerprints(project, project.shots[idx])
+        assets_ok = True if prior_fps is None else (prior_fps == curr_fps)
+        if (
+            not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed)
+            or not _plan_matches_settings(project.shots[idx], rec, settings)
+            or not assets_ok
         ):
             break_idx = idx
             break
@@ -1006,6 +1224,12 @@ async def produce(
     strict_audit: bool = False,
     resume: bool = False,
     auto_flow_qa: bool = False,
+    policy_mode: str = "rule",
+    dry_run: bool = False,
+    lora: str | None = None,
+    max_gpu_seconds: float | None = None,
+    max_total_requests: int | None = None,
+    llm_policy_fn=None,
 ) -> Path:
     provider = settings.h3_provider
     if provider not in ("mock", "omni"):
@@ -1044,6 +1268,8 @@ async def produce(
             vision=vision,
             auto_flow_qa=auto_flow_qa,
             previs_engine=previs_engine,
+            lora=lora,
+            policy_mode=policy_mode,
         )
         for idx, rec in completed_prefix.items():
             resumed_reuse.setdefault(idx, rec)
@@ -1061,26 +1287,50 @@ async def produce(
         output.mkdir(parents=True, exist_ok=False)
 
     memory_path = output / "memory.json"
+    unconfirmed_path = output / "unconfirmed_tasks.json"
+    failed_samples_path = output / "failed_samples.json"
     # Always rebuild FilmMemory from the current project and verified selections so
     # stale or invalidated shots from an earlier run can never leak into memory.
     memory = FilmMemory.from_project(project)
+    strategy_policy = build_strategy_policy(
+        policy_mode, settings, llm_fn=llm_policy_fn
+    )
+    run_budget = (
+        BudgetGuard(
+            max_retakes=sum(s.retakes for s in project.shots),
+            max_total_requests=max_total_requests
+            if max_total_requests is not None
+            else max(1, sum((len(s.sources) or s.takes) + s.retakes for s in project.shots)),
+            max_gpu_seconds=max_gpu_seconds if max_gpu_seconds is not None else 3600.0,
+        )
+        if (max_gpu_seconds is not None or max_total_requests is not None or policy_mode != "rule")
+        else None
+    )
 
     settings = settings.model_copy(update={"data_dir": str(output / "cache")})
     report = {
         "provider": provider,
+        "policy_mode": policy_mode,
+        "lora": lora,
         "steps": settings.omni_steps if provider == "omni" else None,
         "flow_shift": settings.omni_flow_shift if provider == "omni" else None,
         "vision_model": settings.llm_model if vision else None,
         "generation_config": _generation_config(
-            settings, provider=provider, vision=vision, previs_engine=previs_engine
+            settings,
+            provider=provider,
+            vision=vision,
+            previs_engine=previs_engine,
+            lora=lora,
+            policy_mode=policy_mode,
         ),
         "auto_flow_qa": bool(auto_flow_qa),
         "seam_psnr_warn": float(settings.seam_psnr_warn),
         "resumed": bool(resume and (resumed_reuse or resumed_incomplete)),
+        "dry_run": bool(dry_run),
         "table_read": audit_report.model_dump(mode="json"),
         "project": project.model_dump(mode="json"),
         "shots": [],
-        "status": "running",
+        "status": "dry_run" if dry_run else "running",
     }
 
     def checkpoint():
@@ -1093,7 +1343,72 @@ async def produce(
                 if p_idx >= next_idx:
                     persisted_shots.append(preserved_prior[p_idx])
         save(output / "report.json", {**report, "shots": persisted_shots})
+        # Persist unconfirmed tasks and failed samples separately from reusable shots & memory.
+        unconfirmed_ledger = _extract_unconfirmed_ledger(persisted_shots)
+        if unconfirmed_ledger:
+            save(unconfirmed_path, unconfirmed_ledger)
+        elif unconfirmed_path.is_file():
+            unconfirmed_path.unlink(missing_ok=True)
+        failed = _extract_failed_samples(persisted_shots)
+        if failed:
+            save(failed_samples_path, {"failed_samples": failed})
         memory.save(memory_path)
+
+    if dry_run:
+        state = project.story
+        anchors = project.anchor_shots()
+        planned_shots: list[dict] = []
+        dry_budget = run_budget or BudgetGuard(
+            max_retakes=sum(s.retakes for s in project.shots),
+            max_total_requests=max(1, sum((len(s.sources) or s.takes) + s.retakes for s in project.shots)),
+        )
+        for i, shot in enumerate(project.shots):
+            source = anchors[i]
+            anchor = shot.first_frame
+            if shot.portrait_of is not None:
+                anchor = project.actors[shot.portrait_of].portraits[0]
+            ir, compiled = compile_project_shot(
+                project,
+                i + 1,
+                provider=provider,
+                settings=settings,
+                state=state,
+                memory=memory,
+                anchor_frame=anchor,
+                last_frame=shot.last_frame,
+                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images),
+                prefer_schedule=shot.prefer_schedule,
+                preserve_prompt=True,
+            )
+            proposal = await strategy_policy.plan_initial(
+                base_plan=compiled.plan,
+                shot_ir=ir,
+                provider=provider,
+                seed=project.seed + 12 * i,
+                budget=dry_budget,
+                dry_run=True,
+            )
+            planned_shots.append(
+                {
+                    "shot_index": i + 1,
+                    "scene": shot.scene,
+                    "anchor_shot": source,
+                    "seed_base": project.seed + 12 * i,
+                    "asset_fingerprints": _shot_asset_fingerprints(project, shot),
+                    "context_ir": ir.model_dump(mode="json"),
+                    "compiled_adaptations": compiled.dropped_or_adapted,
+                    "fallback_reasons": proposal.fallback_reasons,
+                    "proposal": proposal.model_dump(mode="json"),
+                    "plan": proposal.plan.model_dump(mode="json"),
+                }
+            )
+            state = state.advance(shot.updates)
+        report["shots"] = planned_shots
+        report["budget_estimate"] = dry_budget.model_dump(mode="json")
+        dry_plan_path = output / "dry_run_plan.json"
+        save(dry_plan_path, report)
+        checkpoint()
+        return dry_plan_path
 
     client = MockH3(settings, delay=0) if provider == "mock" else OmniClient(settings)
     picks = []
@@ -1131,18 +1446,37 @@ async def produce(
                 preserve_prompt=True,
             )
             plan = compiled.plan
+            initial_proposal = None
+            if policy_mode != "rule":
+                eff_b = run_budget or BudgetGuard(
+                    max_retakes=shot.retakes,
+                    max_total_requests=(len(shot.sources) or shot.takes) + shot.retakes + 1,
+                )
+                initial_proposal = await strategy_policy.plan_initial(
+                    base_plan=plan,
+                    shot_ir=ir,
+                    provider=provider,
+                    seed=project.seed + 12 * i,
+                    budget=eff_b,
+                )
+                plan = initial_proposal.plan
             record = {
                 "scene": shot.scene,
                 "anchor_shot": source,
                 "story_before": state.model_dump(),
+                "asset_fingerprints": _shot_asset_fingerprints(project, shot),
                 "context_ir": ir.model_dump(mode="json"),
                 "compiled_adaptations": compiled.dropped_or_adapted,
-                "fallback_reasons": compiled.fallback_reasons,
+                "fallback_reasons": (
+                    initial_proposal.fallback_reasons if initial_proposal is not None else compiled.fallback_reasons
+                ),
                 "plan": plan.model_dump(mode="json"),
                 "seed_base": project.seed + 12 * i,
                 "takes": [],
                 "previs": str(stage) if stage else None,
             }
+            if initial_proposal is not None:
+                record["initial_proposal"] = initial_proposal.model_dump(mode="json")
             if vision:
                 record["solo_references"] = {n: str(solo[n]) for n in shot.cast if n in solo and not project.actors[n].portraits}
             report["shots"].append(record)
@@ -1171,6 +1505,12 @@ async def produce(
                     record["takes"] = [dict(t) for t in (prior_inc.get("takes") or [])]
                     if prior_inc.get("seed_base") is not None:
                         record["seed_base"] = prior_inc["seed_base"]
+                choose_kwargs: dict[str, object] = {}
+                if policy_mode != "rule":
+                    choose_kwargs["policy"] = strategy_policy
+                    choose_kwargs["shot_ir"] = ir
+                if run_budget is not None:
+                    choose_kwargs["budget_guard"] = run_budget
                 pick = await choose(
                     project,
                     shot,
@@ -1186,6 +1526,7 @@ async def produce(
                     i + 1,
                     memory,
                     auto_flow_qa,
+                    **choose_kwargs,
                 )
             previous = await asyncio.to_thread(
                 extract_last_frame, pick.clip_path, folder / "selected-last.jpg"
@@ -1250,6 +1591,9 @@ def main() -> int:
     cli.add_argument("--resume", action="store_true", help="resume an interrupted film run from report.json & memory.json")
     cli.add_argument("--strict-audit", action="store_true", help="abort before shooting if pre-shoot table_read reports errors")
     cli.add_argument("--flow-qa", action="store_true", help="enable motion-compensated optical-flow flicker gate on all generated takes")
+    cli.add_argument("--policy", choices=["default", "rule", "llm"], default="rule", help="diffusion strategy policy: default (Group A), rule (Group B), or llm (Group C)")
+    cli.add_argument("--dry-run", action="store_true", help="output validated strategy plans & budget without submitting generations")
+    cli.add_argument("--max-gpu-seconds", type=float, default=None, help="hard ceiling on cumulative GPU seconds")
     reviewers = cli.add_mutually_exclusive_group()
     reviewers.add_argument(
         "--local-vision", action="store_true", help="review via realizer-vision on loopback port 18084"
@@ -1361,6 +1705,9 @@ def main() -> int:
                     strict_audit=args.strict_audit,
                     resume=args.resume,
                     auto_flow_qa=args.flow_qa,
+                    policy_mode=args.policy,
+                    dry_run=args.dry_run,
+                    max_gpu_seconds=args.max_gpu_seconds,
                 )
             )
         )
