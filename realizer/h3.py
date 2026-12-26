@@ -139,6 +139,10 @@ def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, ob
             f"{provider} backend does not support mode={plan.mode!r} "
             f"(supported: {list(caps['modes'])}); route to a Ref2VA-capable backend or supply first_frame"
         )
+    if plan.mode == "r2v" and not has_refs:
+        raise H3Error(
+            f"{provider} backend requires at least one reference asset for mode='r2v'"
+        )
     if len(plan.reference_images) > int(caps["max_reference_images"]):
         raise H3Error(
             f"{provider} backend supports at most {caps['max_reference_images']} reference_images, "
@@ -754,6 +758,14 @@ class OmniClient:
             extra_params["negative_prompt"] = clamped.negative_prompt
         if clamped.prompt_schedule:
             extra_params["prompt_schedule"] = clamped.prompt_schedule
+        if clamped.text_embed_scale is not None:
+            extra_params["text_embed_scale"] = clamped.text_embed_scale
+        if clamped.prompt_blend_mode is not None:
+            extra_params["prompt_blend_mode"] = clamped.prompt_blend_mode
+        if clamped.prompt_base_weight is not None:
+            extra_params["prompt_base_weight"] = clamped.prompt_base_weight
+        if clamped.prompt_blend_curve is not None:
+            extra_params["prompt_blend_curve"] = clamped.prompt_blend_curve
 
         data: dict[str, str] = {
             "prompt": prompt,
@@ -808,7 +820,9 @@ class OmniClient:
         task_id = f"omni-{uuid.uuid4().hex[:10]}"
         out_path = self.settings.clips_dir / f"{task_id}.mp4"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(response.content)
+        tmp_mp4 = out_path.with_suffix(".mp4.tmp")
+        tmp_mp4.write_bytes(response.content)
+        tmp_mp4.replace(out_path)
 
         raw_trace = response.headers.get("X-Denoise-Trace")
         denoise_trace = None
@@ -830,6 +844,10 @@ class OmniClient:
                 "num_inference_steps": clamped.num_inference_steps or self.settings.omni_steps,
                 "flow_shift": clamped.flow_shift if clamped.flow_shift is not None else self.settings.omni_flow_shift,
                 "guidance_scale": clamped.guidance_scale,
+                "text_embed_scale": clamped.text_embed_scale,
+                "prompt_blend_mode": clamped.prompt_blend_mode,
+                "prompt_base_weight": clamped.prompt_base_weight,
+                "prompt_blend_curve": clamped.prompt_blend_curve,
                 "has_negative_prompt": bool(clamped.negative_prompt),
                 "prompt_schedule_segments": len(clamped.prompt_schedule),
             },
@@ -838,12 +856,13 @@ class OmniClient:
                 "reference_count": int(response.headers.get("X-Reference-Count", len(clamped.reference_images))),
                 "e2e_seconds": response.headers.get("X-E2E-Seconds"),
                 "text_embed_scale": response.headers.get("X-Text-Embed-Scale"),
+                "blend_curve": response.headers.get("X-Blend-Curve"),
                 "lora": response.headers.get("X-LoRA"),
             },
             denoise_trace=denoise_trace,
         )
 
-        self._tasks[task_id] = TaskInfo(
+        info = TaskInfo(
             id=task_id,
             status="succeeded",
             url=f"file://{out_path}",
@@ -856,10 +875,72 @@ class OmniClient:
             duration=int(duration),
             audit=audit,
         )
+        self._tasks[task_id] = info
+        self._persist_task(info)
         return task_id
+
+    def _task_meta_path(self, task_id: str) -> Path:
+        return self.settings.clips_dir / f"{task_id}.json"
+
+    def _persist_task(self, info: TaskInfo) -> None:
+        meta_path = self._task_meta_path(info.id)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "id": info.id,
+            "status": info.status,
+            "url": info.url,
+            "error": info.error,
+            "usage": info.usage,
+            "resolution": info.resolution,
+            "duration": info.duration,
+            "audit": info.audit,
+        }
+        tmp = meta_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(meta_path)
+
+    def _load_persisted_task(self, task_id: str) -> TaskInfo | None:
+        """Recover a completed task from durable clips_dir metadata or cached MP4 after restart."""
+        # Reject path traversal in task_id.
+        if "/" in task_id or "\\" in task_id or ".." in task_id:
+            return None
+        meta_path = self._task_meta_path(task_id)
+        if meta_path.is_file():
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                url = raw.get("url")
+                if url and isinstance(url, str):
+                    src = Path(url[len("file://") :] if url.startswith("file://") else url)
+                    if src.is_file() and src.stat().st_size > 0:
+                        info = TaskInfo(
+                            id=str(raw.get("id", task_id)),
+                            status=str(raw.get("status", "succeeded")),
+                            url=url,
+                            error=raw.get("error"),
+                            usage=raw.get("usage"),
+                            resolution=raw.get("resolution"),
+                            duration=raw.get("duration"),
+                            audit=raw.get("audit"),
+                        )
+                        self._tasks[task_id] = info
+                        return info
+            except (OSError, ValueError, TypeError):
+                pass
+        clip_path = self.settings.clips_dir / f"{task_id}.mp4"
+        if clip_path.is_file() and clip_path.stat().st_size > 0:
+            info = TaskInfo(
+                id=task_id,
+                status="succeeded",
+                url=f"file://{clip_path}",
+            )
+            self._tasks[task_id] = info
+            return info
+        return None
 
     async def query(self, task_id: str) -> TaskInfo:
         info = self._tasks.get(task_id)
+        if info is None:
+            info = self._load_persisted_task(task_id)
         if info is None:
             raise H3Error(f"unknown task {task_id}")
         return info

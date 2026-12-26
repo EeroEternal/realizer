@@ -130,11 +130,15 @@ def compile_shot_control(ir: ShotControlPlan, provider: str = "omni") -> Compile
         )
 
     schedule = []
+    blend_mode = None
+    base_weight = None
     if ir.prefer_schedule:
         schedule = [
             {"start": 0.0, "end": 0.45, "weight": 1.0, "prompt": early_prompt},
             {"start": 0.45, "end": 1.0, "weight": 1.0, "prompt": late_prompt},
         ]
+        blend_mode = "blend"
+        base_weight = 0.5
 
     plan = ShotPlan(
         prompt=full_prompt,
@@ -144,6 +148,8 @@ def compile_shot_control(ir: ShotControlPlan, provider: str = "omni") -> Compile
         reference_images=ref_images,
         duration=ir.duration,
         prompt_schedule=schedule,
+        prompt_blend_mode=blend_mode,
+        prompt_base_weight=base_weight,
         hard_cut=first_frame is None,
         rationale=f"compiled from Context IR {ir.shot_id} for {provider}",
     )

@@ -46,7 +46,7 @@ def test_diffusion_control_state_steps_and_blends():
     segs[1].embed = torch.full((1, 4, 8), 6.0)
 
     ctrl = DiffusionControlState()
-    ctrl.reset(total_steps=3, text_embed_scale=1.25, schedule=segs)
+    ctrl.reset(total_steps=3, text_embed_scale=1.25, schedule=segs, blend_mode="replace")
     base = torch.zeros((1, 4, 8))
 
     # Step 0 -> progress 0.0 -> only seg 0 (value 2.0)
@@ -99,4 +99,63 @@ def test_diffusion_control_state_fallback_and_progressive_blend():
     assert summary["fallback_count"] == 1
     assert summary["steps"][0]["fallback_reason"] == "no_active_segment"
     assert summary["steps"][1]["alignments"][0] == {"segment": 0, "src_len": 6, "target_len": 4}
+
+
+def test_diffusion_control_state_progressive_blend_curves():
+    segs = parse_prompt_schedule([{"start": 0.0, "end": 1.0, "prompt": "fine grain", "weight": 1.0}])
+    segs[0].embed = torch.full((1, 4, 8), 10.0)
+    base = torch.zeros((1, 4, 8))
+
+    for curve in ("linear", "cosine"):
+        ctrl = DiffusionControlState()
+        ctrl.reset(
+            total_steps=5,
+            schedule=segs,
+            blend_mode="blend",
+            base_weight=0.5,
+            blend_curve=curve,
+        )
+        vals = [float(ctrl.resolve_encoder_hidden_states(base)[0].mean()) for _ in range(5)]
+        # Step 0 keeps 100% base (0.0); final step reaches (1 - base_weight) * detail = 5.0 monotonically
+        assert vals[0] == pytest.approx(0.0, abs=1e-5)
+        assert vals[-1] == pytest.approx(5.0, abs=1e-4)
+        assert all(vals[i] <= vals[i + 1] + 1e-6 for i in range(len(vals) - 1))
+        summary = ctrl.trace_summary()
+        assert summary["blend_curve"] == curve
+        assert summary["steps"][0]["effective_alpha"] == 0.0
+        assert summary["steps"][-1]["effective_alpha"] == pytest.approx(0.5, abs=1e-4)
+
+
+def test_lighting_repair_plan_executes_cosine_blend_in_fast_dit():
+    from realizer.feedback import FailureDiagnosis, apply_repair_to_plan, build_repair_plan
+    from realizer.world import ShotPlan
+
+    base_plan = ShotPlan(prompt="rainy platform medium shot", mode="i2v", first_frame="f.png", duration=5)
+    diag = FailureDiagnosis(shot_index=1, take_name="take-01", passed=False, primary_cause="lighting", causes=["lighting"])
+    repair = build_repair_plan(diag, base_plan, provider="omni", max_retakes=2, retakes_used=0)
+    repaired = apply_repair_to_plan(base_plan, repair)
+
+    assert repaired.prompt_blend_curve == "cosine"
+    segs = parse_prompt_schedule(repaired.prompt_schedule)
+    assert len(segs) == 2
+    segs[0].embed = torch.full((1, 4, 8), 4.0)
+    segs[1].embed = torch.full((1, 4, 8), 8.0)
+
+    ctrl = DiffusionControlState()
+    ctrl.reset(
+        total_steps=5,
+        text_embed_scale=repaired.text_embed_scale or 1.0,
+        schedule=segs,
+        blend_mode=repaired.prompt_blend_mode or "blend",
+        base_weight=repaired.prompt_base_weight if repaired.prompt_base_weight is not None else 0.5,
+        blend_curve=repaired.prompt_blend_curve or "constant",
+    )
+    base = torch.zeros((1, 4, 8))
+    outs = [float(ctrl.resolve_encoder_hidden_states(base)[0].mean()) for _ in range(5)]
+    summary = ctrl.trace_summary()
+    assert summary["fallback_count"] == 0
+    assert summary["blend_curve"] == "cosine"
+    assert outs[0] == pytest.approx(0.0, abs=1e-5)
+    assert outs[-1] == pytest.approx(4.0, abs=1e-4)  # 0.5 * 0 + 0.5 * 8.0 = 4.0
+    assert outs[-1] > outs[1] > outs[0]
 
