@@ -75,6 +75,18 @@ class ShotPlan(BaseModel):
     prompt_blend_curve: Literal["constant", "linear", "cosine"] | None = None
     negative_prompt: str | None = None
     prompt_schedule: list[dict] = Field(default_factory=list)
+    # Phase 4-7 optional advanced controls (disabled / empty on baseline path).
+    layer_controls: list[dict] = Field(default_factory=list)
+    attention_biases: list[dict] = Field(default_factory=list)
+    video_timeline: list[dict] = Field(default_factory=list)
+    spatial_regions: list[dict] = Field(default_factory=list)
+    enable_video_timeline: bool = False
+    enable_spatial_regions: bool = False
+    consistency_cache_config: dict | None = None
+    mid_preview_config: dict | None = None
+    # Strategy attribution metadata (Phase 3 & 8).
+    strategy_source: str | None = None
+    policy_version: str | None = None
     # Explicit opt-out of continuity: cut to a brand new scene instead of
     # continuing from the previous clip's last frame.
     hard_cut: bool = False

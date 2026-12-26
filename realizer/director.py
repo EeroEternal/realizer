@@ -206,15 +206,22 @@ class RuleDirector:
         )
 
 
-async def complete_chat(
-    settings: Settings, messages: list[dict], *, schema: dict | None = None
-) -> str:
-    options = {}
+async def complete_chat_with_usage(
+    settings: Settings,
+    messages: list[dict],
+    *,
+    schema: dict | None = None,
+    max_tokens: int | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Call an OpenAI-compatible chat completions endpoint and return (content, token_usage)."""
+    options: dict[str, object] = {}
     if schema is not None:
         options["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "screenplay", "schema": schema},
         }
+    if max_tokens is not None:
+        options["max_tokens"] = int(max_tokens)
     async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
         response = await client.post(
             settings.llm_base_url.rstrip("/") + "/chat/completions",
@@ -236,7 +243,38 @@ async def complete_chat(
         )
     if response.status_code >= 400:
         raise RuntimeError(f"LLM HTTP {response.status_code}: {response.text[:200]}")
-    return response.json()["choices"][0]["message"]["content"]
+    payload = response.json()
+    raw_usage = payload.get("usage") if isinstance(payload, dict) else None
+    usage: dict[str, int] = {}
+    if isinstance(raw_usage, dict):
+        prompt_t = int(raw_usage.get("prompt_tokens") or 0)
+        comp_t = int(raw_usage.get("completion_tokens") or 0)
+        total_t = int(raw_usage.get("total_tokens") or (prompt_t + comp_t))
+        reasoning_t = max(0, total_t - prompt_t - comp_t)
+        usage = {
+            "prompt_tokens": prompt_t,
+            "completion_tokens": comp_t,
+            "reasoning_tokens": reasoning_t,
+            "total_tokens": total_t,
+        }
+    choices = payload.get("choices") or []
+    if not choices:
+        raise ValueError("LLM response contained no choices")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if not isinstance(content, str) or not content.strip():
+        finish = choices[0].get("finish_reason")
+        raise ValueError(
+            f"LLM returned empty content (finish_reason={finish}, usage={usage})"
+        )
+    return content, usage
+
+
+async def complete_chat(
+    settings: Settings, messages: list[dict], *, schema: dict | None = None
+) -> str:
+    content, _ = await complete_chat_with_usage(settings, messages, schema=schema)
+    return content
 
 
 def _as_bool(value: object) -> bool:

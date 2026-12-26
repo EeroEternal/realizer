@@ -1,4 +1,4 @@
-"""Unified Cross-Shot Film Memory (CharacterMemory + SceneMemory, Issue #11 §4.6 & §7)."""
+"""Unified Cross-Shot Film Memory, Selective Consistency Cache & Long-Term Experience Store."""
 
 from __future__ import annotations
 
@@ -8,6 +8,19 @@ from typing import Any
 
 from ..film_project import Project, Shot
 from .character_memory import CharacterAssetRecord, CharacterMemory
+from .consistency_cache import (
+    CacheBindingKey,
+    CachedEntityFeature,
+    ConsistencyFeatureCache,
+    evaluate_cross_shot_consistency,
+)
+from .experience_store import (
+    ExperienceStore,
+    ExperimentRecord,
+    PolicyVersionEntry,
+    evaluate_experience_uplift,
+    sanitize_asset_ids,
+)
 from .scene_memory import SceneColorProfile, SceneMemory, SceneStateRecord, measure_frame_color
 
 
@@ -97,11 +110,20 @@ class FilmMemory:
 
 
 __all__ = [
+    "CacheBindingKey",
+    "CachedEntityFeature",
     "CharacterAssetRecord",
     "CharacterMemory",
+    "ConsistencyFeatureCache",
+    "ExperienceStore",
+    "ExperimentRecord",
     "FilmMemory",
+    "PolicyVersionEntry",
     "SceneColorProfile",
     "SceneMemory",
     "SceneStateRecord",
+    "evaluate_cross_shot_consistency",
+    "evaluate_experience_uplift",
     "measure_frame_color",
+    "sanitize_asset_ids",
 ]

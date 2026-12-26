@@ -1,23 +1,67 @@
-"""Realizer Context IR: backend-agnostic ShotControlPlan & capability-aware condition compiler."""
+"""Realizer Context IR: backend-agnostic ShotControlPlan, spatiotemporal mapping & condition compiler."""
 
 from .condition_compiler import CompiledShot, compile_shot_control
 from .film_context import compile_project_shot, shot_to_control_plan
 from .shot_control import (
+    CONTROL_SCHEMA_VERSION,
     ActorControl,
+    BudgetPolicy,
     CameraControl,
+    DiffusionPolicyParams,
     LightingControl,
+    RegionControl,
     ShotControlPlan,
     TimelineBeat,
 )
+from .spatiotemporal import (
+    H3_FRAMES_PER_CHUNK,
+    H3_LATENTS_PER_CHUNK,
+    H3_ROPE_FRAME_RESCALE,
+    H3_ROPE_FRAMES_PER_LATENT,
+    RegionKeyframe,
+    RegionMaskTracker,
+    align_h3_frames,
+    compile_video_timeline,
+    compose_region_mask,
+    estimate_attention_memory_bytes,
+    h3_latent_frame_times_s,
+    h3_rope_time_grid,
+    h3_video_latent_frames,
+    measure_action_onset_error,
+    measure_region_adherence_and_crosstalk,
+    render_feathered_box_mask,
+    seconds_to_latent_window,
+)
 
 __all__ = [
+    "CONTROL_SCHEMA_VERSION",
+    "H3_FRAMES_PER_CHUNK",
+    "H3_LATENTS_PER_CHUNK",
+    "H3_ROPE_FRAME_RESCALE",
+    "H3_ROPE_FRAMES_PER_LATENT",
     "ActorControl",
+    "BudgetPolicy",
     "CameraControl",
     "CompiledShot",
+    "DiffusionPolicyParams",
     "LightingControl",
+    "RegionControl",
+    "RegionKeyframe",
+    "RegionMaskTracker",
     "ShotControlPlan",
     "TimelineBeat",
+    "align_h3_frames",
     "compile_project_shot",
     "compile_shot_control",
+    "compile_video_timeline",
+    "compose_region_mask",
+    "estimate_attention_memory_bytes",
+    "h3_latent_frame_times_s",
+    "h3_rope_time_grid",
+    "h3_video_latent_frames",
+    "measure_action_onset_error",
+    "measure_region_adherence_and_crosstalk",
+    "render_feathered_box_mask",
+    "seconds_to_latent_window",
     "shot_to_control_plan",
 ]

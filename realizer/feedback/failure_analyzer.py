@@ -20,6 +20,9 @@ class FailureDiagnosis(Spec):
     passed: bool
     primary_cause: str | None = None
     causes: list[str] = Field(default_factory=list)
+    failure_reasons: list[str] = Field(default_factory=list)
+    preserve_constraints: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     frame_issues: list[FrameIssue] = Field(default_factory=list)
     metrics: dict[str, float | None] = Field(default_factory=dict)
     summary: str = ""
@@ -46,6 +49,7 @@ def analyze_take_failure(
     explicit_correction: str | None = None,
     max_luma_jump: float | None = None,
     seam_psnr_threshold: float | None = None,
+    preserve_constraints: list[str] | None = None,
 ) -> FailureDiagnosis:
     """Distill all quality probes on one take into localized FrameIssues and root causes."""
     last_f = max(0, total_frames - 1)
@@ -181,12 +185,37 @@ def analyze_take_failure(
         if eligible
         else f"Shot {shot_index} {take_name}: failed (primary={primary or 'unknown'}, issues={len(issues)})"
     )
+    failure_reasons: list[str] = []
+    for f_msg in failures or []:
+        if f_msg and f_msg not in failure_reasons:
+            failure_reasons.append(str(f_msg))
+    for fi in issues:
+        if fi.evidence and fi.evidence not in failure_reasons:
+            failure_reasons.append(fi.evidence)
+
+    # Confidence is higher when corroborated by objective probes (flow/seam/luma) or vision
+    probe_signals = sum(
+        1
+        for flag in (
+            flow_check is not None,
+            seam is not None,
+            luma_jump is not None,
+            vision is not None,
+            color_check is not None,
+        )
+        if flag
+    )
+    confidence = round(min(1.0, 0.55 + 0.12 * probe_signals), 3) if issues else (1.0 if eligible else 0.5)
+
     return FailureDiagnosis(
         shot_index=shot_index,
         take_name=take_name,
         passed=eligible,
         primary_cause=primary,
         causes=causes,
+        failure_reasons=failure_reasons,
+        preserve_constraints=list(preserve_constraints or []),
+        confidence=confidence,
         frame_issues=issues,
         metrics=metrics,
         summary=summary,

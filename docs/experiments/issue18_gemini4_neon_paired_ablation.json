@@ -1,0 +1,1027 @@
+{
+  "schema_version": 1,
+  "elapsed_s": 2450.33,
+  "llm_director": {
+    "model": "gemini-4-neon",
+    "api_type": "OpenAI-compatible /chat/completions (Google Gemini API)",
+    "reasoning_effort": "low"
+  },
+  "h3_engine": {
+    "host": "p2 (8x NVIDIA RTX 6000D)",
+    "engine_version": "fast_h3_issue18_v2",
+    "model": "MiniMax-H3",
+    "lora": "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+    "world_size": 8,
+    "route": "fl2v"
+  },
+  "thresholds": {
+    "min_pass_score": 93.0,
+    "max_warp_error": 7.5,
+    "max_luma_spike": 6.0,
+    "min_seam_psnr_db": 28.0,
+    "max_action_onset_error_s": 0.5,
+    "max_crosstalk_ratio": 0.35,
+    "max_gpu_seconds_per_shot": 240.0,
+    "max_llm_cost_per_shot_usd": 0.1,
+    "min_pass_rate_gain_over_rule": 0.05,
+    "max_allowed_flicker_regression": 1.0
+  },
+  "matrix_size": 18,
+  "total_clips_generated": 30,
+  "llm_telemetry": {
+    "total_policy_decisions": 10,
+    "direct_llm_decisions": 10,
+    "fallback_to_rule_count": 0,
+    "total_prompt_tokens": 28008,
+    "total_completion_tokens": 5247,
+    "total_reasoning_tokens": 10481,
+    "total_tokens": 43736,
+    "total_llm_cost_usd": 0.192289
+  },
+  "ablation_summary": {
+    "group_stats": {
+      "A_default": {
+        "runs": 6,
+        "first_take_pass_count": 2,
+        "first_take_pass_rate": 0.3333,
+        "final_pass_count": 3,
+        "final_pass_rate": 0.5,
+        "mean_first_take_score": 93.96,
+        "mean_final_score": 93.28,
+        "mean_warp_error": 3.953,
+        "mean_luma_spike": 7.904,
+        "mean_seam_psnr_db": 36.19,
+        "avg_retakes": 0.667,
+        "total_gpu_seconds": 318.619,
+        "gpu_seconds_per_approved": 106.206,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "B_fixed_rule": {
+        "runs": 6,
+        "first_take_pass_count": 2,
+        "first_take_pass_rate": 0.3333,
+        "final_pass_count": 3,
+        "final_pass_rate": 0.5,
+        "mean_first_take_score": 95.06,
+        "mean_final_score": 93.17,
+        "mean_warp_error": 3.936,
+        "mean_luma_spike": 6.897,
+        "mean_seam_psnr_db": 36.2,
+        "avg_retakes": 0.667,
+        "total_gpu_seconds": 315.128,
+        "gpu_seconds_per_approved": 105.043,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "C_llm_autonomous": {
+        "runs": 6,
+        "first_take_pass_count": 2,
+        "first_take_pass_rate": 0.3333,
+        "final_pass_count": 2,
+        "final_pass_rate": 0.3333,
+        "mean_first_take_score": 94.8,
+        "mean_final_score": 94.4,
+        "mean_warp_error": 4.925,
+        "mean_luma_spike": 9.385,
+        "mean_seam_psnr_db": 36.29,
+        "avg_retakes": 0.667,
+        "total_gpu_seconds": 497.963,
+        "gpu_seconds_per_approved": 248.982,
+        "total_llm_cost_usd": 0.192289,
+        "total_llm_prompt_tokens": 28008,
+        "total_llm_completion_tokens": 5247,
+        "total_llm_reasoning_tokens": 10481,
+        "total_llm_total_tokens": 43736,
+        "llm_direct_calls": 10,
+        "llm_fallback_calls": 0
+      }
+    },
+    "paired_c_vs_b": {
+      "c_wins": 5,
+      "b_wins": 1,
+      "ties": 0,
+      "pairs": 6
+    },
+    "paired_c_vs_a": {
+      "c_wins": 5,
+      "a_wins": 1,
+      "ties": 0,
+      "pairs": 6
+    },
+    "release_gate": {
+      "thresholds": {
+        "min_pass_score": 93.0,
+        "max_warp_error": 7.5,
+        "max_luma_spike": 6.0,
+        "min_seam_psnr_db": 28.0,
+        "max_action_onset_error_s": 0.5,
+        "max_crosstalk_ratio": 0.35,
+        "max_gpu_seconds_per_shot": 240.0,
+        "max_llm_cost_per_shot_usd": 0.1,
+        "min_pass_rate_gain_over_rule": 0.05,
+        "max_allowed_flicker_regression": 1.0
+      },
+      "c_beats_b_pass_rate": false,
+      "within_cost_ceiling": true,
+      "recommendation": "keep_experimental",
+      "warp_error_delta_vs_b": 0.989,
+      "luma_spike_delta_vs_b": 2.488,
+      "no_warp_error_regression": true,
+      "no_luma_spike_regression": false,
+      "no_flicker_regression": false
+    }
+  },
+  "experience_store_summary": {
+    "record_count": 12,
+    "outcome_breakdown": {
+      "improved": 3,
+      "no_change": 3,
+      "regressed": 6,
+      "failed": 0
+    }
+  },
+  "paired_runs": [
+    {
+      "run_id": "station_turn__s101__A_default",
+      "scene_id": "station_turn",
+      "seed": 101,
+      "group": "A_default",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": false,
+      "first_take_score": 95.8,
+      "final_score": 96.35,
+      "final_warp_error": 4.437,
+      "final_luma_spike": 1.781,
+      "final_seam_psnr_db": 32.85,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 80.385,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "station_turn__s101__B_fixed_rule",
+      "scene_id": "station_turn",
+      "seed": 101,
+      "group": "B_fixed_rule",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": false,
+      "first_take_score": 95.78,
+      "final_score": 96.62,
+      "final_warp_error": 4.577,
+      "final_luma_spike": 1.771,
+      "final_seam_psnr_db": 32.88,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 73.485,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "station_turn__s101__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "seed": 101,
+      "group": "C_llm_autonomous",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 96.02,
+      "final_score": 96.07,
+      "final_warp_error": 6.061,
+      "final_luma_spike": 3.356,
+      "final_seam_psnr_db": 32.85,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 125.883,
+      "total_llm_cost_usd": 0.035887,
+      "total_llm_total_tokens": 8354,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "station_turn__s202__A_default",
+      "scene_id": "station_turn",
+      "seed": 202,
+      "group": "A_default",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 96.08,
+      "final_score": 95.94,
+      "final_warp_error": 5.818,
+      "final_luma_spike": 4.233,
+      "final_seam_psnr_db": 32.91,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 73.226,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "station_turn__s202__B_fixed_rule",
+      "scene_id": "station_turn",
+      "seed": 202,
+      "group": "B_fixed_rule",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 96.61,
+      "final_score": 95.76,
+      "final_warp_error": 5.629,
+      "final_luma_spike": 3.292,
+      "final_seam_psnr_db": 32.91,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 74.201,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "station_turn__s202__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "seed": 202,
+      "group": "C_llm_autonomous",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 96.33,
+      "final_score": 96.03,
+      "final_warp_error": 6.371,
+      "final_luma_spike": 2.97,
+      "final_seam_psnr_db": 32.63,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 126.873,
+      "total_llm_cost_usd": 0.042148,
+      "total_llm_total_tokens": 10086,
+      "asset_ids": [
+        "station_turn_anchor.png#6d8bd14895e7"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s101__A_default",
+      "scene_id": "lighthouse_beam",
+      "seed": 101,
+      "group": "A_default",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 87.74,
+      "final_score": 86.18,
+      "final_warp_error": 2.364,
+      "final_luma_spike": 31.15,
+      "final_seam_psnr_db": 39.4,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 54.216,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s101__B_fixed_rule",
+      "scene_id": "lighthouse_beam",
+      "seed": 101,
+      "group": "B_fixed_rule",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 91.41,
+      "final_score": 85.32,
+      "final_warp_error": 2.117,
+      "final_luma_spike": 25.477,
+      "final_seam_psnr_db": 39.45,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 56.051,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s101__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "seed": 101,
+      "group": "C_llm_autonomous",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 87.65,
+      "final_score": 88.77,
+      "final_warp_error": 3.148,
+      "final_luma_spike": 21.865,
+      "final_seam_psnr_db": 39.7,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 94.045,
+      "total_llm_cost_usd": 0.037112,
+      "total_llm_total_tokens": 7738,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s202__A_default",
+      "scene_id": "lighthouse_beam",
+      "seed": 202,
+      "group": "A_default",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 89.47,
+      "final_score": 86.56,
+      "final_warp_error": 2.27,
+      "final_luma_spike": 7.658,
+      "final_seam_psnr_db": 39.06,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 55.259,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s202__B_fixed_rule",
+      "scene_id": "lighthouse_beam",
+      "seed": 202,
+      "group": "B_fixed_rule",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 91.96,
+      "final_score": 86.67,
+      "final_warp_error": 2.349,
+      "final_luma_spike": 6.482,
+      "final_seam_psnr_db": 39.13,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 55.719,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "lighthouse_beam__s202__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "seed": 202,
+      "group": "C_llm_autonomous",
+      "status": "human_review_required",
+      "approved": false,
+      "first_take_eligible": false,
+      "first_take_score": 93.67,
+      "final_score": 90.41,
+      "final_warp_error": 3.939,
+      "final_luma_spike": 24.262,
+      "final_seam_psnr_db": 38.93,
+      "attempts_count": 2,
+      "retakes_used": 1,
+      "total_gpu_seconds": 57.411,
+      "total_llm_cost_usd": 0.042228,
+      "total_llm_total_tokens": 9632,
+      "asset_ids": [
+        "lighthouse_beam_anchor.png#21be45237ab1"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s101__A_default",
+      "scene_id": "cafe_dialogue",
+      "seed": 101,
+      "group": "A_default",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.38,
+      "final_score": 97.38,
+      "final_warp_error": 4.45,
+      "final_luma_spike": 1.496,
+      "final_seam_psnr_db": 36.44,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 28.223,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s101__B_fixed_rule",
+      "scene_id": "cafe_dialogue",
+      "seed": 101,
+      "group": "B_fixed_rule",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.42,
+      "final_score": 97.42,
+      "final_warp_error": 4.633,
+      "final_luma_spike": 1.693,
+      "final_seam_psnr_db": 36.32,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 27.843,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s101__C_llm_autonomous",
+      "scene_id": "cafe_dialogue",
+      "seed": 101,
+      "group": "C_llm_autonomous",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.62,
+      "final_score": 97.62,
+      "final_warp_error": 5.184,
+      "final_luma_spike": 2.523,
+      "final_seam_psnr_db": 36.79,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 47.091,
+      "total_llm_cost_usd": 0.017077,
+      "total_llm_total_tokens": 3925,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s202__A_default",
+      "scene_id": "cafe_dialogue",
+      "seed": 202,
+      "group": "A_default",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.29,
+      "final_score": 97.29,
+      "final_warp_error": 4.381,
+      "final_luma_spike": 1.104,
+      "final_seam_psnr_db": 36.47,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 27.31,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s202__B_fixed_rule",
+      "scene_id": "cafe_dialogue",
+      "seed": 202,
+      "group": "B_fixed_rule",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.2,
+      "final_score": 97.2,
+      "final_warp_error": 4.312,
+      "final_luma_spike": 2.666,
+      "final_seam_psnr_db": 36.51,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 27.829,
+      "total_llm_cost_usd": 0.0,
+      "total_llm_total_tokens": 0,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    },
+    {
+      "run_id": "cafe_dialogue__s202__C_llm_autonomous",
+      "scene_id": "cafe_dialogue",
+      "seed": 202,
+      "group": "C_llm_autonomous",
+      "status": "approved",
+      "approved": true,
+      "first_take_eligible": true,
+      "first_take_score": 97.52,
+      "final_score": 97.52,
+      "final_warp_error": 4.844,
+      "final_luma_spike": 1.335,
+      "final_seam_psnr_db": 36.86,
+      "attempts_count": 1,
+      "retakes_used": 0,
+      "total_gpu_seconds": 46.66,
+      "total_llm_cost_usd": 0.017837,
+      "total_llm_total_tokens": 4001,
+      "asset_ids": [
+        "cafe_dialogue_anchor.png#eb24bc40571d"
+      ]
+    }
+  ],
+  "llm_decisions": [
+    {
+      "run_id": "station_turn__s101__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "attempt": 1,
+      "seed": 101,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Initial i2v plan using max 8 inference steps for quality, moderate guidance_scale (6.5) and flow_shift (7.0) for smooth temporal motion, and prompt_base_weight=0.6 informed by top historical experience (exp-4983e04edcb0) to minimize warp error. Prompt override is kept null per allow_prompt_rewrite=f",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 7.0,
+        "guidance_scale": 6.5,
+        "text_embed_scale": 1.0,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": 0.6,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 96.02,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 6.047,
+        "max_luma_spike": 2.846,
+        "seam_psnr_db": 32.93
+      },
+      "before_after": null,
+      "gpu_seconds": 62.306,
+      "llm_usage": {
+        "prompt_tokens": 2117,
+        "completion_tokens": 434,
+        "reasoning_tokens": 992,
+        "total_tokens": 3543
+      },
+      "llm_cost_usd": 0.016906
+    },
+    {
+      "run_id": "station_turn__s101__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "attempt": 2,
+      "seed": 101,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Take-01 failed on physics in late frames (104..136) with warp_err 8.85-10.53 and luma_jump up to 2.85. Enabling cosine blend-mode prompt_schedule with base_weight=0.5 aligns the 3 action beats and stabilizes the final hold, while lowering guidance_scale to 5.5 and increasing flow_shift to 8.5 suppre",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 8.5,
+        "guidance_scale": 5.5,
+        "text_embed_scale": 0.95,
+        "prompt_blend_mode": "blend",
+        "prompt_blend_curve": "cosine",
+        "prompt_base_weight": 0.5,
+        "prompt_schedule_segments": 3,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "strategy_only",
+      "changed_params": [
+        "guidance_scale",
+        "flow_shift",
+        "text_embed_scale",
+        "prompt_blend_mode",
+        "prompt_base_weight",
+        "prompt_blend_curve",
+        "negative_prompt",
+        "prompt_schedule"
+      ],
+      "score": 96.07,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 6.061,
+        "max_luma_spike": 3.356,
+        "seam_psnr_db": 32.85
+      },
+      "before_after": {
+        "before_take": "take-01",
+        "after_take": "take-02",
+        "repair_cause": "physics",
+        "before_eligible": false,
+        "after_eligible": false,
+        "before_score": 96.02,
+        "after_score": 96.07,
+        "score_delta": 0.05,
+        "warp_error_delta": 0.014,
+        "luma_spike_delta": 0.51,
+        "seam_psnr_delta": -0.08,
+        "improved": true
+      },
+      "gpu_seconds": 63.577,
+      "llm_usage": {
+        "prompt_tokens": 3329,
+        "completion_tokens": 641,
+        "reasoning_tokens": 841,
+        "total_tokens": 4811
+      },
+      "llm_cost_usd": 0.018981
+    },
+    {
+      "run_id": "station_turn__s202__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "attempt": 1,
+      "seed": 202,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Uses maximum 8 inference steps for fidelity in i2v mode, balanced guidance_scale (6.0) and flow_shift (7.0) for smooth motion without warping, and prompt_base_weight 0.6 without prompt_schedule per prefer_schedule=false and prior negative warning on cosine scheduled blending.",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 7.0,
+        "guidance_scale": 6.0,
+        "text_embed_scale": 1.0,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": 0.6,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 96.33,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 6.185,
+        "max_luma_spike": 2.884,
+        "seam_psnr_db": 32.93
+      },
+      "before_after": null,
+      "gpu_seconds": 63.214,
+      "llm_usage": {
+        "prompt_tokens": 2679,
+        "completion_tokens": 374,
+        "reasoning_tokens": 1083,
+        "total_tokens": 4136
+      },
+      "llm_cost_usd": 0.017919
+    },
+    {
+      "run_id": "station_turn__s202__C_llm_autonomous",
+      "scene_id": "station_turn",
+      "attempt": 2,
+      "seed": 203,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Take-01 failed on late-frame physics (frames 96..132 warp_err 7.97-10.82, luma_jump up to 2.00) at guidance_scale=6.0 and flow_shift=7.0. Prior experience showed cosine 3-part blend scheduling at flow_shift=8.5 yielded no improvement. Increasing flow_shift to 10.0 allocates more denoising capacity t",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 10.0,
+        "guidance_scale": 4.8,
+        "text_embed_scale": 0.9,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": 0.5,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "strategy_and_seed",
+      "changed_params": [
+        "guidance_scale",
+        "flow_shift",
+        "text_embed_scale",
+        "prompt_base_weight",
+        "negative_prompt"
+      ],
+      "score": 96.03,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 6.371,
+        "max_luma_spike": 2.97,
+        "seam_psnr_db": 32.63
+      },
+      "before_after": {
+        "before_take": "take-01",
+        "after_take": "take-02",
+        "repair_cause": "physics",
+        "before_eligible": false,
+        "after_eligible": false,
+        "before_score": 96.33,
+        "after_score": 96.03,
+        "score_delta": -0.3,
+        "warp_error_delta": 0.186,
+        "luma_spike_delta": 0.086,
+        "seam_psnr_delta": -0.3,
+        "improved": false
+      },
+      "gpu_seconds": 63.659,
+      "llm_usage": {
+        "prompt_tokens": 4031,
+        "completion_tokens": 495,
+        "reasoning_tokens": 1424,
+        "total_tokens": 5950
+      },
+      "llm_cost_usd": 0.024229
+    },
+    {
+      "run_id": "lighthouse_beam__s101__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "attempt": 1,
+      "seed": 101,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Use maximum allowed num_inference_steps (8) with balanced guidance_scale (6.0) and flow_shift (5.0) to preserve the first_frame lighthouse structure while smoothly animating the volumetric beam sweep and ocean surf. Avoid lowering prompt_base_weight per negative experience warnings, and apply a targ",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 5.0,
+        "guidance_scale": 6.0,
+        "text_embed_scale": 1.0,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": null,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 87.65,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 2.522,
+        "max_luma_spike": 13.61,
+        "seam_psnr_db": 39.67
+      },
+      "before_after": null,
+      "gpu_seconds": 46.707,
+      "llm_usage": {
+        "prompt_tokens": 1985,
+        "completion_tokens": 384,
+        "reasoning_tokens": 1028,
+        "total_tokens": 3397
+      },
+      "llm_cost_usd": 0.016601
+    },
+    {
+      "run_id": "lighthouse_beam__s101__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "attempt": 2,
+      "seed": 101,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Take-01 failed solely due to a late-frame luma spike (13.61) and warp error spike (16.88) in frames 112..120. Introducing a cosine-blended 3-phase prompt_schedule (base_weight=0.5) aligned with the shot timeline stabilizes the beam sweep and late-frame exposure, while slightly lowering guidance_scal",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 6.5,
+        "guidance_scale": 5.0,
+        "text_embed_scale": 0.95,
+        "prompt_blend_mode": "blend",
+        "prompt_blend_curve": "cosine",
+        "prompt_base_weight": 0.5,
+        "prompt_schedule_segments": 3,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "strategy_only",
+      "changed_params": [
+        "guidance_scale",
+        "flow_shift",
+        "text_embed_scale",
+        "prompt_blend_mode",
+        "prompt_base_weight",
+        "prompt_blend_curve",
+        "negative_prompt",
+        "prompt_schedule"
+      ],
+      "score": 88.77,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 3.148,
+        "max_luma_spike": 21.865,
+        "seam_psnr_db": 39.7
+      },
+      "before_after": {
+        "before_take": "take-01",
+        "after_take": "take-02",
+        "repair_cause": "lighting",
+        "before_eligible": false,
+        "after_eligible": false,
+        "before_score": 87.65,
+        "after_score": 88.77,
+        "score_delta": 1.12,
+        "warp_error_delta": 0.626,
+        "luma_spike_delta": 8.255,
+        "seam_psnr_delta": 0.03,
+        "improved": true
+      },
+      "gpu_seconds": 47.338,
+      "llm_usage": {
+        "prompt_tokens": 2617,
+        "completion_tokens": 673,
+        "reasoning_tokens": 1051,
+        "total_tokens": 4341
+      },
+      "llm_cost_usd": 0.020511
+    },
+    {
+      "run_id": "lighthouse_beam__s202__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "attempt": 1,
+      "seed": 202,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Adopts the top-ranked historical policy (exp-f829d482faf6) combining moderate guidance (5.0), flow_shift (6.5), cosine-blended 3-stage prompt_schedule aligned to the 0-1.5s / 1.5-3.5s / 3.5-5.0s timeline, and targeted negative_prompt to suppress camera drift, stone warping, and exposure flicker.",
+      "chosen_params": {
+        "num_inference_steps": null,
+        "flow_shift": 6.5,
+        "guidance_scale": 5.0,
+        "text_embed_scale": 0.95,
+        "prompt_blend_mode": "blend",
+        "prompt_blend_curve": "cosine",
+        "prompt_base_weight": 0.5,
+        "prompt_schedule_segments": 3,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 93.67,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 4.782,
+        "max_luma_spike": 20.191,
+        "seam_psnr_db": 38.8
+      },
+      "before_after": null,
+      "gpu_seconds": 28.209,
+      "llm_usage": {
+        "prompt_tokens": 2395,
+        "completion_tokens": 648,
+        "reasoning_tokens": 778,
+        "total_tokens": 3821
+      },
+      "llm_cost_usd": 0.017254
+    },
+    {
+      "run_id": "lighthouse_beam__s202__C_llm_autonomous",
+      "scene_id": "lighthouse_beam",
+      "attempt": 2,
+      "seed": 202,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Take-01 was clean through frame 96 but suffered escalating luma_jump (7.31->20.19) and warp_err (9.01->25.05) in frames 96..120 as the beam peaked. Keeping the seed to preserve the stable first 4 seconds, we raise flow_shift (6.5->7.5) for stronger temporal damping, lower guidance_scale (5.0->4.5) a",
+      "chosen_params": {
+        "num_inference_steps": null,
+        "flow_shift": 7.5,
+        "guidance_scale": 4.5,
+        "text_embed_scale": 0.85,
+        "prompt_blend_mode": "blend",
+        "prompt_blend_curve": "cosine",
+        "prompt_base_weight": 0.65,
+        "prompt_schedule_segments": 3,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "strategy_only",
+      "changed_params": [
+        "guidance_scale",
+        "flow_shift",
+        "text_embed_scale",
+        "prompt_base_weight",
+        "negative_prompt",
+        "prompt_schedule"
+      ],
+      "score": 90.41,
+      "eligible": false,
+      "video_metrics": {
+        "mean_warp_error": 3.939,
+        "max_luma_spike": 24.262,
+        "seam_psnr_db": 38.93
+      },
+      "before_after": {
+        "before_take": "take-01",
+        "after_take": "take-02",
+        "repair_cause": "lighting",
+        "before_eligible": false,
+        "after_eligible": false,
+        "before_score": 93.67,
+        "after_score": 90.41,
+        "score_delta": -3.26,
+        "warp_error_delta": -0.843,
+        "luma_spike_delta": 4.071,
+        "seam_psnr_delta": 0.13,
+        "improved": true
+      },
+      "gpu_seconds": 29.202,
+      "llm_usage": {
+        "prompt_tokens": 3787,
+        "completion_tokens": 710,
+        "reasoning_tokens": 1314,
+        "total_tokens": 5811
+      },
+      "llm_cost_usd": 0.024974
+    },
+    {
+      "run_id": "cafe_dialogue__s101__C_llm_autonomous",
+      "scene_id": "cafe_dialogue",
+      "attempt": 1,
+      "seed": 101,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "Initial i2v plan for a subtle static dialogue close-up. Uses max inference steps (8) for fine facial detail, moderate guidance_scale (5.0) and slightly damped text_embed_scale (0.95) to preserve first-frame identity and lighting, and flow_shift (6.0) for smooth subtle motion without the instability ",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 6.0,
+        "guidance_scale": 5.0,
+        "text_embed_scale": 0.95,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": null,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 97.62,
+      "eligible": true,
+      "video_metrics": {
+        "mean_warp_error": 5.184,
+        "max_luma_spike": 2.523,
+        "seam_psnr_db": 36.79
+      },
+      "before_after": null,
+      "gpu_seconds": 47.091,
+      "llm_usage": {
+        "prompt_tokens": 2534,
+        "completion_tokens": 462,
+        "reasoning_tokens": 929,
+        "total_tokens": 3925
+      },
+      "llm_cost_usd": 0.017077
+    },
+    {
+      "run_id": "cafe_dialogue__s202__C_llm_autonomous",
+      "scene_id": "cafe_dialogue",
+      "attempt": 1,
+      "seed": 202,
+      "source": "llm",
+      "fallback_triggered": false,
+      "warnings": [],
+      "rationale": "For an i2v close-up dialogue shot with prefer_schedule=false, using maximum 8 inference steps with moderate guidance_scale (5.0), balanced flow_shift (6.0), and standard text_embed_scale (1.0) preserves facial identity and subtle micro-expressions while avoiding over-conditioning artifacts. A target",
+      "chosen_params": {
+        "num_inference_steps": 8,
+        "flow_shift": 6.0,
+        "guidance_scale": 5.0,
+        "text_embed_scale": 1.0,
+        "prompt_blend_mode": null,
+        "prompt_blend_curve": null,
+        "prompt_base_weight": null,
+        "prompt_schedule_segments": 0,
+        "has_negative_prompt": true
+      },
+      "retake_attribution": "initial",
+      "changed_params": [],
+      "score": 97.52,
+      "eligible": true,
+      "video_metrics": {
+        "mean_warp_error": 4.844,
+        "max_luma_spike": 1.335,
+        "seam_psnr_db": 36.86
+      },
+      "before_after": null,
+      "gpu_seconds": 46.66,
+      "llm_usage": {
+        "prompt_tokens": 2534,
+        "completion_tokens": 426,
+        "reasoning_tokens": 1041,
+        "total_tokens": 4001
+      },
+      "llm_cost_usd": 0.017837
+    }
+  ]
+}

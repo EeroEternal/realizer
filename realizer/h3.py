@@ -61,10 +61,14 @@ MAX_REFERENCE_IMAGES = 9
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_AUDIOS = 3
 
-# Declarative backend capability matrix (Issue #11): every condition is checked
-# before dispatch so unsupported assets are never silently dropped.
+# Declarative backend capability matrix (Issue #11 & Issue #18 Protocol v1):
+# every condition and parameter range is checked before dispatch so unsupported
+# assets or controls are never silently dropped.
+CONTROL_PROTOCOL_VERSION = "1.0"
+
 BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
     "h3": {
+        "protocol_version": CONTROL_PROTOCOL_VERSION,
         "modes": ("t2v", "i2v", "r2v"),
         "max_reference_images": MAX_REFERENCE_IMAGES,
         "max_reference_videos": MAX_REFERENCE_VIDEOS,
@@ -74,9 +78,20 @@ BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
         "supports_negative_prompt": False,
         "supports_prompt_schedule": False,
         "supports_text_embed_scale": False,
+        "supports_blend_curves": (),
+        "supports_layer_control": False,
+        "supports_attention_bias": False,
+        "supports_video_timeline": False,
+        "supports_spatial_regions": False,
+        "supports_kv_cache": False,
+        "supports_mid_preview": False,
         "mutually_exclusive_frames_and_refs": True,
+        "param_ranges": {
+            "duration": (4, 15),
+        },
     },
     "sand": {
+        "protocol_version": CONTROL_PROTOCOL_VERSION,
         "modes": ("t2v", "i2v", "r2v"),
         "max_reference_images": MAX_REFERENCE_IMAGES,
         "max_reference_videos": MAX_REFERENCE_VIDEOS,
@@ -86,9 +101,20 @@ BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
         "supports_negative_prompt": False,
         "supports_prompt_schedule": False,
         "supports_text_embed_scale": False,
+        "supports_blend_curves": (),
+        "supports_layer_control": False,
+        "supports_attention_bias": False,
+        "supports_video_timeline": False,
+        "supports_spatial_regions": False,
+        "supports_kv_cache": False,
+        "supports_mid_preview": False,
         "mutually_exclusive_frames_and_refs": True,
+        "param_ranges": {
+            "duration": (4, 20),
+        },
     },
     "omni": {
+        "protocol_version": CONTROL_PROTOCOL_VERSION,
         "modes": ("t2v", "i2v", "r2v"),
         "max_reference_images": MAX_REFERENCE_IMAGES,
         "max_reference_videos": 0,
@@ -98,9 +124,27 @@ BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
         "supports_negative_prompt": True,
         "supports_prompt_schedule": True,
         "supports_text_embed_scale": True,
+        "supports_blend_curves": ("constant", "linear", "cosine"),
+        "supports_layer_control": True,
+        "supports_attention_bias": True,
+        "supports_video_timeline": True,
+        "supports_spatial_regions": True,
+        "supports_kv_cache": True,
+        "supports_mid_preview": True,
         "mutually_exclusive_frames_and_refs": True,
+        "param_ranges": {
+            "duration": (5, 14),
+            "num_inference_steps": (1, 50),
+            "guidance_scale": (1.0, 15.0),
+            "flow_shift": (1.0, 16.0),
+            "text_embed_scale": (0.1, 3.0),
+            "prompt_base_weight": (0.0, 2.0),
+            "attention_bias": (-6.0, 6.0),
+            "layer_index": (0, 49),
+        },
     },
     "mock": {
+        "protocol_version": CONTROL_PROTOCOL_VERSION,
         "modes": ("t2v", "i2v", "r2v"),
         "max_reference_images": MAX_REFERENCE_IMAGES,
         "max_reference_videos": MAX_REFERENCE_VIDEOS,
@@ -110,7 +154,24 @@ BACKEND_CAPABILITIES: dict[str, dict[str, object]] = {
         "supports_negative_prompt": True,
         "supports_prompt_schedule": True,
         "supports_text_embed_scale": True,
+        "supports_blend_curves": ("constant", "linear", "cosine"),
+        "supports_layer_control": True,
+        "supports_attention_bias": True,
+        "supports_video_timeline": True,
+        "supports_spatial_regions": True,
+        "supports_kv_cache": True,
+        "supports_mid_preview": True,
         "mutually_exclusive_frames_and_refs": True,
+        "param_ranges": {
+            "duration": (4, 15),
+            "num_inference_steps": (1, 50),
+            "guidance_scale": (1.0, 15.0),
+            "flow_shift": (1.0, 16.0),
+            "text_embed_scale": (0.1, 3.0),
+            "prompt_base_weight": (0.0, 2.0),
+            "attention_bias": (-6.0, 6.0),
+            "layer_index": (0, 49),
+        },
     },
 }
 
@@ -122,11 +183,18 @@ def _asset_id(value: str) -> str:
     return f"{name}#{digest}"
 
 
-def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, object]:
-    """Check ShotPlan against backend capabilities; reject unsupported assets explicitly."""
-    caps = BACKEND_CAPABILITIES.get(provider)
-    if caps is None:
+def validate_against_capabilities(
+    plan: ShotPlan,
+    provider: str,
+    *,
+    required_capabilities: list[str] | None = None,
+    capability_override: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Check ShotPlan against backend capabilities & ranges; fail fast on required gaps."""
+    base_caps = BACKEND_CAPABILITIES.get(provider)
+    if base_caps is None:
         raise H3Error(f"unknown backend provider: {provider}")
+    caps = {**base_caps, **(capability_override or {})}
 
     has_frames = bool(plan.first_frame or plan.last_frame)
     has_refs = bool(plan.reference_images or plan.reference_videos or plan.reference_audios)
@@ -161,13 +229,150 @@ def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, ob
     if plan.last_frame and not caps["supports_last_frame"]:
         raise H3Error(f"{provider} backend does not support last_frame")
 
+    # Required capability check (fail before submission if explicitly requested)
+    for req_cap in required_capabilities or []:
+        if not caps.get(req_cap):
+            raise H3Error(f"{provider} backend lacks required capability {req_cap!r}")
+
+    # Numeric parameter range checks
+    ranges = caps.get("param_ranges") if isinstance(caps.get("param_ranges"), dict) else {}
+    for field_name in (
+        "num_inference_steps",
+        "guidance_scale",
+        "flow_shift",
+        "text_embed_scale",
+        "prompt_base_weight",
+    ):
+        val = getattr(plan, field_name, None)
+        if val is not None and field_name in ranges:
+            lo, hi = ranges[field_name]
+            if float(val) < float(lo) or float(val) > float(hi):
+                raise H3Error(
+                    f"{provider}: {field_name}={val} outside supported range [{lo}, {hi}]"
+                )
+
+    # Validate layer_controls and attention_biases bounds to prevent unbounded expansion
+    if "layer_index" in ranges:
+        l_lo, l_hi = int(ranges["layer_index"][0]), int(ranges["layer_index"][1])
+    elif caps.get("num_transformer_layers"):
+        l_lo, l_hi = 0, int(caps["num_transformer_layers"]) - 1
+    else:
+        l_lo, l_hi = 0, 127
+    for idx, rule in enumerate(plan.layer_controls or []):
+        if isinstance(rule, dict):
+            sl = int(rule.get("start_layer", rule.get("layer", 0)))
+            el = int(rule.get("end_layer", rule.get("layer", sl)))
+            if sl < l_lo or el < sl or el > l_hi:
+                raise H3Error(
+                    f"{provider}: layer_controls[{idx}] layer range [{sl}, {el}] outside supported [{l_lo}, {l_hi}]"
+                )
+    # Also validate composed overlapping layer control scales before dispatch
+    composed_bounds = {
+        "text_scale": (0.1, 3.0),
+        "attn_scale": (0.1, 2.5),
+        "mlp_scale": (0.1, 2.5),
+        "residual_gate": (0.0, 2.0),
+    }
+    raw_lc = [r for r in (plan.layer_controls or []) if isinstance(r, dict)]
+    if raw_lc:
+        import math
+
+        probes = sorted(
+            {
+                p
+                for r in raw_lc
+                for p in (
+                    float(r.get("start_progress", 0.0)),
+                    float(r.get("end_progress", 1.0)),
+                    0.5 * (float(r.get("start_progress", 0.0)) + float(r.get("end_progress", 1.0))),
+                )
+            }
+        )
+        for p in probes:
+            acc: dict[int, dict[str, float]] = {}
+            for r in raw_lc:
+                sp = float(r.get("start_progress", 0.0))
+                ep = float(r.get("end_progress", 1.0))
+                if not (sp <= p <= ep):
+                    continue
+                sl = int(r.get("start_layer", r.get("layer", 0)))
+                el = int(r.get("end_layer", r.get("layer", sl)))
+                for lid in range(sl, el + 1):
+                    cur = acc.setdefault(
+                        lid, {"text_scale": 1.0, "attn_scale": 1.0, "mlp_scale": 1.0, "residual_gate": 1.0}
+                    )
+                    for key, (lo, hi) in composed_bounds.items():
+                        val = float(r.get(key, 1.0))
+                        prod = cur[key] * val
+                        if not math.isfinite(prod) or prod < lo or prod > hi:
+                            raise H3Error(
+                                f"{provider}: composed {key}={prod:.4f} at layer {lid} (progress={p}) "
+                                f"outside safe bounds [{lo}, {hi}]"
+                            )
+                        cur[key] = prod
+    b_lo, b_hi = ranges.get("attention_bias", (-6.0, 6.0))
+    for idx, rule in enumerate(plan.attention_biases or []):
+        if isinstance(rule, dict):
+            sl = int(rule.get("start_layer", rule.get("layer", 0)))
+            el = int(rule.get("end_layer", rule.get("layer", sl)))
+            if sl < l_lo or el < sl or el > l_hi:
+                raise H3Error(
+                    f"{provider}: attention_biases[{idx}] layer range [{sl}, {el}] outside supported [{l_lo}, {l_hi}]"
+                )
+            bval = float(rule.get("bias", 0.0))
+            if bval < float(b_lo) or bval > float(b_hi):
+                raise H3Error(
+                    f"{provider}: attention_biases[{idx}] bias={bval} outside supported [{b_lo}, {b_hi}]"
+                )
+
     fallback_reasons: list[str] = []
     if plan.guidance_scale is not None and not caps["supports_guidance_scale"]:
-        fallback_reasons.append(f"guidance_scale={plan.guidance_scale} ignored by {provider}")
+        fallback_reasons.append(f"guidance_scale={plan.guidance_scale} ignored by {provider} (fallback: backend default)")
     if plan.negative_prompt and not caps["supports_negative_prompt"]:
-        fallback_reasons.append(f"negative_prompt ignored by {provider}")
+        fallback_reasons.append(f"negative_prompt ignored by {provider} (fallback: omit negative prompt)")
     if plan.prompt_schedule and not caps["supports_prompt_schedule"]:
-        fallback_reasons.append(f"prompt_schedule ({len(plan.prompt_schedule)} segs) ignored by {provider}")
+        fallback_reasons.append(
+            f"prompt_schedule ({len(plan.prompt_schedule)} segs) ignored by {provider} (fallback: single base prompt)"
+        )
+    if plan.text_embed_scale is not None and abs(plan.text_embed_scale - 1.0) > 1e-4 and not caps["supports_text_embed_scale"]:
+        fallback_reasons.append(f"text_embed_scale={plan.text_embed_scale} ignored by {provider} (fallback: 1.0)")
+    curves = caps.get("supports_blend_curves") or ()
+    if plan.prompt_blend_curve and plan.prompt_blend_curve not in curves:
+        fallback_reasons.append(
+            f"prompt_blend_curve={plan.prompt_blend_curve} unsupported by {provider} (fallback: none)"
+        )
+    if (plan.prompt_blend_mode is not None or plan.prompt_base_weight is not None) and not caps["supports_prompt_schedule"]:
+        fallback_reasons.append(
+            f"prompt_blend controls unsupported by {provider} (fallback: single base prompt)"
+        )
+    if plan.flow_shift is not None and "flow_shift" not in ranges:
+        fallback_reasons.append(
+            f"flow_shift={plan.flow_shift} ignored by {provider} (fallback: backend default)"
+        )
+    if plan.layer_controls and not caps.get("supports_layer_control"):
+        fallback_reasons.append(
+            f"layer_controls ({len(plan.layer_controls)} rules) downgraded by {provider} (fallback: uniform layers)"
+        )
+    if plan.attention_biases and not caps.get("supports_attention_bias"):
+        fallback_reasons.append(
+            f"attention_biases ({len(plan.attention_biases)} rules) downgraded by {provider} (fallback: standard attention)"
+        )
+    if (plan.enable_video_timeline or plan.video_timeline) and not caps.get("supports_video_timeline"):
+        fallback_reasons.append(
+            f"video_timeline ({len(plan.video_timeline)} events) downgraded by {provider} (fallback: text prompt cues)"
+        )
+    if (plan.enable_spatial_regions or plan.spatial_regions) and not caps.get("supports_spatial_regions"):
+        fallback_reasons.append(
+            f"spatial_regions ({len(plan.spatial_regions)} regions) downgraded by {provider} (fallback: global prompt)"
+        )
+    if plan.consistency_cache_config and not caps.get("supports_kv_cache"):
+        fallback_reasons.append(
+            f"consistency_cache_config downgraded by {provider} (fallback: native Ref2VA / anchor frame)"
+        )
+    if plan.mid_preview_config and plan.mid_preview_config.get("enabled") and not caps.get("supports_mid_preview"):
+        fallback_reasons.append(
+            f"mid_preview_config downgraded by {provider} (fallback: full generation)"
+        )
 
     assets: list[dict[str, str]] = []
     if plan.first_frame:
@@ -183,6 +388,7 @@ def validate_against_capabilities(plan: ShotPlan, provider: str) -> dict[str, ob
 
     return {
         "provider": provider,
+        "protocol_version": caps.get("protocol_version", CONTROL_PROTOCOL_VERSION),
         "capabilities": caps,
         "assets": assets,
         "fallback_reasons": fallback_reasons,
@@ -731,6 +937,33 @@ class OmniClient:
     def _url(self, path: str) -> str:
         return self.settings.omni_base_url.rstrip("/") + path
 
+    async def fetch_capabilities(self) -> dict[str, object]:
+        """Query FastH3 `/health` for live protocol version, supported controls, and ranges."""
+        try:
+            response = await self._client.get(self._url("/health"))
+            if response.status_code < 400:
+                body = _safe_json(response)
+                caps = dict(BACKEND_CAPABILITIES["omni"])
+                if isinstance(body.get("capabilities"), dict):
+                    caps.update(body["capabilities"])
+                if body.get("protocol_version"):
+                    caps["protocol_version"] = body["protocol_version"]
+                return {
+                    "protocol_version": caps.get("protocol_version", CONTROL_PROTOCOL_VERSION),
+                    "engine": body.get("engine", "fast_h3_standalone"),
+                    "model": body.get("model"),
+                    "lora": body.get("lora"),
+                    "world_size": body.get("world_size"),
+                    "capabilities": caps,
+                }
+        except httpx.HTTPError:
+            pass
+        return {
+            "protocol_version": CONTROL_PROTOCOL_VERSION,
+            "engine": "fast_h3_standalone",
+            "capabilities": dict(BACKEND_CAPABILITIES["omni"]),
+        }
+
     async def create(self, plan: ShotPlan, *, seed: int | None = None) -> str:
         clamped = clamp_plan(plan, self.settings)
         validate_against_capabilities(clamped, "omni")
@@ -766,6 +999,20 @@ class OmniClient:
             extra_params["prompt_base_weight"] = clamped.prompt_base_weight
         if clamped.prompt_blend_curve is not None:
             extra_params["prompt_blend_curve"] = clamped.prompt_blend_curve
+        if clamped.layer_controls:
+            extra_params["layer_controls"] = clamped.layer_controls
+        if clamped.attention_biases:
+            extra_params["attention_biases"] = clamped.attention_biases
+        if clamped.enable_video_timeline and clamped.video_timeline:
+            extra_params["enable_video_timeline"] = True
+            extra_params["video_timeline"] = clamped.video_timeline
+        if clamped.enable_spatial_regions and clamped.spatial_regions:
+            extra_params["enable_spatial_regions"] = True
+            extra_params["spatial_regions"] = clamped.spatial_regions
+        if clamped.consistency_cache_config:
+            extra_params["consistency_cache_config"] = clamped.consistency_cache_config
+        if clamped.mid_preview_config and clamped.mid_preview_config.get("enabled"):
+            extra_params["mid_preview_config"] = clamped.mid_preview_config
 
         data: dict[str, str] = {
             "prompt": prompt,
@@ -850,11 +1097,22 @@ class OmniClient:
                 "prompt_blend_curve": clamped.prompt_blend_curve,
                 "has_negative_prompt": bool(clamped.negative_prompt),
                 "prompt_schedule_segments": len(clamped.prompt_schedule),
+                "layer_controls_count": len(clamped.layer_controls),
+                "attention_biases_count": len(clamped.attention_biases),
+                "enable_video_timeline": bool(clamped.enable_video_timeline),
+                "enable_spatial_regions": bool(clamped.enable_spatial_regions),
+                "strategy_source": clamped.strategy_source,
+                "policy_version": clamped.policy_version,
             },
             effective_params={
+                "protocol_version": response.headers.get("X-Protocol-Version", CONTROL_PROTOCOL_VERSION),
                 "task": response.headers.get("X-Task-Mode", task_name),
                 "reference_count": int(response.headers.get("X-Reference-Count", len(clamped.reference_images))),
                 "e2e_seconds": response.headers.get("X-E2E-Seconds"),
+                "diffuse_seconds": response.headers.get("X-Diffuse-Seconds"),
+                "vae_seconds": response.headers.get("X-VAE-Seconds"),
+                "peak_vram_gb": response.headers.get("X-Peak-VRAM-GB"),
+                "fast_attn_fallback": response.headers.get("X-Fast-Attn-Fallback"),
                 "text_embed_scale": response.headers.get("X-Text-Embed-Scale"),
                 "blend_curve": response.headers.get("X-Blend-Curve"),
                 "lora": response.headers.get("X-LoRA"),

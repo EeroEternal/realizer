@@ -240,6 +240,7 @@ class FrameIssue(Spec):
     evidence: str = Field(min_length=1, max_length=500)
     repair_action: str = Field(min_length=1, max_length=500)
     correction: str | None = None
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class BudgetLedger(Spec):
