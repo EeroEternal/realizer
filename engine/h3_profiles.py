@@ -21,6 +21,14 @@ class Profile:
     def modes(self):
         return ["ref2va"] if self.reference else ["t2va", "fl2va"]
 
+    def validate_adapters(self, layers, camera, rays):
+        if self.reference and layers:
+            raise ValueError("H3_LAYER_LORA requires H3_PARTITION=fl2va")
+        if camera and rays:
+            raise ValueError("choose either H3_CAMERA_ADAPTER or H3_LAYER_CAMERA")
+        if self.reference and (camera or rays):
+            raise ValueError("camera control requires H3_PARTITION=fl2va")
+
     def validate(self, reference, steps):
         if reference != self.reference:
             raise ValueError("incorrect DiT partition for requested workflow")

@@ -49,8 +49,7 @@ ADAPTER = os.environ.get("H3_HEAD_ADAPTER")
 CAMERA_PATH = os.environ.get("H3_CAMERA_ADAPTER")
 LAYER_PATHS = [p for p in os.environ.get("H3_LAYER_LORA", "").split(os.pathsep) if p]
 RAY_PATH = os.environ.get("H3_LAYER_CAMERA")
-if (CAMERA_PATH and RAY_PATH) or (PROFILE.reference and (CAMERA_PATH or RAY_PATH or LAYER_PATHS)):
-    raise ValueError("use one camera adapter and the matching FL2VA partition")
+PROFILE.validate_adapters(LAYER_PATHS, CAMERA_PATH, RAY_PATH)
 PORT = int(os.environ.get("H3_PORT", "8003"))
 USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"

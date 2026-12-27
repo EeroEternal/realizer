@@ -331,3 +331,26 @@ PYTHONPATH="$PWD/data/syncnet_python:$PYTHONPATH" OMP_NUM_THREADS=4 \
 `--controls` 从原始 PCM 分别提前和延后 120 ms 并重新计算音频特征。
 只有两次候选移动方向正确且误差均不超过 40 ms 才标记 `shift_check=consistent`。
 这只能验证相对偏移响应，无法证明口型正确或绝对同步，禁止据此自动平移声音。
+
+## 逐帧比较角色和横移稳定性
+
+多层角色和美学 LoRA 的权重属于 FL2VA 分区。用同一首帧、种子、提示词、
+步数和分辨率分别生成基线、角色版、角色加美学版。Ref2VA 双参考图的生成
+流程不同，不能作为这组权重的对照。
+
+```bash
+python -m realizer.film_face_eval --stride 1 --sface actor.jpg base.mp4 actor.mp4 combined.mp4
+python -m realizer.film_camera_eval --stride 1 track.mp4
+```
+
+角色报告只比较所有版本都检出可用单人脸的帧。先看 matched 和各版 detected，
+再看相似度第十百分位 appearance_p10、相对第一版分数上升和下降的帧数
+paired_improved 和 paired_declined。weakest_run 返回约半秒内平均相似度最低
+的一段，帧号从零开始，包含末次采样。窗口最少两个采样点，遇到漏检会断开。
+转头和遮挡可能同时影响检出率和相似度，需回看原画。逐帧结果彼此相关，
+不能将帧数当作独立试验次数。
+
+相机报告的 x_backtrack_pct 是相对最终水平方向的累计反向移动量，
+x_linear_max_error_pct 是画面中心的水平位移与起终点之间匀速插值的最大偏差，
+单位均为画幅宽度的百分比。两项只辅助检查匀速横移，不能判定绝对轨迹精度。
+同时检查内点比例、纵向位移和缩放。主体运动、视差或被遮挡的背景会降低可信度。

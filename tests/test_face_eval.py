@@ -21,3 +21,31 @@ def test_missing_faces_do_not_receive_a_score():
     report = summarize(["old", "new"], 2, [2, 0], [])
     assert report["matched"] == 0
     assert "appearance_median" not in report["takes"][1]
+
+
+def test_low_tail_and_consecutive_windows():
+    rows = [[(0.5, 20), (v, 15)] for v in (0.8, 0.1, 0.2, 0.6, 0.5)]
+    report = summarize(
+        ["base", "new"],
+        6,
+        [6, 5],
+        rows,
+        frame_ids=[1, 4, 10, 13, 16],
+        stride=3,
+        width=2,
+    )
+    new = report["takes"][1]
+    assert new["appearance_p10"] == 0.14
+    assert new["paired_improved"] == new["paired_declined"] == 2
+    assert new["weakest_run"] == {
+        "start_frame": 10,
+        "last_sample_frame": 13,
+        "mean": 0.4,
+        "samples": 2,
+    }
+
+
+def test_no_complete_run_when_faces_are_intermittent():
+    rows = [[(0.5, 20)]] * 3
+    report = summarize(["base"], 5, [3], rows, frame_ids=[0, 2, 4], width=2)
+    assert report["takes"][0]["weakest_run"] is None

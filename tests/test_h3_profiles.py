@@ -236,3 +236,16 @@ def test_native_performance_and_track():
     data["shots"][0]["original_db"] = None
     with pytest.raises(ValueError):
         Project.model_validate(data)
+
+
+def test_partition_specific_adapter_errors():
+    ref = profile({"H3_PARTITION": "ref2va"})
+    ref.validate_adapters([], None, None)
+    with pytest.raises(ValueError, match="H3_LAYER_LORA"):
+        ref.validate_adapters(["actor"], None, None)
+    with pytest.raises(ValueError, match="camera control"):
+        ref.validate_adapters([], None, "rays")
+    base = profile({"H3_PARTITION": "fl2va"})
+    base.validate_adapters(["actor"], None, "rays")
+    with pytest.raises(ValueError, match="choose either"):
+        base.validate_adapters([], "camera", "rays")

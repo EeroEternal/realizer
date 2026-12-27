@@ -12,6 +12,7 @@ def motion(frames):
     """Accumulate robust similarity transforms. Camera-right should shift scenery left."""
     total = np.eye(3)
     fractions = []
+    horizontal = [0.0]
     previous = None
     for image in frames:
         h, w = image.shape
@@ -32,17 +33,24 @@ def motion(frames):
                 raise ValueError("no reliable transform")
             total = np.vstack([transform, [0, 0, 1]]) @ total
             fractions.append(float(inliers.mean()))
+            center = np.array([w / 2, h / 2, 1])
+            horizontal.append(100 * ((total @ center)[0] - center[0]) / w)
         previous = image
     if not fractions:
         raise ValueError("need at least two sampled frames")
-    center = np.array([w / 2, h / 2, 1])
     dx, dy, _ = total @ center - center
+    # Image-plane diagnostics for a level, constant-speed lateral shot only.
+    # Reverse travel is measured relative to the observed net direction.
+    linear = np.linspace(0, horizontal[-1], len(horizontal))
+    backtrack = (np.abs(np.diff(horizontal)).sum() - abs(horizontal[-1])) / 2
     return {
         "x_pct": round(float(100 * dx / w), 2),
         "y_pct": round(float(100 * dy / h), 2),
         "zoom_pct": round(float(100 * (np.linalg.norm(total[:2, 0]) - 1)), 2),
         "inlier_pct": round(float(100 * np.mean(fractions)), 1),
         "intervals": len(fractions),
+        "x_backtrack_pct": round(float(max(0, backtrack)), 2),
+        "x_linear_max_error_pct": round(float(np.max(np.abs(horizontal - linear))), 2),
     }
 
 

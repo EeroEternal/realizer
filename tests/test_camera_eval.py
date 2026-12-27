@@ -146,3 +146,14 @@ def test_track_selection_changes_base_seed(tmp_path, monkeypatch):
     report = json.loads((out / "report.json").read_text())
     assert report["draft"] == report["selected"] == "good"
     assert report["passes"][0]["takes"][0]["track"]["status"] == "wrong_direction"
+
+
+def test_mid_shot_reversal_despite_correct_endpoint():
+    img = np.random.default_rng(22).integers(0, 256, (192, 320), dtype=np.uint8)
+    steady = motion(np.roll(img, i, axis=1) for i in (0, 2, 4, 6, 8))
+    reverse = motion(np.roll(img, i, axis=1) for i in (0, 6, 2, 6, 8))
+    assert reverse["x_pct"] == pytest.approx(steady["x_pct"], abs=0.1)
+    assert steady["x_backtrack_pct"] < 0.1
+    assert steady["x_linear_max_error_pct"] < 0.1
+    assert reverse["x_backtrack_pct"] == pytest.approx(1.25, abs=0.1)
+    assert reverse["x_linear_max_error_pct"] == pytest.approx(1.25, abs=0.1)

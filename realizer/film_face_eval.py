@@ -35,6 +35,7 @@ def compare(reference, paths, stride=8, *, sface=False):
             caps.append(cap)
         valid = [0] * len(caps)
         matched = []
+        frame_ids = []
         index = sampled = 0
         while True:
             ok = [c.grab() for c in caps]
@@ -57,24 +58,60 @@ def compare(reference, paths, stride=8, *, sface=False):
                     row.append([float(face[0] @ ref[0]), face[2]])
             if len(row) == len(caps):
                 matched.append(row)
+                frame_ids.append(index - 1)
     return {
         "encoder": "sface-2021dec" if sface else "texture",
-        **summarize(paths, sampled, valid, matched),
+        "stride": stride,
+        "fps": fps,
+        **summarize(
+            paths,
+            sampled,
+            valid,
+            matched,
+            frame_ids=frame_ids,
+            stride=stride,
+            width=max(2, round(fps * 0.5 / stride)),
+        ),
     }
 
 
-def summarize(paths, sampled, valid, matched):
+def weakest_run(scores, frame_ids, stride, width):
+    """Find a sustained low score without bridging missing faces."""
+    if len(scores) < width:
+        return None
+    windows = np.lib.stride_tricks.sliding_window_view
+    frames = windows(frame_ids, width)
+    continuous = (np.diff(frames, axis=1) == stride).all(axis=1)
+    if not continuous.any():
+        return None
+    means = windows(scores, width).mean(axis=1)
+    i = np.argmin(np.where(continuous, means, np.inf))
+    return {
+        "start_frame": int(frames[i, 0]),
+        "last_sample_frame": int(frames[i, -1]),
+        "samples": width,
+        "mean": round(float(means[i]), 4),
+    }
+
+
+def summarize(paths, sampled, valid, matched, *, frame_ids=None, stride=1, width=3):
     report = {"sampled": sampled, "matched": len(matched), "takes": []}
     values = np.asarray(matched)
+    if frame_ids is not None and len(frame_ids) != len(matched):
+        raise ValueError("expected one frame number per matched row")
     for i, path in enumerate(paths):
         take = {"path": str(path), "detected": valid[i]}
         if matched:
             scores = values[:, i, 0]
+            if frame_ids is not None:
+                take["weakest_run"] = weakest_run(scores, frame_ids, stride, width)
+            delta = scores - values[:, 0, 0]
             take.update(
+                appearance_p10=round(float(np.percentile(scores, 10)), 4),
+                paired_improved=int(np.count_nonzero(delta > 0)),
+                paired_declined=int(np.count_nonzero(delta < 0)),
                 appearance_median=round(float(np.median(scores)), 4),
-                paired_delta_median=round(
-                    float(np.median(scores - values[:, 0, 0])), 4
-                ),
+                paired_delta_median=round(float(np.median(delta)), 4),
                 sharpness_median=round(float(np.median(values[:, i, 1])), 2),
             )
         report["takes"].append(take)
