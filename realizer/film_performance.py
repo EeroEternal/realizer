@@ -303,7 +303,15 @@ def main() -> int:
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--aligned", type=Path, help="new video with only the aligned dialogue track")
     cli.add_argument("--transcript", help="exact English words for local phoneme-guided lip adjustment")
+    cli.add_argument(
+        "--preserve-audio", action="store_true",
+        help="align sentences to the original video and copy its audio unchanged",
+    )
     args = cli.parse_args()
+    if args.preserve_audio and (
+        not args.transcript or args.dialogue is None or args.dialogue.resolve() != args.video.resolve()
+    ):
+        cli.error("--preserve-audio needs --transcript and --dialogue pointing at the input video")
     if args.vad_model and not args.dialogue:
         cli.error("--vad-model requires --dialogue")
     if args.transcript and not args.aligned:
@@ -318,7 +326,8 @@ def main() -> int:
             from .film_visemes import render_visemes
 
             result["aligned"] = render_visemes(
-                args.video, args.dialogue, args.transcript, args.aligned, result
+                args.video, args.dialogue, args.transcript, args.aligned, result,
+                preserve_audio=args.preserve_audio,
             )
         elif args.aligned:
             result["aligned"] = export_aligned(args.video, args.dialogue, args.aligned, result)

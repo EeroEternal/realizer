@@ -12,20 +12,9 @@ import numpy as np
 from .media import MediaError, ffmpeg_path
 
 
-def align_phones(dialogue: Path, transcript: str, duration: float) -> list[dict]:
-    from pocketsphinx import Decoder
-
-    if not re.fullmatch(r"[a-zA-Z' ,.!?\-\n]+", transcript):
-        raise ValueError("provide the spoken English words, spelling out digits")
-    words = re.findall(r"[a-z]+(?:'[a-z]+)*", transcript.lower())
-    if not words:
-        raise ValueError("empty dialogue")
-    decoder = Decoder(samprate=16000, loglevel="ERROR")
-    missing = [word for word in words if decoder.lookup_word(word) is None]
-    if missing:
-        raise ValueError(
-            "words missing from the pronunciation dictionary: " + ", ".join(missing)
-        )
+def align_phones(
+    dialogue: Path, transcript: str, duration: float, *, segmented=False
+) -> list[dict]:
     decoded = subprocess.run(
         [
             ffmpeg_path(),
@@ -50,12 +39,31 @@ def align_phones(dialogue: Path, transcript: str, duration: float) -> list[dict]
     )
     if decoded.returncode or not decoded.stdout:
         raise MediaError("unable to read dialogue track")
+    if segmented:
+        return align_sentences(decoded.stdout, transcript)
+    return align_pcm(decoded.stdout, transcript)
+
+
+def align_pcm(pcm, transcript):
+    from pocketsphinx import Decoder
+
+    if not re.fullmatch(r"[a-zA-Z' ,.!?\-\n]+", transcript):
+        raise ValueError("provide the spoken English words, spelling out digits")
+    words = re.findall(r"[a-z]+(?:'[a-z]+)*", transcript.lower())
+    if not words:
+        raise ValueError("empty dialogue")
+    decoder = Decoder(samprate=16000, loglevel="ERROR")
+    missing = [word for word in words if decoder.lookup_word(word) is None]
+    if missing:
+        raise ValueError(
+            "words missing from the pronunciation dictionary: " + ", ".join(missing)
+        )
     decoder.set_align_text(" ".join(words))
     for second in (False, True):
         if second:
             decoder.set_alignment()
         decoder.start_utt()
-        decoder.process_raw(decoded.stdout, False, True)
+        decoder.process_raw(pcm, False, True)
         decoder.end_utt()
     alignment = decoder.get_alignment()
     if alignment is None:
@@ -78,6 +86,55 @@ def align_phones(dialogue: Path, transcript: str, duration: float) -> list[dict]
                 )
     if not result or seen != words:
         raise MediaError("incomplete transcript alignment")
+    return result
+
+
+def sentence_windows(pcm, count):
+    """Use the longest interior pauses to separate spoken sentences at 16 kHz."""
+    samples = np.frombuffer(pcm, dtype="<i2")
+    block = 160
+    frames = len(samples) // block
+    if not frames or not count:
+        raise ValueError("empty speech or transcript")
+    rms = np.sqrt(
+        np.mean(samples[: frames * block].astype(float).reshape(-1, block) ** 2, axis=1)
+    )
+    active = np.flatnonzero(rms > max(65, 0.06 * rms.max()))
+    if not len(active):
+        raise MediaError("no audible speech")
+    gaps = np.diff(active)
+    boundaries = np.flatnonzero(gaps >= 46)
+    if len(boundaries) < count - 1:
+        raise MediaError("not enough pauses to separate sentences")
+    splits = sorted(boundaries[np.argsort(-gaps[boundaries])[: count - 1]] + 1)
+    groups = np.split(active, splits)
+    windows = []
+    for i, group in enumerate(groups):
+        start = max(0, int(group[0]) - 35)
+        end = min(frames, int(group[-1]) + 36)
+        if i:
+            mid = (int(groups[i - 1][-1]) + int(group[0]) + 1) // 2
+            start = max(mid, start)
+            windows[-1][1] = min(windows[-1][1], mid)
+        windows.append([start, end])
+    return windows
+
+
+def align_sentences(pcm, transcript):
+    parts = [x.strip() for x in re.split(r"[.!?]+", transcript) if x.strip()]
+    windows = sentence_windows(pcm, len(parts))
+    result = []
+    for (start, end), part in zip(windows, parts, strict=True):
+        audio = pcm[start * 320 : end * 320]
+        phones = align_pcm(audio, part)
+        for phone in phones:
+            result.append(
+                {
+                    **phone,
+                    "start": round(start / 100 + phone["start"], 3),
+                    "end": round(start / 100 + phone["end"], 3),
+                }
+            )
     return result
 
 
@@ -151,8 +208,105 @@ def correct(frame, landmarks, control):
     return True
 
 
+def lip_geometry(points, width, height):
+    if not points:
+        return None
+    left, right, upper, lower = np.asarray(points) * [width, height, width]
+    axis = right[:2] - left[:2]
+    size = np.linalg.norm(axis)
+    if size < 42 or axis[0] < 0.8 * size or abs(left[2] - right[2]) > 0.6 * size:
+        return None
+    axis /= size
+    normal = np.array([-axis[1], axis[0]])
+    center = (left[:2] + right[:2]) / 2
+    gap = float((lower[:2] - upper[:2]) @ normal / size)
+    if gap < -0.03 or gap > 0.65:
+        return None
+    return center, np.column_stack([axis, normal]) * size, gap
+
+
+def closure_sources(phones, fps, geometry):
+    """Borrow only adjacent natural closures, preserving phoneme order."""
+    plan = {}
+    closed = set()
+    vowels = set()
+    for p in phones:
+        mid = int((p["start"] + p["end"]) * 0.5 * fps)
+        if 0 <= mid < len(geometry):
+            if p["phone"] in {"P", "B", "M"}:
+                closed.add(mid)
+            elif p["phone"] in {"IY", "AY", "EH", "AA", "AH", "AE", "AW", "OW"}:
+                vowels.add(mid)
+
+    def suitable(i, j):
+        if not 0 <= j < len(geometry) or geometry[j] is None:
+            return False
+        a, u, _ = geometry[i]
+        b, v, _ = geometry[j]
+        size = np.linalg.norm(u[:, 0])
+        neighbor_size = np.linalg.norm(v[:, 0])
+        return (
+            np.linalg.norm(b - a) < 0.25 * size
+            and abs(neighbor_size / size - 1) < 0.15
+            and (u[:, 0] @ v[:, 0]) / (size * neighbor_size) > np.cos(np.deg2rad(6))
+        )
+
+    for i in sorted(closed):
+        if geometry[i] is None or geometry[i][2] < 0.065:
+            continue
+        for j in (i - 1, i + 1):
+            if suitable(i, j) and geometry[j][2] < 0.035:
+                plan[i] = j
+                break
+    # Avoid losing a short preceding vowel when the closure arrived early.
+    for i in sorted(vowels - closed):
+        if (
+            any(i < j <= i + round(0.14 * fps) for j in closed)
+            and geometry[i] is not None
+            and geometry[i][2] < 0.035
+            and i - 1 not in closed
+            and suitable(i, i - 1)
+            and geometry[i - 1][2] > 0.09
+        ):
+            plan[i] = i - 1
+    return plan
+
+
+def transfer_lips(frame, source, target_geom, source_geom):
+    """Align corners and feather the surrounding skin without blending the teeth."""
+    import cv2
+
+    center, basis, _ = target_geom
+    origin, axes, _ = source_geom
+    radius = round(0.84 * np.linalg.norm(basis[:, 0]))
+    x, y = np.rint(center).astype(int) - radius
+    size = 2 * radius
+    h, w = frame.shape[:2]
+    if min(x, y) < 0 or x + size > w or y + size > h:
+        return False
+    yy, xx = np.indices((size, size), dtype=np.float32)
+    uv = (np.stack([xx + x, yy + y], axis=-1) - center) @ np.linalg.inv(basis).T
+    distance = np.linalg.norm(uv / [0.74, 0.48], axis=-1)
+    alpha = np.clip((1 - distance) / 0.29, 0, 1)
+    alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
+    coords = (uv @ axes.T + origin).astype(np.float32)
+    active = coords[alpha[..., 0] > 0]
+    if np.any(active < 0) or np.any(active >= [w - 1, h - 1]):
+        return False
+    warped = cv2.remap(source, coords, None, cv2.INTER_LINEAR)
+    patch = frame[y : y + size, x : x + size]
+    patch[:] = np.rint(patch * (1 - alpha) + warped * alpha).astype(np.uint8)
+    return True
+
+
 def render_visemes(
-    video: Path, dialogue: Path, transcript: str, output: Path, report: dict
+    video: Path,
+    dialogue: Path,
+    transcript: str,
+    output: Path,
+    report: dict,
+    *,
+    preserve_audio=False,
 ):
     import cv2
 
@@ -173,10 +327,23 @@ def render_visemes(
             and abs(estimate["audio_lag_ms"]) * fps > 1500
         ):
             estimate = {**estimate, "status": "check_offset"}
-        timing = export_aligned(
-            video, dialogue, aligned, {**report, "lip_timing": estimate}
+        if preserve_audio:
+            if video.resolve() != dialogue.resolve():
+                raise ValueError(
+                    "preserving audio requires the original video as dialogue"
+                )
+            aligned = video
+            timing = {"dialogue_shift_ms": 0, "audio_copied": True}
+        else:
+            timing = export_aligned(
+                video, dialogue, aligned, {**report, "lip_timing": estimate}
+            )
+        phones = align_phones(
+            dialogue,
+            transcript,
+            count / fps if preserve_audio else count / fps + 0.5,
+            segmented=preserve_audio,
         )
-        phones = align_phones(dialogue, transcript, count / fps + 0.5)
         shift = timing["dialogue_shift_ms"] / 1000
         for phone in phones:
             phone["start"] += shift
@@ -191,14 +358,38 @@ def render_visemes(
             (int(cap.get(3)), int(cap.get(4))),
         )
         changed = 0
+        borrowed = []
+        geometry = []
+        plan = {}
+        if preserve_audio:
+            geometry = [
+                lip_geometry(s.get("lips"), cap.get(3), cap.get(4))
+                for s in report["samples"]
+            ]
+            plan = closure_sources(phones, fps, geometry)
+
         try:
             if not writer.isOpened():
                 raise MediaError("FFV1 writer is unavailable")
-            for sample, command in zip(report["samples"], commands, strict=True):
-                ok, frame = cap.read()
-                if not ok:
-                    raise MediaError("incomplete video")
-                changed += int(correct(frame, sample.get("lips"), command))
+            buffer = {}
+            for i, (sample, command) in enumerate(
+                zip(report["samples"], commands, strict=True)
+            ):
+                for j in range(i, min(i + 2, count)):
+                    if j not in buffer:
+                        ok, raw = cap.read()
+                        if not ok:
+                            raise MediaError("incomplete video")
+                        buffer[j] = raw
+                frame = buffer[i].copy() if plan else buffer[i]
+                if i in plan and transfer_lips(
+                    frame, buffer[plan[i]], geometry[i], geometry[plan[i]]
+                ):
+                    borrowed.append([i, plan[i]])
+                    changed += 1
+                else:
+                    changed += int(correct(frame, sample.get("lips"), command))
+                buffer.pop(i - 1, None)
                 writer.write(frame)
         finally:
             writer.release()
@@ -226,10 +417,11 @@ def render_visemes(
                 "15",
                 "-pix_fmt",
                 "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                *(
+                    ["-c:a", "copy"]
+                    if preserve_audio
+                    else ["-c:a", "aac", "-b:a", "192k"]
+                ),
                 "-movflags",
                 "+faststart",
                 str(output),
@@ -239,4 +431,10 @@ def render_visemes(
         )
         if result.returncode:
             raise MediaError(result.stderr.decode(errors="replace")[-500:])
-    return {**timing, "file": str(output), "phones": phones, "adjusted_frames": changed}
+    return {
+        **timing,
+        "file": str(output),
+        "phones": phones,
+        "adjusted_frames": changed,
+        "source_frames": borrowed,
+    }
