@@ -120,3 +120,52 @@ realizer-seedvr shot.mp4 --root "$SEEDVR_ROOT" --devices 0,1 --size 17 --out tem
 按指定的可用 GPU 编号分配重叠窗口，每卡独立加载一个模型。显存不足时先用
 9 帧窗口。两种方法都针对恒定帧率的单镜头，保持原始宽高比和帧数，
 保留原音轨，拒绝覆盖已有输出。1344×768 的输入升至 1440 行得到 2520×1440。
+
+## 多层 LoRA 和相机控制实验
+
+在仓库根目录运行。训练使用两张 GPU，第一张放冻结的 BF16 DiT，
+第二张放文本编码器和 VAE。训练清单沿用上面的格式，多层脚本相对清单目录解析
+视频路径。最后一个视频只用于选择迭代，请另备独立测试镜头。每五步和最后一步
+比较三个固定噪声样本的平均速度预测误差。只在优于冻结基线时写入新文件。
+
+```bash
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+python engine/train_h3_layers.py actor.json --kind actor --layers 8 24 40 \
+  --rank 16 --lr .0001 --steps 15 --out actor-layers.safetensors
+python engine/train_h3_layers.py cinema.json --kind cinema --ff \
+  --rank 16 --lr .0001 --steps 15 --out cinema-layers.safetensors
+# 生成训练片需要 bpy 4.5 和 ffmpeg，输出目录必须是新目录
+python -m realizer.film_camera_data streets --scenes 3
+python engine/train_h3_layers.py streets/manifest.json --kind camera \
+  --rank 32 --lr .001 --steps 40 --out camera-layers.safetensors
+```
+
+默认训练第 8、24、40 层的 Q、K、V 和输出投影，`--ff` 额外训练两处前馈投影。
+角色可选 `--face-weight 6`，每条训练与验证记录都要提供
+`"face_box": [0.32, 0.23, 0.58, 0.65]` 这样的矩形。四项分别表示居中裁剪后
+归一化的左、上、右、下边界，应覆盖 22 帧中的同一张脸。框内 token 的损失权重
+为框外的 6 倍，再归一化到均值 1。加权误差只能和同样加权的基线比较。
+
+相机采用独立的六维射线投影，在各选定层前注入目标视频 token。
+训练画幅为 5:3，不允许改变视场的裁剪。Blender 默认渲染三组街景各六种运动，
+另用第四组街景反向横移做验证。几何体街景只适合检查控制信号。
+
+```bash
+unset H3_HEAD_ADAPTER H3_CAMERA_ADAPTER H3_LORA_PATH
+export H3_PARTITION=fl2va H3_QUALITY=base H3_COMPILE=0
+export H3_LAYER_LORA="$PWD/actor-layers.safetensors:$PWD/cinema-layers.safetensors"
+export H3_LAYER_CAMERA="$PWD/camera-layers.safetensors"
+torchrun --nproc_per_node=8 engine/server.py
+```
+
+只设置需要且已生成的权重。LoRA 在启动时合并，切换要重启。相机仅在
+`extra_params.camera_rays` 含有效的 lens_mm 与 poses 时启用。
+用响应头 X-H3-Layer-Adapters 和 X-H3-Layer-Camera 核对实际配置。
+所有新增选项默认关闭。
+
+固定首帧、提示词、种子和 LoRA，分别省略和提供轨迹，运行
+`python -m realizer.film_camera_eval off.mp4 on.mp4`。
+工具每三帧估计一次全局相似变换，返回中心横纵位移占宽高的百分比、
+缩放变化和内点比例。相机向右平移时静态背景应向左移，x_pct 应为负。
+纹理不足、近景遮挡、切镜、视差和固定噪点会干扰估计。内点比例低时人工复核。
+该测量不能还原三维外参。

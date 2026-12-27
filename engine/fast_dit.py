@@ -1623,7 +1623,13 @@ class FastH3Transformer(nn.Module):
             full_text_mask[text_indices] = True
             local_text_mask = full_text_mask[start:end]
 
+        rays = kw.get("layer_rays")
+        if rays is not None:
+            from h3_layers import add_camera
+            target_rows = video_indices[-len(rays):]
         for lid, block in enumerate(self.transformer_blocks):
+            if rays is not None and str(lid) in self.camera_layers:
+                h_local = add_camera(h_local, target_rows, rays, self.camera_layers[str(lid)], start)
             mod = block.get_adaln(temb, cache_key)
             lm = layer_mods.get(lid)
             ab = attn_biases.get(lid)

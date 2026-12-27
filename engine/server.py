@@ -47,6 +47,10 @@ PROFILE = profile(os.environ)
 LORA_PATH = PROFILE.lora
 ADAPTER = os.environ.get("H3_HEAD_ADAPTER")
 CAMERA_PATH = os.environ.get("H3_CAMERA_ADAPTER")
+LAYER_PATHS = [p for p in os.environ.get("H3_LAYER_LORA", "").split(os.pathsep) if p]
+RAY_PATH = os.environ.get("H3_LAYER_CAMERA")
+if (CAMERA_PATH and RAY_PATH) or (PROFILE.reference and (CAMERA_PATH or RAY_PATH or LAYER_PATHS)):
+    raise ValueError("use one camera adapter and the matching FL2VA partition")
 PORT = int(os.environ.get("H3_PORT", "8003"))
 USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
@@ -357,14 +361,20 @@ class DistributedDiTProxy(torch.nn.Module):
         tl_meta, rg_meta, extra_tensors = self._build_spatiotemporal_payload()
 
         eff_attn_kwargs = dict(attention_kwargs or {})
+        ray_index = None
         if self.camera_spec is not None:
             # The layout packs anchor video tokens before audio, then target video.
-            # Only rank 0 consumes the final projection after the SP all-gather.
+            # Block injection runs on each shard. The original head runs on rank zero.
             if self.camera_tokens is None:
                 from h3_camera import token_rays
                 target = video_indices[video_indices > audio_indices.max()]
                 self.camera_tokens = token_rays(self.camera_spec, position_ids[target])
-            eff_attn_kwargs["camera_residual"] = (self.camera_head, self.camera_tokens)
+            if RAY_PATH:
+                ray_index = len(extra_tensors)
+                extra_tensors.append(self.camera_tokens)
+                eff_attn_kwargs["layer_rays"] = self.camera_tokens
+            else:
+                eff_attn_kwargs["camera_residual"] = (self.camera_head, self.camera_tokens)
         if abs(text_scale - 1.0) > 1e-4:
             eff_attn_kwargs["text_embed_scale"] = text_scale
         if layer_plan["layer_mods"]:
@@ -422,6 +432,7 @@ class DistributedDiTProxy(torch.nn.Module):
                 "rg_meta": rg_meta,
                 "kv_meta": kv_meta,
                 "extra_meta": extra_meta,
+                "ray_index": ray_index,
                 "canonical_plan": canon_plan,
                 "sp_plan_digest": sp_digest,
             }
@@ -539,6 +550,8 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
                 et = torch.empty(shape, dtype=dt, device=device)
                 dist.broadcast(et, src=0)
                 extra_tensors.append(et)
+            if step_ctrl.get("ray_index") is not None:
+                attn_kw["layer_rays"] = extra_tensors[step_ctrl["ray_index"]]
             if step_ctrl.get("tl_meta"):
                 attn_kw["timeline_rules"] = [
                     {**m, "embed": extra_tensors[m["embed_idx"]] if m["embed_idx"] is not None else None}
@@ -603,8 +616,20 @@ def main() -> None:
                 raise RuntimeError("incompatible projection adapter")
         if fuse_minimax_h3_lora(base_tr, ADAPTER) != 1:
             raise RuntimeError("projection adapter was not applied")
+    layer_kinds = []
+    for path in LAYER_PATHS:
+        from h3_layers import validate_lora
+        kind, count = validate_lora(path, base_tr)
+        if kind in layer_kinds or kind == adapter_kind:
+            raise ValueError(f"duplicate {kind} adapter")
+        if fuse_minimax_h3_lora(base_tr, path) != count:
+            raise RuntimeError("incomplete multi-layer LoRA fusion")
+        layer_kinds.append(kind)
     sp_group = dist.group.WORLD
     fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
+    if RAY_PATH:
+        from h3_layers import load_camera
+        fast_tr.camera_layers = load_camera(RAY_PATH, fast_tr)
     num_layers = len(fast_tr.transformer_blocks)
     del base_tr
     torch.cuda.empty_cache()
@@ -693,7 +718,9 @@ def main() -> None:
             "model": model_name,
             "lora": lora_name,
             "head_adapter": adapter_kind,
-            "camera_adapter": bool(CAMERA_PATH),
+            "camera_adapter": bool(CAMERA_PATH or RAY_PATH),
+            "layer_adapters": layer_kinds,
+            "layer_camera": bool(RAY_PATH),
             "world_size": world_size,
             "num_transformer_layers": num_layers,
             "kv_cache_entries": len(server_kv_cache),
@@ -841,7 +868,7 @@ def main() -> None:
 
         camera = extra.get("camera_rays")
         if camera is not None:
-            if proxy.camera_head is None:
+            if not RAY_PATH and proxy.camera_head is None:
                 raise HTTPException(status_code=422, detail="camera adapter unavailable")
             from h3_camera import rays
             try:
@@ -1077,6 +1104,8 @@ def main() -> None:
             "X-H3-Partition": PROFILE.partition,
             "X-H3-Quality": PROFILE.quality,
             "X-H3-Head-Adapter": adapter_kind,
+            "X-H3-Layer-Adapters": ",".join(layer_kinds) or "none",
+            "X-H3-Layer-Camera": "on" if RAY_PATH and camera is not None else "off",
             "X-H3-Camera": "rays" if camera is not None else "none",
             "X-Reference-Count": str(len(ref_pil_images)),
             "X-KV-Cache-Status": kv_status,

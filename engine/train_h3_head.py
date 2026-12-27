@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 
 
 @torch.no_grad()
-def features(pipe, text, vae, model, row):
+def prepare(pipe, text, vae, model, row, size=(320, 192)):
     import cv2
     from diffusers.modular_pipelines.minimax_h3.before_denoise import (
         MiniMaxH3PrepareLayoutStep,
@@ -20,6 +20,7 @@ def features(pipe, text, vae, model, row):
         get_qwen3vl_prompt_embeds,
     )
 
+    width, height = size
     device = model.device
     ids = pipe.tokenizer(row["prompt"], add_special_tokens=False)["input_ids"]
     emb = get_qwen3vl_prompt_embeds(
@@ -40,14 +41,16 @@ def features(pipe, text, vae, model, row):
             if not ok:
                 raise ValueError("need 22 consecutive frames")
             h, w = img.shape[:2]
-            s = max(320 / w, 192 / h)
+            if "camera" in row and w * height != h * width:
+                raise ValueError("camera footage must match the training aspect ratio")
+            s = max(width / w, height / h)
             img = cv2.resize(
                 img, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA
             )
-            y, x = (img.shape[0] - 192) // 2, (img.shape[1] - 320) // 2
+            y, x = (img.shape[0] - height) // 2, (img.shape[1] - width) // 2
             frames.append(
                 torch.from_numpy(
-                    cv2.cvtColor(img[y : y + 192, x : x + 320], cv2.COLOR_BGR2RGB)
+                    cv2.cvtColor(img[y : y + height, x : x + width], cv2.COLOR_BGR2RGB)
                 )
             )
     finally:
@@ -65,6 +68,13 @@ def features(pipe, text, vae, model, row):
     )
     pos, tags, vid, aud, txt = [v.to(device) for v in layout[:5]]
     clean = patchify_video_latents(clean, pipe.patch_size).to(device)
+    return clean, emb, pos, tags, vid, aud, txt
+
+
+@torch.no_grad()
+def features(pipe, text, vae, model, row):
+    device = model.device
+    clean, emb, pos, tags, vid, aud, txt = prepare(pipe, text, vae, model, row)
     cached = []
 
     def capture(module, inputs):
@@ -145,7 +155,9 @@ def fit(samples, rank, kind, out):
             },
         )
     return {
-        "validation_before": baseline, "validation_after": best, "exported": state is not None
+        "validation_before": baseline,
+        "validation_after": best,
+        "exported": state is not None,
     }
 
 
@@ -166,7 +178,7 @@ def train(pipe, text, vae, model, rows, rank, kind, out):
     return fit(samples, rank, kind, out)
 
 
-def main():
+def load_models(root):
     from diffusers import (
         AutoencoderKLMiniMaxH3,
         MiniMaxH3ModularPipeline,
@@ -174,18 +186,10 @@ def main():
     )
     from transformers import Qwen3VLForConditionalGeneration
 
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("manifest", type=Path)
-    cli.add_argument("--root", default="/models/MiniMax-H3")
-    cli.add_argument("--rank", type=int, choices=(8, 16), default=8)
-    cli.add_argument("--kind", choices=("actor", "cinema", "camera"), required=True)
-    cli.add_argument("--out", type=Path, required=True)
-    args = cli.parse_args()
-
     def load(cls, folder, device):
         return (
             cls.from_pretrained(
-                args.root,
+                root,
                 subfolder=folder,
                 local_files_only=True,
                 torch_dtype=torch.bfloat16,
@@ -194,11 +198,24 @@ def main():
             .eval()
         )
 
-    pipe = MiniMaxH3ModularPipeline.from_pretrained(args.root, local_files_only=True)
+    pipe = MiniMaxH3ModularPipeline.from_pretrained(root, local_files_only=True)
     pipe.load_components(names=["tokenizer", "processor"], dtype=torch.bfloat16)
     text = load(Qwen3VLForConditionalGeneration, "text_encoder", "cuda:1")
     vae = load(AutoencoderKLMiniMaxH3, "vae", "cuda:1")
     model = load(MiniMaxH3Transformer3DModel, "transformer", "cuda:0")
+    return pipe, text, vae, model
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("manifest", type=Path)
+    cli.add_argument("--root", default="/models/MiniMax-H3")
+    cli.add_argument("--rank", type=int, choices=(8, 16), default=8)
+    cli.add_argument("--kind", choices=("actor", "cinema", "camera"), required=True)
+    cli.add_argument("--out", type=Path, required=True)
+    args = cli.parse_args()
+
+    pipe, text, vae, model = load_models(args.root)
     print(
         json.dumps(
             train(

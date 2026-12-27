@@ -1,0 +1,81 @@
+"""Estimate signed image motion for single continuous shots with a static background."""
+
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+
+def motion(frames):
+    """Accumulate robust similarity transforms. Camera-right should shift scenery left."""
+    total = np.eye(3)
+    fractions = []
+    previous = None
+    for image in frames:
+        h, w = image.shape
+        if previous is not None:
+            if image.shape != previous.shape:
+                raise ValueError("frame dimensions changed")
+            p = cv2.goodFeaturesToTrack(previous, 500, 0.01, 10)
+            if p is None or len(p) < 8:
+                raise ValueError("insufficient features")
+            q, valid, _ = cv2.calcOpticalFlowPyrLK(previous, image, p, None)
+            mask = valid.ravel() == 1
+            if mask.sum() < 8:
+                raise ValueError("too few tracked points")
+            transform, inliers = cv2.estimateAffinePartial2D(
+                p[mask], q[mask], ransacReprojThreshold=1.5
+            )
+            if transform is None or inliers.sum() < 6:
+                raise ValueError("no reliable transform")
+            total = np.vstack([transform, [0, 0, 1]]) @ total
+            fractions.append(float(inliers.mean()))
+        previous = image
+    if not fractions:
+        raise ValueError("need at least two sampled frames")
+    center = np.array([w / 2, h / 2, 1])
+    dx, dy, _ = total @ center - center
+    return {
+        "x_pct": round(float(100 * dx / w), 2),
+        "y_pct": round(float(100 * dy / h), 2),
+        "zoom_pct": round(float(100 * (np.linalg.norm(total[:2, 0]) - 1)), 2),
+        "inlier_pct": round(float(100 * np.mean(fractions)), 1),
+        "intervals": len(fractions),
+    }
+
+
+def measure(path):
+    cap = cv2.VideoCapture(str(path))
+
+    def sampled():
+        i = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                return
+            if i % 3 == 0:
+                h, w = frame.shape[:2]
+                small = cv2.resize(
+                    frame, (672, round(672 * h / w)), interpolation=cv2.INTER_AREA
+                )
+                yield cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            i += 1
+
+    try:
+        return motion(sampled())
+    finally:
+        cap.release()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("videos", type=Path, nargs="+")
+    print(
+        json.dumps({str(p): measure(p) for p in parser.parse_args().videos}, indent=2)
+    )
+
+
+if __name__ == "__main__":
+    main()
