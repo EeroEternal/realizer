@@ -28,7 +28,39 @@ def detector():
     return vision.FaceLandmarker.create_from_options(opts)
 
 
-def extract(frame, reader):
+def sface_encoder():
+    import hashlib
+
+    path = models() / "sface.onnx"
+    expected = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raise ValueError(
+            "install OpenCV SFace 2021dec at REALIZER_MODEL_DIR/sface.onnx"
+        )
+    return cv2.FaceRecognizerSF.create(str(path), "")
+
+
+def sface_vector(encoder, rgb, face):
+    # FaceRecognizerSF.alignCrop takes the five YuNet landmarks after the box.
+    points = np.float32(
+        [
+            face[[33, 133]].mean(axis=0),
+            face[[362, 263]].mean(axis=0),
+            face[1],
+            face[61],
+            face[291],
+        ]
+    )
+    detection = np.r_[np.zeros(4), points.flatten(), 1.0].astype(np.float32)
+    crop = encoder.alignCrop(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), detection)
+    feature = encoder.feature(crop).reshape(-1)
+    norm = np.linalg.norm(feature)
+    if feature.shape != (128,) or not np.isfinite(norm) or norm < 1e-6:
+        raise ValueError("invalid SFace embedding")
+    return feature / norm
+
+
+def extract(frame, reader, encoder=None):
     """Align on eyes and nose. Exclude multiple faces and heavily occluded profiles."""
     import mediapipe as mp
 
@@ -69,7 +101,8 @@ def extract(frame, reader):
     x, y = np.maximum(0, (center - 1.55 * scale).astype(int))
     x2, y2 = np.minimum([w, h], (center + 1.55 * scale).astype(int))
     sharpness = float(cv2.Laplacian(roi, cv2.CV_64F).var())
-    return vector / norm, view, sharpness, rgb[y:y2, x:x2].copy()
+    embedding = vector / norm if encoder is None else sface_vector(encoder, rgb, face)
+    return embedding, view, sharpness, rgb[y:y2, x:x2].copy()
 
 
 def fit(vectors):
@@ -145,13 +178,14 @@ def export_actor(folder, name, profile):
     )
 
 
-def train(paths, appearance, costume, out, name=None):
+def train(paths, appearance, costume, out, name=None, *, sface=False):
     if out.exists():
         raise FileExistsError(out)
+    encoder = sface_encoder() if sface else None
     vectors, best = [], {}
     with detector() as reader:
         for image in images(paths):
-            item = extract(image, reader)
+            item = extract(image, reader, encoder)
             if item is None:
                 continue
             vector, view, quality, portrait = item
@@ -171,7 +205,12 @@ def train(paths, appearance, costume, out, name=None):
         for view, (_, portrait) in best.items():
             views[view] = f"{view}.png"
             Image.fromarray(portrait).save(folder / views[view])
-        np.savez_compressed(folder / "identity.npz", center=center, basis=basis)
+        np.savez_compressed(
+            folder / "identity.npz",
+            center=center,
+            basis=basis,
+            encoder="sface-2021dec" if sface else "texture",
+        )
         profile = {
             "appearance": appearance,
             "costume": costume,
@@ -190,19 +229,23 @@ def train(paths, appearance, costume, out, name=None):
 def check_identity(path, frames):
     with np.load(path, allow_pickle=False) as model:
         center, basis = model["center"], model["basis"]
+        kind = str(model["encoder"].item()) if "encoder" in model else "texture"
+    dimension = 128 if kind == "sface-2021dec" else 576
     if (
-        center.shape != (576,)
+        kind not in ("texture", "sface-2021dec")
+        or center.shape != (dimension,)
         or basis.ndim != 2
-        or basis.shape[1] != 576
+        or basis.shape[1] != dimension
         or len(basis) > 8
         or not np.isfinite(center).all()
         or not np.isfinite(basis).all()
     ):
         raise ValueError("invalid actor model")
     scores = []
+    encoder = sface_encoder() if kind == "sface-2021dec" else None
     with detector() as reader:
         for frame in frames:
-            item = extract(frame, reader)
+            item = extract(frame, reader, encoder)
             scores.append(
                 round(similarity(item[0], center, basis), 2) if item else None
             )
@@ -220,10 +263,18 @@ def main():
     cli.add_argument("--appearance", required=True)
     cli.add_argument("--costume", default="")
     cli.add_argument("--out", type=Path, required=True)
+    cli.add_argument("--sface", action="store_true")
     args = cli.parse_args()
     print(
         json.dumps(
-            train(args.sources, args.appearance, args.costume, args.out, args.name)
+            train(
+                args.sources,
+                args.appearance,
+                args.costume,
+                args.out,
+                args.name,
+                sface=args.sface,
+            )
         )
     )
 

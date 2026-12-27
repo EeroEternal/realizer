@@ -12,7 +12,7 @@ from .h3 import OmniClient
 from .world import ShotPlan
 
 
-def check_dialogue(record, model, *, align=False):
+def check_dialogue(record, model, *, align=False, vad_model=None):
     """Use original mixed audio only as a coarse timing gate for single-face dialogue."""
     from .film_performance import analyze, export_aligned
 
@@ -21,13 +21,15 @@ def check_dialogue(record, model, *, align=False):
         if not take.get("eligible"):
             continue
         path = Path(take["path"])
-        result = analyze(path, model, dialogue=path, lips=True)
+        result = analyze(path, model, dialogue=path, lips=True, vad_model=vad_model)
         timing = result["lip_timing"]
         if align and timing["status"] == "check_offset":
             aligned = path.with_name(path.stem + "-aligned.mp4")
             take["original_timing"] = timing
             take["alignment"] = export_aligned(path, path, aligned, result)
-            timing = analyze(aligned, model, dialogue=aligned, lips=True)["lip_timing"]
+            timing = analyze(
+                aligned, model, dialogue=aligned, lips=True, vad_model=vad_model
+            )["lip_timing"]
             if timing["status"] == "near_zero":
                 take["original_path"] = str(path)
                 take["path"] = str(aligned)
@@ -49,6 +51,17 @@ def check_dialogue(record, model, *, align=False):
 def check_track(record, travel_m):
     from .film_camera_eval import measure, track_status
 
+    def evaluate(path):
+        try:
+            result = measure(path, stride=1)
+        except ValueError as exc:
+            return {"reason": str(exc), "status": "inconclusive"}
+        return {**result, "status": track_status(result, travel_m)}
+
+    check_candidates(record, "track", evaluate, "matched", "lateral camera tracking")
+
+
+def check_candidates(record, key, evaluate, required, description):
     valid = []
     for take in record["takes"]:
         if not take.get("eligible") or take.get("status") not in (
@@ -56,21 +69,17 @@ def check_track(record, travel_m):
             "alternate",
         ):
             continue
-        try:
-            result = measure(take["path"], stride=1)
-            status = track_status(result, travel_m)
-        except ValueError as exc:
-            result, status = {"reason": str(exc)}, "inconclusive"
-        take["track"] = {**result, "status": status}
-        if status == "matched":
+        result = evaluate(take["path"])
+        take[key] = result
+        if result["status"] == required:
             valid.append(take)
             take["status"] = "alternate"
         else:
             take.update(eligible=False, status="rejected")
-            take["notes"].append(f"lateral tracking: {status}")
+            take["notes"].append(f"{description}: {result['status']}")
     if not valid:
         record.pop("selected", None)
-        raise ValueError("no candidate passed lateral camera tracking")
+        raise ValueError(f"no candidate passed {description}")
     best = next((t for t in valid if t["name"] == record.get("selected")), None)
     if best is None:
         best = max(valid, key=lambda t: t["score"])
@@ -95,15 +104,33 @@ async def shoot(
     camera=False,
     verify_track=False,
     dialogue_model=None,
+    vad_model=None,
+    english_model=None,
+    gait_model=None,
     align_audio=False,
 ):
     if not 1 <= index <= len(project.shots):
         raise ValueError("invalid shot number")
+    if vad_model and (not dialogue_model or not vad_model.is_file()):
+        raise ValueError("supply both a VAD file and a dialogue model")
     if align_audio and not dialogue_model:
         raise ValueError("audio alignment requires a dialogue model")
     if dialogue_model and not dialogue_model.is_file():
         raise FileNotFoundError(dialogue_model)
     shot = project.shots[index - 1]
+    if gait_model is not None and not gait_model.is_file():
+        raise FileNotFoundError(gait_model)
+    if english_model is not None:
+        from .film_dialogue_eval import check, compare_words, recognizer
+
+        if (
+            len(shot.native_dialogue) != 1
+            or shot.native_dialogue[0].language != "English"
+        ):
+            raise ValueError("--english-model needs one English native dialogue line")
+        expected = shot.native_dialogue[0].text
+        compare_words(expected, "")
+        reader = recognizer(english_model)
     if verify_track and shot.camera.path != "track":
         raise ValueError("--verify-track requires a track camera path")
     if shot.sources or not 5 <= shot.duration <= 14:
@@ -196,15 +223,36 @@ async def shoot(
             if dialogue_model is not None:
                 try:
                     check_dialogue(
-                        record, dialogue_model, align=align_audio and quality == "base"
+                        record,
+                        dialogue_model,
+                        align=align_audio and quality == "base",
+                        vad_model=vad_model,
                     )
                 finally:
                     checkpoint()
-            if verify_track:
-                try:
+            try:
+                if english_model is not None:
+                    check_candidates(
+                        record,
+                        "transcript",
+                        lambda p: check(p, expected, reader),
+                        "matched",
+                        "English line verification",
+                    )
+                if gait_model is not None:
+                    from .film_gait import analyze as gait
+
+                    check_candidates(
+                        record,
+                        "gait",
+                        lambda p: gait(p, gait_model),
+                        "measured",
+                        "visible alternating steps",
+                    )
+                if verify_track:
                     check_track(record, shot.camera.travel_m)
-                finally:
-                    checkpoint()
+            finally:
+                checkpoint()
             selected = next(
                 t for t in record["takes"] if t["name"] == record["selected"]
             )
@@ -226,6 +274,19 @@ def main():
     cli.add_argument("--tier", choices=("turbo4", "turbo8"), default="turbo4")
     cli.add_argument("--base-steps", choices=(24, 32, 50), type=int, default=24)
     cli.add_argument("--vision", action="store_true")
+    cli.add_argument(
+        "--vad-model", type=Path, help="optional Silero VAD for mixed dialogue"
+    )
+    cli.add_argument(
+        "--english-model",
+        type=Path,
+        help="offline Zipformer folder for an exact English line check",
+    )
+    cli.add_argument(
+        "--gait-model",
+        type=Path,
+        help="MediaPipe pose.task for a full-length profile walk",
+    )
     cli.add_argument("--camera", action="store_true")
     cli.add_argument(
         "--verify-track",

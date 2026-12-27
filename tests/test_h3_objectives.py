@@ -40,3 +40,28 @@ def test_feature_scope_and_gradients():
     feature_loss("actor", pred, clean, weights).backward()
     assert pred.grad[0].abs().sum() > 0
     assert not pred.grad[1:].any()
+
+
+def test_occlusion_filtered_surface_pairs():
+    from engine.h3_objectives import track_grid, track_loss
+
+    positions = torch.cartesian_prod(torch.arange(2), torch.arange(2), torch.arange(2))
+    tracks = [[0.25, 0.25, 0.75, 0.25, 2]]
+    mapping = track_grid(positions, tracks)
+    clean = torch.zeros(8, 3)
+    estimate = clean.clone()
+    estimate[0] = 1
+    estimate[5] = 1
+    estimate[6] = 10
+    assert track_loss(estimate, clean, mapping) == 0
+    estimate[5] = 0
+    estimate.requires_grad_()
+    loss = track_loss(estimate, clean, mapping)
+    loss.backward()
+    assert loss.item() == 1
+    assert estimate.grad[5].sum() < 0
+    assert estimate.grad[6].sum() == 0
+    with pytest.raises(ValueError):
+        track_grid(positions.flip(0), tracks)
+    with pytest.raises(ValueError):
+        track_grid(positions, [[0.2, 0.2, 0.2, 0.2, -1]])

@@ -12,7 +12,42 @@ import mathutils
 from realizer.film_previs import trajectory
 
 
-def render(out, seed, validation=False):
+def correspondences(scene, poses, lens):
+    """Ray-cast a static scene, discard occluded first-to-last correspondences."""
+    deps = bpy.context.evaluated_depsgraph_get()
+
+    def pose(sample):
+        _, origin, aim = sample
+        origin = mathutils.Vector(origin)
+        return origin, (mathutils.Vector(aim) - origin).to_track_quat("-Z", "Y")
+
+    a, ra = pose(poses[0])
+    b, rb = pose(poses[-1])
+    inverse = rb.inverted()
+    matches = []
+    for i in range(24):
+        for j in range(40):
+            x, y = (j + 0.5) / 40, (i + 0.5) / 24
+            direction = ra @ mathutils.Vector(((x - 0.5) * 36, (0.5 - y) * 21.6, -lens))
+            hit, point, *_ = scene.ray_cast(deps, a, direction.normalized())
+            if not hit:
+                continue
+            local = inverse @ (point - b)
+            if local.z >= 0:
+                continue
+            u = 0.5 - local.x * lens / (36 * local.z)
+            v = 0.5 + local.y * lens / (21.6 * local.z)
+            if not (0 < u < 1 and 0 < v < 1):
+                continue
+            visible, dest, *_ = scene.ray_cast(deps, b, (point - b).normalized())
+            if visible and (dest - point).length < 0.01:
+                matches.append([round(n, 6) for n in (x, y, u, v, (point - a).length)])
+    if not matches:
+        raise ValueError("no visible static scene points")
+    return matches
+
+
+def render(out, seed, validation=False, *, geometry=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -107,6 +142,8 @@ def render(out, seed, validation=False):
                 },
             }
         )
+        if geometry:
+            rows[-1]["tracks"] = correspondences(scene, poses, cam.data.lens)
     return rows
 
 
@@ -114,6 +151,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("out", type=Path)
     cli.add_argument("--scenes", type=int, default=3)
+    cli.add_argument("--geometry", action="store_true")
     args = cli.parse_args()
     if args.scenes < 1:
         cli.error("positive scene count required")
@@ -121,8 +159,8 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     rows = []
     for seed in range(args.scenes):
-        rows.extend(render(out, seed))
-    rows.extend(render(out, args.scenes, True))
+        rows.extend(render(out, seed, geometry=args.geometry))
+    rows.extend(render(out, args.scenes, True, geometry=args.geometry))
     for frame in out.glob("frame???.png"):
         frame.unlink()
     (out / "manifest.json").write_text(json.dumps(rows, indent=2))

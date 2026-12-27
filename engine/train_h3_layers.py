@@ -7,7 +7,13 @@ from pathlib import Path
 import torch
 from h3_camera import token_rays
 from h3_layers import Branches, face_weights
-from h3_objectives import contrast_step, feature_loss, reverse_path
+from h3_objectives import (
+    contrast_step,
+    feature_loss,
+    reverse_path,
+    track_grid,
+    track_loss,
+)
 from safetensors.torch import save_file
 from train_h3_head import load_models, prepare
 
@@ -29,6 +35,7 @@ def train(
     face_weight=1.0,
     feature_weight=0.0,
     direction_weight=0.0,
+    track_weight=0.0,
 ):
     width, height = size
     if any(n <= 0 or n % 32 for n in size):
@@ -58,6 +65,10 @@ def train(
         raise ValueError(
             "feature weight requires cinema or a face-weighted actor and must be in [0,1]"
         )
+    if not 0 <= track_weight <= 1 or (
+        track_weight and (kind != "camera" or any("tracks" not in row for row in rows))
+    ):
+        raise ValueError("track weight requires camera tracks and must be in [0,1]")
     torch.manual_seed(42)
     model.requires_grad_(False)
     branches = Branches(model, layers, rank, kind, ff).to(model.device)
@@ -65,8 +76,11 @@ def train(
     cache = []
     weights = []
     reversed_rays = []
+    mappings = []
     for row in rows:
         item = prepare(pipe, text, vae, model, row, size)
+        if track_weight:
+            mappings.append(track_grid(item[2][item[4]], row["tracks"]))
         if face_weight != 1:
             weights.append(
                 face_weights(item[2][item[4]], row["face_box"], face_weight).cpu()
@@ -119,8 +133,11 @@ def train(
         base = (
             (error.mean(dim=-1) * weight).mean() if weight is not None else error.mean()
         )
-        if feature_weight:
+        if feature_weight or track_weight:
             estimate = xt.float() + (1 - t) * pred.float()
+        if track_weight:
+            base = base + track_weight * track_loss(estimate, clean, mappings[index])
+        if feature_weight:
             base = base + feature_weight * feature_loss(kind, estimate, clean, weight)
         return base
 
@@ -209,6 +226,7 @@ def main():
     p.add_argument("--face-weight", type=float, default=1.0)
     p.add_argument("--feature-weight", type=float, default=0.0)
     p.add_argument("--direction-weight", type=float, default=0.0)
+    p.add_argument("--track-weight", type=float, default=0.0)
     p.add_argument("--ff", action="store_true")
     p.add_argument("--size", type=int, nargs=2, default=[320, 192])
     opts = vars(p.parse_args())

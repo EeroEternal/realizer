@@ -9,15 +9,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .film_identity import detector, extract, images
+from .film_identity import detector, extract, images, sface_encoder
 
 
-def compare(reference, paths, stride=8):
+def compare(reference, paths, stride=8, *, sface=False):
     if len(paths) < 2 or stride < 1:
         raise ValueError("need at least two videos and a positive frame stride")
     with ExitStack() as stack:
         reader = stack.enter_context(detector())
-        ref = extract(next(images([reference])), reader)
+        encoder = sface_encoder() if sface else None
+        ref = extract(next(images([reference])), reader, encoder)
         if ref is None:
             raise ValueError("reference needs one clear face")
         caps = []
@@ -50,13 +51,16 @@ def compare(reference, paths, stride=8):
                 ready, frame = cap.retrieve()
                 if not ready:
                     raise ValueError(f"cannot decode frame {index}")
-                face = extract(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), reader)
+                face = extract(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), reader, encoder)
                 if face is not None:
                     valid[i] += 1
                     row.append([float(face[0] @ ref[0]), face[2]])
             if len(row) == len(caps):
                 matched.append(row)
-    return summarize(paths, sampled, valid, matched)
+    return {
+        "encoder": "sface-2021dec" if sface else "texture",
+        **summarize(paths, sampled, valid, matched),
+    }
 
 
 def summarize(paths, sampled, valid, matched):
@@ -82,8 +86,14 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("videos", nargs="+", type=Path)
     parser.add_argument("--stride", type=int, default=8)
+    parser.add_argument("--sface", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(compare(args.reference, args.videos, args.stride), indent=2))
+    print(
+        json.dumps(
+            compare(args.reference, args.videos, args.stride, sface=args.sface),
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

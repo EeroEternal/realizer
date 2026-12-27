@@ -12,6 +12,33 @@ import numpy as np
 from .media import MediaError, ffmpeg_path
 
 
+def speech_only(audio, model):
+    """Gate 16 kHz mono audio without moving the samples on the timeline."""
+    import sherpa_onnx as so
+
+    if not model.is_file():
+        raise FileNotFoundError(model)
+    config = so.VadModelConfig()
+    config.silero_vad.model = str(model)
+    config.silero_vad.min_silence_duration = 0.15
+    config.silero_vad.min_speech_duration = 0.2
+    vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=30)
+    filtered = np.zeros_like(audio)
+    size = config.silero_vad.window_size
+    for offset in range(0, len(audio), size):
+        window = audio[offset:offset + size]
+        vad.accept_waveform(np.pad(window, (0, size - len(window))))
+        if offset + size >= len(audio):
+            vad.flush()
+        while not vad.empty():
+            block = vad.front
+            start = max(0, block.start)
+            stop = min(len(audio), block.start + len(block.samples))
+            filtered[start:stop] = audio[start:stop]
+            vad.pop()
+    return filtered
+
+
 def lip_timing(mouth: np.ndarray, audio: np.ndarray, fps: float) -> dict:
     """Positive lag means the sound follows the mouth. Audio is 16 kHz mono."""
     edges = np.rint(np.arange(len(mouth) + 1) * 16000 / fps).astype(int)
@@ -163,7 +190,7 @@ def eyeline_match_check(
     }
 
 
-def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False) -> dict:
+def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, vad_model: Path | None = None) -> dict:
     import cv2
     import mediapipe as mp
 
@@ -228,9 +255,12 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
         )
         if decoded.returncode:
             raise MediaError(decoded.stderr.decode(errors="replace")[-500:])
+        audio = np.frombuffer(decoded.stdout, dtype="<f4")
+        if vad_model is not None:
+            audio = speech_only(audio, vad_model)
         sync = lip_timing(
             np.array([s.get("jaw", np.nan) for s in samples]),
-            np.frombuffer(decoded.stdout, dtype="<f4"),
+            audio,
             fps,
         )
     return {
@@ -269,10 +299,13 @@ def main() -> int:
     cli.add_argument("video", type=Path)
     cli.add_argument("--model", type=Path, required=True)
     cli.add_argument("--dialogue", type=Path, help="isolated dialogue aligned to the shot start")
+    cli.add_argument("--vad-model", type=Path, help="optional 16 kHz Silero VAD model")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--aligned", type=Path, help="new video with only the aligned dialogue track")
     cli.add_argument("--transcript", help="exact English words for local phoneme-guided lip adjustment")
     args = cli.parse_args()
+    if args.vad_model and not args.dialogue:
+        cli.error("--vad-model requires --dialogue")
     if args.transcript and not args.aligned:
         cli.error("--transcript requires --aligned")
     if args.aligned and (not args.dialogue or args.aligned.resolve() == args.out.resolve()):
@@ -280,7 +313,7 @@ def main() -> int:
     if args.out.exists():
         cli.error("output already exists")
     try:
-        result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript))
+        result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript), vad_model=args.vad_model)
         if args.transcript:
             from .film_visemes import render_visemes
 

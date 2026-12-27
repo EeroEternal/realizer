@@ -43,3 +43,38 @@ def contrast_step(positive, negative, weight, margin=0.0005):
     (right * (1 + weight if active else 1)).backward()
     if active:
         (-weight * negative()).backward()
+
+
+def track_grid(positions, tracks):
+    """Build sample coordinates for a regular time/height/width H3 video grid."""
+    axes = [axis.unique(sorted=True) for axis in positions.T]
+    if (
+        len(axes) != 3
+        or len(axes[0]) < 2
+        or not torch.equal(torch.cartesian_prod(*axes), positions)
+    ):
+        raise ValueError("expected time-major rectangular video tokens")
+    pairs = torch.as_tensor(tracks, dtype=torch.float32)
+    if (
+        pairs.ndim != 2
+        or pairs.shape[1] != 5
+        or len(pairs) < 1
+        or not pairs.isfinite().all()
+        or (pairs[:, :4] < 0).any()
+        or (pairs[:, :4] > 1).any()
+        or (pairs[:, 4] <= 0).any()
+    ):
+        raise ValueError("expected visible [x,y,u,v,depth] tracks")
+    grid = pairs[:, :4].view(-1, 2, 2).transpose(0, 1).unsqueeze(1) * 2 - 1
+    return tuple(map(len, axes)), grid.contiguous()
+
+
+def track_loss(estimate, clean, mapping):
+    """Match residual change at projected surface points, allowing real shading changes."""
+    shape, grid = mapping
+    error = (estimate - clean.float()).reshape(*shape, -1)
+    ends = error[[0, -1]].permute(0, 3, 1, 2)
+    samples = F.grid_sample(
+        ends, grid.to(error.device), padding_mode="border", align_corners=False
+    )
+    return (samples[0] - samples[1]).square().mean()

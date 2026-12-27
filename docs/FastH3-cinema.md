@@ -211,3 +211,58 @@ sharpness_median 反映面部局部边缘强度，噪声和锐化同样会推高
 至少画宽的 1%，且水平位移百分比不小于纵向位移和缩放的绝对百分比。
 若已选镜头未通过，改选通过检查的最高分候选。全部未通过时停止并保留 report.json。
 这些阈值是经验值。大面积移动前景、低纹理、切镜或刻意复合运镜请关闭此检查。
+
+## 角色、对白和步态复验
+
+这些选项均默认关闭。使用 performance、voice 和 cast 依赖，所有检测在本地进行。
+以下模型由使用者按各项目的授权条款单独安装，仓库不含权重。
+
+- [OpenCV SFace 2021dec](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface)
+  选原版 face_recognition_sface_2021dec.onnx，存为 data/models/sface.onnx。
+  它和 MediaPipe face.task 一起放在 REALIZER_MODEL_DIR 指定的目录，默认 data/models。
+- [MediaPipe Pose Landmarker Full](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task)
+  存为 data/models/pose.task。
+- [Silero VAD](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx)
+  存为 data/models/silero_vad.onnx。
+- [英语 Zipformer Small](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-small-en-2023-06-26/tree/e8add5377a6cb7b629b5a0e08d6afe7a73442814)
+  在 data/models/english 下放 tokens.txt、encoder-epoch-99-avg-1.int8.onnx、
+  decoder-epoch-99-avg-1.onnx 和 joiner-epoch-99-avg-1.int8.onnx。
+
+```bash
+realizer-identity --sface --appearance 'traveller' --out cast/lead portraits/*.jpg
+python -m realizer.film_face_eval --sface lead.jpg old.mp4 new.mp4 --stride 3
+python -m realizer.film_gait --model data/models/pose.task walk.mp4
+python -m realizer.film_dialogue_eval --model data/models/english --line 'Keep my letters.' talk.mp4
+realizer-performance talk.mp4 --model data/models/face.task --dialogue talk.mp4 \
+  --vad-model data/models/silero_vad.onnx --out timing.json
+```
+
+SFace 只参与角色建档与验收。旧档案沿用 576 维纹理，新档案记录编码器类型。
+使用多个角度的清晰单人照片，至少三张不同样本。比较版本时保持编码器一致。
+角色档案的子空间分数与成对比较的余弦相似度量纲不同。两者均不能证明个人身份。
+
+realizer-passes 支持三个独立的可选条件。启用后，Turbo 和 Base 阶段分别检查，
+全部候选未通过时停止，report.json 保留逐条依据。
+
+- `--gait-model data/models/pose.task` 适用于单人侧向全身走路。用躯干长度归一化
+  双踝水平距离，记录交替领先的帧号。可见率低于 60%、连续交替次数少于四次、
+  间隔超出 0.18 至 1.25 秒均不通过。步频只描述节奏，不能判定脚底滑动或物理真实性。
+- `--english-model data/models/english` 仅用于单句英文 native_dialogue，
+  忽略大小写和标点后要求单词完全匹配。语音识别也会出错，失败时请听原声复核。
+- `--vad-model data/models/silero_vad.onnx` 配合 `--dialogue-model` 使用。
+  将未检测到人声的时段在分析副本中置零，保留原时间轴。它不会重绘嘴型或分离音效。
+  校时仍需另选 --align-audio，音频相关性不足时保留待复核状态。
+
+## 静态场景的深度对应训练
+
+```bash
+python -m realizer.film_camera_data streets-depth --geometry
+python engine/train_h3_layers.py streets-depth/manifest.json --kind camera \
+  --rank 32 --steps 40 --lr .001 --direction-weight .5 --track-weight .2 \
+  --out camera-depth.safetensors
+```
+
+Blender 从首帧 40×24 个采样位置投射射线，将命中的三维点重投影到末帧，
+再次检测可见性。清单 tracks 的每项为首帧归一化坐标 x、y，末帧归一化坐标 u、v
+和正的首帧距离。训练在这些位置对比首末潜变量的预测残差变化，保持原有速度损失。
+距离用于生成对应关系，推理时仍只传相机射线。此方法假设场景静止，无法监督演员步态。
