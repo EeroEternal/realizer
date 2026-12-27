@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import subprocess
 from pathlib import Path
@@ -190,11 +191,41 @@ def eyeline_match_check(
     }
 
 
-def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, vad_model: Path | None = None) -> dict:
+def phrase_timing(samples, audio, fps, phones, width, height):
+    """Report both timing signals per phrase without changing the full-clip verdict."""
+    from .film_visemes import lip_geometry
+
+    boundaries = [0]
+    for i, current in enumerate(phones):
+        if i and current["start"] - phones[i-1]["end"] >= 0.55:
+            cut = round(fps * (current["start"] + phones[i-1]["end"]) / 2)
+            if boundaries[-1] < cut < len(samples):
+                boundaries.append(cut)
+    boundaries.append(len(samples))
+    jaw = np.array([s.get("jaw", np.nan) for s in samples], dtype=float)
+    gaps = np.full(len(samples), np.nan)
+    for i, sample in enumerate(samples):
+        geo = lip_geometry(sample.get("lips"), width, height, for_patch=False)
+        if geo is not None:
+            gaps[i] = geo[2]
+    phrases = []
+    for start, end in itertools.pairwise(boundaries):
+        segment = audio[round(start * 16000 / fps):round(end * 16000 / fps)]
+        phrases.append({
+            "start_frame": start,
+            "end_exclusive": end,
+            "jaw": lip_timing(jaw[start:end], segment, fps),
+            "lip_gap": lip_timing(gaps[start:end], segment, fps),
+        })
+    return phrases
+
+
+def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, vad_model: Path | None = None, phones=None) -> dict:
     import cv2
     import mediapipe as mp
 
     capture = cv2.VideoCapture(str(video))
+    dimensions = (capture.get(cv2.CAP_PROP_FRAME_WIDTH), capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     vision = mp.tasks.vision
     samples = []
     try:
@@ -230,6 +261,7 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
             raise MediaError("incomplete video decode")
     finally:
         capture.release()
+    diagnostics = {}
     sync = {"status": "no_dialogue"}
     if dialogue:
         decoded = subprocess.run(
@@ -258,6 +290,8 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
         audio = np.frombuffer(decoded.stdout, dtype="<f4")
         if vad_model is not None:
             audio = speech_only(audio, vad_model)
+        if phones:
+            diagnostics["phrases"] = phrase_timing(samples, audio, fps, phones, *dimensions)
         sync = lip_timing(
             np.array([s.get("jaw", np.nan) for s in samples]),
             audio,
@@ -269,6 +303,7 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
         "single_face_frames": sum(bool(s) for s in samples),
         "motion": summarize(samples, fps),
         "lip_timing": sync,
+        **diagnostics,
         "samples": samples,
     }
 
@@ -307,7 +342,10 @@ def main() -> int:
         "--preserve-audio", action="store_true",
         help="align sentences to the original video and copy its audio unchanged",
     )
+    cli.add_argument("--retime-onsets", action="store_true", help="locally delay early phrase-opening vowels")
     args = cli.parse_args()
+    if args.retime_onsets and not args.preserve_audio:
+        cli.error("--retime-onsets requires --preserve-audio")
     if args.preserve_audio and (
         not args.transcript or args.dialogue is None or args.dialogue.resolve() != args.video.resolve()
     ):
@@ -328,7 +366,16 @@ def main() -> int:
             result["aligned"] = render_visemes(
                 args.video, args.dialogue, args.transcript, args.aligned, result,
                 preserve_audio=args.preserve_audio,
+                retime_onsets=args.retime_onsets,
             )
+            if args.retime_onsets:
+                reviewed = analyze(
+                    args.aligned, args.model, args.aligned, lips=True,
+                    vad_model=args.vad_model, phones=result["aligned"]["phones"],
+                )
+                result["output_timing"] = {
+                    "full": reviewed["lip_timing"], "phrases": reviewed["phrases"]
+                }
         elif args.aligned:
             result["aligned"] = export_aligned(args.video, args.dialogue, args.aligned, result)
         args.out.parent.mkdir(parents=True, exist_ok=True)

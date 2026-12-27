@@ -53,3 +53,44 @@ def test_patch_preserves_surroundings():
     assert not frame[:60].any()
     assert not frame[:, :40].any()
     assert not vis.transfer_lips(frame, source, (np.zeros(2), geometry[1], 0), geometry)
+
+
+def test_phrase_onset_requires_two_signals_and_continuous_tracking():
+    phones = [{"phone": "T", "end": 1.0}, {"phone": "AY", "start": 2.0, "end": 2.06}]
+    scores = [0.02] * 80
+    scores[46] = 0.42
+    geometry = [(np.zeros(2), np.eye(2) * 100, x) for x in scores]
+    samples = [{"jaw": x} for x in scores]
+    plan = vis.onset_plan(phones, 24, geometry, samples)
+    assert plan[48] == 46
+    assert 37 not in plan and 55 not in plan
+    assert np.all(np.diff([plan.get(i, i) for i in range(80)]) > 0)
+    assert not vis.onset_plan(phones, 24, geometry, [{"jaw": 0.05}] * 80)
+    assert not vis.onset_plan(phones, 24, geometry, [*samples[:46], {}, *samples[47:]])
+    geometry[50] = None
+    assert not vis.onset_plan(phones, 24, geometry, samples)
+
+
+def test_no_warp_of_static_background():
+    pytest.importorskip("cv2")
+    frame = np.random.default_rng(5).integers(0, 255, (80, 80, 3), dtype=np.uint8)
+    assert np.array_equal(vis.interpolate(frame, frame, 0.5), frame)
+
+
+def test_oblique_2d_tracking_does_not_enable_patch_transfer():
+    points = [[0.2, 0.5, 0], [0.8, 0.5, 0.4], [0.5, 0.4, 0], [0.5, 0.6, 0]]
+    assert vis.lip_geometry(points, 100, 100) is None
+    tracked = vis.lip_geometry(points, 100, 100, for_patch=False)
+    assert tracked[2] == pytest.approx(1 / 3)
+
+
+def test_phrase_report_keeps_missing_landmarks_inconclusive():
+    from realizer.film_performance import phrase_timing
+
+    phones = [{"start": 0, "end": 1}, {"start": 2, "end": 3}]
+    result = phrase_timing([{}] * 72, np.zeros(48000), 24, phones, 640, 480)
+    assert [(r["start_frame"], r["end_exclusive"]) for r in result] == [
+        (0, 36),
+        (36, 72),
+    ]
+    assert all(r["lip_gap"]["status"] == "inconclusive" for r in result)

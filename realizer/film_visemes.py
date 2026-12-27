@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import subprocess
 from pathlib import Path
@@ -208,13 +209,17 @@ def correct(frame, landmarks, control):
     return True
 
 
-def lip_geometry(points, width, height):
+def lip_geometry(points, width, height, *, for_patch=True):
     if not points:
         return None
     left, right, upper, lower = np.asarray(points) * [width, height, width]
     axis = right[:2] - left[:2]
     size = np.linalg.norm(axis)
-    if size < 42 or axis[0] < 0.8 * size or abs(left[2] - right[2]) > 0.6 * size:
+    if (
+        size < 42
+        or axis[0] < 0.8 * size
+        or (for_patch and abs(left[2] - right[2]) > 0.6 * size)
+    ):
         return None
     axis /= size
     normal = np.array([-axis[1], axis[0]])
@@ -299,6 +304,75 @@ def transfer_lips(frame, source, target_geom, source_geom):
     return True
 
 
+def onset_plan(phones, fps, geometry, samples):
+    """Delay an early opening before a phrase-initial vowel, then rejoin the timeline."""
+    plan = {}
+    for previous, phone in itertools.pairwise(phones):
+        if phone["start"] - previous["end"] < 0.55 or phone["phone"] not in {
+            "AY",
+            "AA",
+            "AH",
+            "AE",
+            "AW",
+            "EH",
+        }:
+            continue
+        mid = int((phone["start"] + phone["end"]) * fps / 2)
+        start = mid - round(0.45 * fps)
+        stop = mid + round(0.30 * fps)
+        if start < 0 or stop >= len(samples) or start / fps < previous["end"]:
+            continue
+        if any(g is None for g in geometry[start : stop + 1]):
+            continue
+        region = range(mid - round(0.18 * fps), mid + 1)
+        peak = max(region, key=lambda i: geometry[i][2])
+        jaw = max(region, key=lambda i: samples[i].get("jaw") or 0)
+        lag = mid - peak
+        if not (1 <= lag <= round(0.1 * fps) and abs(jaw - peak) <= 1):
+            continue
+        if (
+            geometry[peak][2] - geometry[mid][2] < 0.10
+            or (samples[peak].get("jaw") or 0) - (samples[mid].get("jaw") or 0) < 0.08
+        ):
+            continue
+        # Require continuous tracking of the same subject through the edit.
+        if any(
+            np.linalg.norm(geometry[i][0] - geometry[i - 1][0])
+            > 0.25 * np.linalg.norm(geometry[i][1][:, 0])
+            for i in range(start + 1, stop + 1)
+        ):
+            continue
+        for i in range(start + 1, stop):
+            t = (i - start) / (mid - start) if i <= mid else (stop - i) / (stop - mid)
+            plan[i] = i - lag * t
+    return plan
+
+
+def interpolate(a, b, t):
+    """Interpolate between adjacent source frames using both flow directions."""
+    import cv2
+
+    if t == 0 or np.array_equal(a, b):
+        return a
+    h, w = a.shape[:2]
+    grey = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in (a, b)]
+    grid = np.indices((h, w), dtype=np.float32)[::-1].transpose(1, 2, 0)
+
+    def warp(i, amount):
+        flow = cv2.calcOpticalFlowFarneback(
+            grey[i], grey[1 - i], None, 0.5, 4, 21, 3, 7, 1.5, 0
+        )
+        return cv2.remap(
+            (a, b)[i],
+            grid - amount * flow,
+            None,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+    return cv2.addWeighted(warp(0, t), 1 - t, warp(1, 1 - t), t, 0)
+
+
 def render_visemes(
     video: Path,
     dialogue: Path,
@@ -307,11 +381,14 @@ def render_visemes(
     report: dict,
     *,
     preserve_audio=False,
+    retime_onsets=False,
 ):
     import cv2
 
     from .film_performance import export_aligned
 
+    if retime_onsets and not preserve_audio:
+        raise ValueError("onset retiming needs the original audio")
     if output.exists():
         raise FileExistsError(output)
     fps, count = report["fps"], report["frames"]
@@ -361,12 +438,22 @@ def render_visemes(
         borrowed = []
         geometry = []
         plan = {}
+        retimed = {}
         if preserve_audio:
             geometry = [
                 lip_geometry(s.get("lips"), cap.get(3), cap.get(4))
                 for s in report["samples"]
             ]
             plan = closure_sources(phones, fps, geometry)
+            if retime_onsets:
+                # Whole-frame motion uses 2D opening only. Oblique lips remain
+                # excluded from local skin and teeth transfers.
+                tracked = [
+                    lip_geometry(s.get("lips"), cap.get(3), cap.get(4), for_patch=False)
+                    for s in report["samples"]
+                ]
+                retimed = onset_plan(phones, fps, tracked, report["samples"])
+        history = max(1, round(0.1 * fps))
 
         try:
             if not writer.isOpened():
@@ -381,15 +468,22 @@ def render_visemes(
                         if not ok:
                             raise MediaError("incomplete video")
                         buffer[j] = raw
-                frame = buffer[i].copy() if plan else buffer[i]
-                if i in plan and transfer_lips(
+                frame = buffer[i].copy() if plan or retimed else buffer[i]
+                if i in retimed:
+                    source = retimed[i]
+                    first = int(source)
+                    frame = interpolate(
+                        buffer[first], buffer[first + 1], source - first
+                    )
+                    changed += 1
+                elif i in plan and transfer_lips(
                     frame, buffer[plan[i]], geometry[i], geometry[plan[i]]
                 ):
                     borrowed.append([i, plan[i]])
                     changed += 1
                 else:
                     changed += int(correct(frame, sample.get("lips"), command))
-                buffer.pop(i - 1, None)
+                buffer.pop(i - history, None)
                 writer.write(frame)
         finally:
             writer.release()
@@ -437,4 +531,5 @@ def render_visemes(
         "phones": phones,
         "adjusted_frames": changed,
         "source_frames": borrowed,
+        "onset_frames": retimed,
     }
