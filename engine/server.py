@@ -22,8 +22,10 @@ from diffusers import AutoencoderKLMiniMaxH3, MiniMaxH3ModularPipeline, MiniMaxH
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from PIL import Image
+from safetensors import safe_open
 from transformers import Qwen3VLForConditionalGeneration
 
+from h3_profiles import profile
 from fast_dit import (
     CONTROL_PROTOCOL_VERSION,
     DenoiseCheckpointManager,
@@ -41,13 +43,14 @@ from fast_dit import (
 )
 
 MODEL_ROOT = os.environ.get("H3_MODEL_ROOT", "/models/MiniMax-H3")
-LORA_PATH = os.environ.get(
-    "H3_LORA_PATH", "/workspace/lora/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"
-)
+PROFILE = profile(os.environ)
+LORA_PATH = PROFILE.lora
+ADAPTER = os.environ.get("H3_HEAD_ADAPTER")
+CAMERA_PATH = os.environ.get("H3_CAMERA_ADAPTER")
 PORT = int(os.environ.get("H3_PORT", "8003"))
 USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
-ENGINE_VERSION = "fast_h3_issue18_v2"
+ENGINE_VERSION = "fast_h3_profiles_v1"
 
 
 class _MidPreviewAbort(Exception):
@@ -272,6 +275,7 @@ class DistributedDiTProxy(torch.nn.Module):
         self.device = local_model.device
         self.diffuse_time_s = 0.0
         self.control = DiffusionControlState()
+        self.camera_spec = self.camera_head = self.camera_tokens = None
         self.active_kv_spec: dict[str, Any] | None = None
         self.last_captured_kv: dict[int, dict[str, torch.Tensor]] = {}
 
@@ -334,6 +338,10 @@ class DistributedDiTProxy(torch.nn.Module):
         return_dict: bool = True,
     ):
         call_idx_before = self.control.step_index
+        if call_idx_before == 0:
+            # Release the sharded text encoder temporary buffers on every GPU
+            # before the worker processes allocate their first attention workspaces.
+            torch.cuda.empty_cache()
         progress = 0.0 if self.control.total_steps <= 1 else min(1.0, call_idx_before / (self.control.total_steps - 1))
         actual_ts = float(timestep.detach().float().max().item()) if timestep.numel() > 0 else None
         branch = str((attention_kwargs or {}).get("condition_branch", "cond"))
@@ -349,6 +357,14 @@ class DistributedDiTProxy(torch.nn.Module):
         tl_meta, rg_meta, extra_tensors = self._build_spatiotemporal_payload()
 
         eff_attn_kwargs = dict(attention_kwargs or {})
+        if self.camera_spec is not None:
+            # The layout packs anchor video tokens before audio, then target video.
+            # Only rank 0 consumes the final projection after the SP all-gather.
+            if self.camera_tokens is None:
+                from h3_camera import token_rays
+                target = video_indices[video_indices > audio_indices.max()]
+                self.camera_tokens = token_rays(self.camera_spec, position_ids[target])
+            eff_attn_kwargs["camera_residual"] = (self.camera_head, self.camera_tokens)
         if abs(text_scale - 1.0) > 1e-4:
             eff_attn_kwargs["text_embed_scale"] = text_scale
         if layer_plan["layer_mods"]:
@@ -568,12 +584,25 @@ def main() -> None:
         print(f"[FastH3] Loading transformer on {world_size} GPUs (FP8={USE_FP8}, compile={COMPILE_BLOCKS})...", flush=True)
 
     base_tr = MiniMaxH3Transformer3DModel.from_pretrained(
-        MODEL_ROOT, subfolder="transformer", torch_dtype=torch.bfloat16, local_files_only=True
+        MODEL_ROOT, subfolder=PROFILE.partition, torch_dtype=torch.bfloat16, local_files_only=True
     ).to(device)
-    if LORA_PATH and os.path.exists(LORA_PATH):
+    if LORA_PATH:
         fused = fuse_minimax_h3_lora(base_tr, LORA_PATH)
+        if not fused:
+            raise RuntimeError("no compatible Turbo layers found")
         if rank == 0:
             print(f"[FastH3] Fused {fused} LoRA layers on GPU from {LORA_PATH}", flush=True)
+    adapter_kind = "none"
+    if ADAPTER:
+        with safe_open(ADAPTER, framework="pt", device="cpu") as f:
+            meta = f.metadata() or {}
+            adapter_kind = meta.get("kind")
+            expected = {f"proj_out.lora_{k}.default.weight" for k in "AB"}
+            if (meta.get("format_version") != "realizer-head-1" or meta.get("partition") != PROFILE.partition
+                    or adapter_kind not in ("actor", "cinema") or set(f.keys()) != expected):
+                raise RuntimeError("incompatible projection adapter")
+        if fuse_minimax_h3_lora(base_tr, ADAPTER) != 1:
+            raise RuntimeError("projection adapter was not applied")
     sp_group = dist.group.WORLD
     fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
     num_layers = len(fast_tr.transformer_blocks)
@@ -604,11 +633,15 @@ def main() -> None:
     pipe.audio_vae.to(device)
     proxy = DistributedDiTProxy(fast_tr, rank=0, world_size=world_size)
     vae_proxy = DistributedVAEProxy(local_vae, rank=0, world_size=world_size)
-    default_shift = 6.0 if ("_768p" in LORA_PATH and "8step_v1.2" not in LORA_PATH) else 12.0
+    if CAMERA_PATH:
+        if PROFILE.reference:
+            raise ValueError("camera adapter requires the FL2VA partition")
+        from h3_camera import load_head
+        proxy.camera_head = load_head(CAMERA_PATH, fast_tr.proj_out)
+    default_shift = PROFILE.shift
     pipe.update_components(
         text_encoder=text_encoder,
-        transformer=proxy,
-        transformer_ref=proxy,
+        **{PROFILE.partition: proxy},
         vae=vae_proxy,
         scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=default_shift),
     )
@@ -618,13 +651,7 @@ def main() -> None:
     pipe_inputs = set(pipe.blocks.input_names)
     model_name = Path(MODEL_ROOT).name
     lora_name = Path(LORA_PATH).name if LORA_PATH else "none"
-    # Advertise accurate step range for the loaded LoRA (4-step Turbo vs 8-step vs base)
-    if "4step" in lora_name.lower():
-        max_supported_steps = 8
-    elif "8step" in lora_name.lower():
-        max_supported_steps = 16
-    else:
-        max_supported_steps = 50
+    max_supported_steps = PROFILE.max_steps
     # Phase 6: bounded server-side KV cache keyed strictly by (model, lora, cache_key)
     server_kv_cache: OrderedDict[tuple[str, str, str], dict[int, dict[str, torch.Tensor]]] = OrderedDict()
     kv_cache_max_entries = 16
@@ -665,20 +692,26 @@ def main() -> None:
             "protocol_version": CONTROL_PROTOCOL_VERSION,
             "model": model_name,
             "lora": lora_name,
+            "head_adapter": adapter_kind,
+            "camera_adapter": bool(CAMERA_PATH),
             "world_size": world_size,
             "num_transformer_layers": num_layers,
             "kv_cache_entries": len(server_kv_cache),
             "fp8": USE_FP8,
-            "modes": ["t2va", "fl2va", "ref2va"],
+            "modes": PROFILE.modes,
+            "partition": PROFILE.partition,
+            "quality": PROFILE.quality,
+            "default_steps": PROFILE.steps,
+            "default_shift": PROFILE.shift,
             "blend_curves": ["constant", "linear", "cosine"],
-            "max_reference_images": 9,
+            "max_reference_images": 9 if PROFILE.reference else 0,
             "capabilities": {
                 "protocol_version": CONTROL_PROTOCOL_VERSION,
-                "modes": ["t2v", "i2v", "r2v"],
-                "max_reference_images": 9,
+                "modes": ["r2v"] if PROFILE.reference else ["t2v", "i2v"],
+                "max_reference_images": 9 if PROFILE.reference else 0,
                 "max_reference_videos": 0,
                 "max_reference_audios": 0,
-                "supports_last_frame": "last_image" in pipe_inputs,
+                "supports_last_frame": not PROFILE.reference and "last_image" in pipe_inputs,
                 "supports_guidance_scale": "guidance_scale" in pipe_inputs,
                 "supports_negative_prompt": "negative_prompt" in pipe_inputs,
                 "supports_prompt_schedule": True,
@@ -713,8 +746,8 @@ def main() -> None:
         height: int = Form(768),
         aspect_ratio: str = Form("16:9"),
         fps: int = Form(24),
-        num_inference_steps: int = Form(4),
-        flow_shift: float = Form(6.0),
+        num_inference_steps: int = Form(PROFILE.steps),
+        flow_shift: float = Form(PROFILE.shift),
         seed: int = Form(1101),
         guidance_scale: float | None = Form(None),
         negative_prompt: str | None = Form(None),
@@ -727,6 +760,11 @@ def main() -> None:
             extra = json.loads(extra_params) if extra_params else {}
         except json.JSONDecodeError:
             extra = {}
+        try:
+            ref_uploads = [f for f in (reference_images or []) if f is not None and f.filename]
+            PROFILE.validate(bool(ref_uploads), num_inference_steps)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         duration = float(extra.get("duration", 5.0))
         num_frames = int(round(duration * fps))
         eff_cfg = guidance_scale if guidance_scale is not None else extra.get("guidance_scale")
@@ -758,7 +796,6 @@ def main() -> None:
         kv_req = extra.get("consistency_cache_config") if isinstance(extra.get("consistency_cache_config"), dict) else None
         mid_preview_req = extra.get("mid_preview_config") if isinstance(extra.get("mid_preview_config"), dict) else None
 
-        ref_uploads = [f for f in (reference_images or []) if f is not None and f.filename]
         if (input_reference is not None or last_reference is not None) and ref_uploads:
             raise HTTPException(
                 status_code=400,
@@ -802,7 +839,18 @@ def main() -> None:
                 print(f"[FastH3] prompt encode fallback: {exc}", flush=True)
                 return None
 
+        camera = extra.get("camera_rays")
+        if camera is not None:
+            if proxy.camera_head is None:
+                raise HTTPException(status_code=422, detail="camera adapter unavailable")
+            from h3_camera import rays
+            try:
+                rays(camera["poses"], camera["lens_mm"], 512, 1, 1)
+            except (TypeError, KeyError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=422, detail="invalid camera trajectory") from exc
         async with infer_lock:
+            proxy.camera_spec = camera
+            proxy.camera_tokens = None
             t_start = time.perf_counter()
             proxy.diffuse_time_s = 0.0
             vae_proxy.decode_time_s = 0.0
@@ -1026,6 +1074,10 @@ def main() -> None:
             "X-Model": model_name,
             "X-LoRA": lora_name,
             "X-Task-Mode": task_mode,
+            "X-H3-Partition": PROFILE.partition,
+            "X-H3-Quality": PROFILE.quality,
+            "X-H3-Head-Adapter": adapter_kind,
+            "X-H3-Camera": "rays" if camera is not None else "none",
             "X-Reference-Count": str(len(ref_pil_images)),
             "X-KV-Cache-Status": kv_status,
             "X-E2E-Seconds": f"{t_e2e:.3f}",

@@ -1657,6 +1657,16 @@ class FastH3Transformer(nn.Module):
 
         out_norm = self.norm_out(packed_out, temb, timestep_indices).to(self.proj_out.weight.dtype)
         video_output = self.proj_out(out_norm).index_select(1, video_indices)
+        if kw.get("camera_residual") is not None:
+            head, rays = kw["camera_residual"]
+            # Chunk the projection to bound FP32 workspace at high resolutions.
+            for start in range(0, len(rays), 2048):
+                stop = min(start + 2048, len(rays))
+                offset = len(video_indices) - len(rays)
+                rows = slice(offset + start, offset + stop)
+                features = out_norm.index_select(1, video_indices[rows]).float()
+                delta = head(features, rays[start:stop])
+                video_output[:, rows] += delta.to(video_output.dtype)
         audio_output = self.audio_proj_out(out_norm).index_select(1, audio_indices)
 
         if not return_dict:

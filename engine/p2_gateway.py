@@ -100,6 +100,19 @@ def decode_data_image(url: str) -> tuple[bytes, str]:
     return raw, f"image/{subtype}"
 
 
+def engine_target(references: bool, quality: str) -> tuple[str, str]:
+    """Only the operator may configure worker addresses. Never cross partitions on retry."""
+    if quality not in ("turbo4", "turbo8", "base"):
+        raise HTTPException(status_code=400, detail="Unknown H3 quality")
+    partition = "transformer_ref" if references else "transformer"
+    family = "REF2VA" if references else "FL2VA"
+    default = FASTH3_URL if quality == "turbo4" and not references else ""
+    endpoint = os.environ.get(f"P2_{family}_{quality.upper()}_URL", default).rstrip("/")
+    if not endpoint:
+        raise HTTPException(status_code=503, detail=f"{family} {quality} worker is not configured")
+    return endpoint, partition
+
+
 def parse_h3_payload(body: dict[str, Any]) -> dict[str, Any]:
     content = body.get("content")
     if not isinstance(content, list) or not content:
@@ -154,7 +167,14 @@ def parse_h3_payload(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(seed, int) or seed < 0:
         seed = random.randint(1, 2_147_483_647)
 
+    quality = body.get("quality", "turbo4")
+    if not isinstance(quality, str):
+        raise HTTPException(status_code=400, detail="Invalid quality")
+    endpoint, partition = engine_target(bool(references), quality)
     return {
+        "endpoint": endpoint,
+        "quality": quality,
+        "partition": partition,
         "prompt": prompt,
         "duration": duration,
         "width": width,
@@ -222,6 +242,9 @@ class JobStore:
             "created_at": now,
             "updated_at": now,
             "duration": spec["duration"],
+            "quality": spec["quality"],
+            "partition": spec["partition"],
+            "seed": spec["seed"],
             "width": spec["width"],
             "height": spec["height"],
             "error": None,
@@ -251,7 +274,7 @@ class JobStore:
         return None
 
     async def worker_loop(self) -> None:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=10.0)) as client:
             while True:
                 task_id, spec = await self.queue.get()
                 self.running_task_id = task_id
@@ -266,11 +289,18 @@ class JobStore:
                         "height": str(spec["height"]),
                         "aspect_ratio": spec["aspect_ratio"],
                         "fps": "24",
-                        "num_inference_steps": str(DEFAULT_STEPS),
-                        "flow_shift": str(DEFAULT_FLOW_SHIFT),
                         "seed": str(spec["seed"]),
                         "extra_params": json.dumps({"duration": float(spec["duration"])}),
                     }
+                    endpoint = spec["endpoint"]
+                    check = await client.get(f"{endpoint}/health", timeout=8.0)
+                    check.raise_for_status()
+                    info = check.json()
+                    if (info.get("status") != "healthy" or info.get("partition") != spec["partition"]
+                            or info.get("quality") != spec["quality"]):
+                        raise RuntimeError("H3 worker profile mismatch")
+                    if spec["quality"] == "turbo4":
+                        data.update(num_inference_steps=str(DEFAULT_STEPS), flow_shift=str(DEFAULT_FLOW_SHIFT))
                     files: list[tuple[str, tuple[str, bytes, str]]] = []
                     if spec["first_frame"] is not None:
                         raw, mime = spec["first_frame"]
@@ -289,7 +319,7 @@ class JobStore:
                     for attempt in range(30):
                         try:
                             resp = await client.post(
-                                f"{FASTH3_URL}/v1/videos/sync", data=data, files=files or None
+                                f"{endpoint}/v1/videos/sync", data=data, files=files or None
                             )
                             last_conn_err = None
                             break
@@ -303,6 +333,9 @@ class JobStore:
                         detail = resp.text[:300]
                         raise RuntimeError(f"FastH3 HTTP {resp.status_code}: {detail}")
 
+                    if (resp.headers.get("x-h3-partition") != spec["partition"]
+                            or resp.headers.get("x-h3-quality") != spec["quality"]):
+                        raise RuntimeError("Unexpected H3 inference profile")
                     out_path = self.media_path(task_id)
                     tmp_path = out_path.with_suffix(".mp4.tmp")
                     tmp_path.write_bytes(resp.content)
@@ -317,7 +350,7 @@ class JobStore:
                 except Exception as exc:
                     rec["status"] = "failed"
                     rec["updated_at"] = time.time()
-                    rec["error"] = str(exc)[:300]
+                    rec["error"] = str(exc).replace(spec["endpoint"], "H3 worker")[:300]
                     self._save_meta(task_id)
                 finally:
                     self.running_task_id = None
@@ -404,6 +437,9 @@ async def query_video_generation(
         return {
             "status": "succeeded",
             "content": {"url": f"/api/p2/media/{task_id}.mp4"},
+            "quality": rec.get("quality"),
+            "partition": rec.get("partition"),
+            "seed": rec.get("seed"),
         }
     if status == "succeeded":
         return {"status": "expired"}

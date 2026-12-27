@@ -118,6 +118,24 @@ class Camera(Spec):
     target: Point = (0, 0, 1)
     movement: str = "slow dolly in"
 
+    @model_validator(mode="before")
+    @classmethod
+    def describe_path(cls, value):
+        if not isinstance(value, dict) or "movement" in value:
+            return value
+        directions = {
+            "locked": "fixed camera, no pan or zoom",
+            "track": "track right parallel to the subject, background slides left, maintain altitude and distance",
+            "push": "slow dolly in toward the subject",
+            "pull": "slow dolly away from the subject",
+            "orbit": "orbit the subject, keeping the subject centered",
+            "crane": "crane upward while keeping the subject in frame",
+        }
+        path = value.get("path")
+        if path in directions:
+            return {**value, "movement": directions[path]}
+        return value
+
 
 class Track(Spec):
     pan: float = Field(default=0, ge=-1, le=1)
@@ -205,6 +223,15 @@ class Speech(Delivery):
     align: bool = False
 
 
+class NativeLine(Delivery):
+    """Spoken in the generated audio, never submitted to the Mandarin speech synthesizer."""
+
+    actor: Text
+    text: Text = Field(max_length=120)
+    language: Literal["English", "Mandarin"] = "English"
+    start: float = Field(default=0.3, ge=0, lt=15)
+
+
 class Sound(Spec):
     profiles: dict[Text, ProfileId] = Field(default_factory=dict)
     animate_lips: bool = False
@@ -218,6 +245,7 @@ class Sound(Spec):
 
 class Shot(Spec):
     acoustics: SceneAudio = Field(default_factory=SceneAudio)
+    native_dialogue: list[NativeLine] = Field(default_factory=list, max_length=8)
     dialogue: list[Speech] = Field(default_factory=list, max_length=8)
     scene: Text | None = None
     resume_scene: bool = False
@@ -323,9 +351,12 @@ class Project(Spec):
                 )
             if shot.acoustics.effect != "off" and shot.acoustics.offset >= shot.duration:
                 raise ValueError("音效起点超出镜头")
-            if len({line.start for line in shot.dialogue}) != len(shot.dialogue):
+            if shot.native_dialogue and (shot.dialogue or shot.original_db is None or any(role.line for role in shot.cast.values())):
+                raise ValueError("native dialogue needs audible original audio without a dubbed line")
+            lines = shot.dialogue or shot.native_dialogue
+            if len({line.start for line in lines}) != len(lines):
                 raise ValueError(f"第 {i + 1} 镜台词起点重复")
-            for line in shot.dialogue:
+            for line in lines:
                 if line.actor not in shot.cast or line.start >= shot.duration:
                     raise ValueError(f"shot {i+1}: invalid speaker or dialogue start")
             for name, role in shot.cast.items():
@@ -412,6 +443,11 @@ class Project(Spec):
         for name in shot.cast:
             actor = self.actors[name]
             parts.append(f"{name}: {actor.appearance}. {actor.costume}")
+        for line in shot.native_dialogue:
+            parts.append(
+                f'At {line.start:g}s, {line.actor} speaks {line.language} ({line.emotion}, {line.speed:g}x). '
+                f'Say exactly “{line.text}” with matching lip movements. No on-screen text.'
+            )
         for line in shot.dialogue:
             parts.append(f'At {line.start:g}s, {line.actor} speaks Mandarin ({line.emotion}, {line.speed:g}x): “{line.text}”. '
                          'Match visible lip movements to the words. No on-screen text.')

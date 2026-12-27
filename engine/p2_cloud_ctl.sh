@@ -37,7 +37,12 @@ start_stack() {
   docker exec -d \
     -e P2_GATEWAY_HOST=127.0.0.1 \
     -e P2_GATEWAY_PORT=8010 \
-    -e P2_FASTH3_URL=http://127.0.0.1:8003 \
+    -e P2_FASTH3_URL="${P2_FL2VA_TURBO4_URL:-http://127.0.0.1:${H3_PORT:-8003}}" \
+    -e P2_REF2VA_TURBO4_URL="${P2_REF2VA_TURBO4_URL:-}" \
+    -e P2_REF2VA_TURBO8_URL="${P2_REF2VA_TURBO8_URL:-}" \
+    -e P2_REF2VA_BASE_URL="${P2_REF2VA_BASE_URL:-}" \
+    -e P2_FL2VA_BASE_URL="${P2_FL2VA_BASE_URL:-}" \
+    -e P2_FL2VA_TURBO8_URL="${P2_FL2VA_TURBO8_URL:-}" \
     -e P2_MEDIA_DIR=/workspace/p2_gateway_media \
     -e P2_ORIGIN_SECRET="${ORIGIN_SECRET}" \
     "${CONTAINER}" bash -lc "cd /workspace/fast_h3_engine && nohup python3 p2_gateway.py > /workspace/p2_cloud_logs/gateway.log 2>&1 &"

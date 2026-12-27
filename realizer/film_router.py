@@ -54,7 +54,7 @@ def classify_shot(shot: Shot) -> ShotCategory:
     effective_dur = float(shot.target_duration if shot.target_duration is not None else shot.duration)
     if effective_dur >= 10.0:
         return "long_take"
-    if shot.dialogue or (shot.cast and shot.camera.lens_mm >= 65):
+    if shot.dialogue or shot.native_dialogue or (shot.cast and shot.camera.lens_mm >= 65):
         return "dialogue_closeup"
     motion_cue = f"{shot.camera.movement} {shot.prompt}"
     has_dynamic_motion = bool(

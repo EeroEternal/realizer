@@ -23,6 +23,7 @@ media = ["imageio-ffmpeg>=0.5"]
 studio = ["numpy>=1.24", "Pillow>=10.0"]
 voice = ["sherpa-onnx==2.0.4", "numpy>=1.24"]
 cast = ["numpy>=1.24", "Pillow>=10.0", "opencv-contrib-python>=4.9"]
+finish = ["torch>=2.4", "numpy>=1.24", "opencv-contrib-python>=4.9"]
 performance = ["pocketsphinx==5.0.4", "numpy>=1.24", "mediapipe==0.10.32", "opencv-contrib-python>=4.9"]
 
 [project.scripts]
@@ -31,6 +32,9 @@ realizer-film = "realizer.film:main"
 realizer-identity = "realizer.film_identity:main"
 realizer-cast = "realizer.film_cast:main"
 realizer-performance = "realizer.film_performance:main"
+realizer-finish = "realizer.film_finish:main"
+realizer-seedvr = "realizer.film_seedvr:main"
+realizer-passes = "realizer.film_passes:main"
 realizer-agent-film = "realizer.agent_film:main"
 
 [tool.setuptools.packages.find]

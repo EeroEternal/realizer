@@ -930,6 +930,25 @@ class OmniClient:
         self._owns_client = client is None
         self._tasks: dict[str, TaskInfo] = {}
 
+        self.expected_profile: tuple[str, str] | None = None
+        self.camera_rays: dict | None = None
+
+    async def require_profile(self, partition: str, quality: str) -> tuple[int, float]:
+        """Fail closed before uploading media to a profiled FastH3 worker."""
+        response = await self._client.get(self._url("/health"), timeout=10)
+        response.raise_for_status()
+        info = response.json()
+        expected = (partition, quality)
+        if self.camera_rays is not None and not info.get("camera_adapter"):
+            raise H3Error("H3 worker has no camera adapter")
+        if info.get("status") != "healthy" or (info.get("partition"), info.get("quality")) != expected:
+            raise H3Error("H3 worker profile mismatch")
+        steps = {"turbo4": 4, "turbo8": 8, "base": 24}[quality]
+        if info.get("default_steps") != steps or not 1 <= info.get("default_shift", 0) <= 16:
+            raise H3Error("unexpected H3 worker defaults")
+        self.expected_profile = expected
+        return steps, float(info["default_shift"])
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
@@ -985,6 +1004,8 @@ class OmniClient:
             "duration": duration,
             "audio_flow_shift": 3.0,
         }
+        if self.camera_rays is not None:
+            extra_params["camera_rays"] = self.camera_rays
         if clamped.guidance_scale is not None:
             extra_params["guidance_scale"] = clamped.guidance_scale
         if clamped.negative_prompt:
@@ -1064,6 +1085,12 @@ class OmniClient:
                 http_status=response.status_code,
             )
 
+        if self.expected_profile is not None:
+            actual = (response.headers.get("x-h3-partition"), response.headers.get("x-h3-quality"))
+            if self.camera_rays is not None and response.headers.get("x-h3-camera") != "rays":
+                raise H3Error("worker omitted camera conditioning", uncertain=True)
+            if actual != self.expected_profile:
+                raise H3Error("worker returned a different H3 profile", uncertain=True)
         task_id = f"omni-{uuid.uuid4().hex[:10]}"
         out_path = self.settings.clips_dir / f"{task_id}.mp4"
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1116,6 +1143,10 @@ class OmniClient:
                 "text_embed_scale": response.headers.get("X-Text-Embed-Scale"),
                 "blend_curve": response.headers.get("X-Blend-Curve"),
                 "lora": response.headers.get("X-LoRA"),
+                "partition": response.headers.get("X-H3-Partition"),
+                "quality": response.headers.get("X-H3-Quality"),
+                "head_adapter": response.headers.get("X-H3-Head-Adapter"),
+                "camera": response.headers.get("X-H3-Camera"),
             },
             denoise_trace=denoise_trace,
         )
