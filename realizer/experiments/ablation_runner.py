@@ -159,6 +159,55 @@ ISSUE18_SCENES: dict[str, dict[str, Any]] = {
             }
         ],
     },
+    "alley_umbrella": {
+        "label": "雨巷撑伞（Holdout）",
+        "duration_s": 5,
+        "fps": 24,
+        "base_prompt": (
+            "[Tracking] 50mm cinema lens, narrow rainy midnight alley with soft cyan and amber shopfront "
+            "reflections on wet cobblestones, a woman in a navy trench coat opens a clear umbrella and "
+            "takes two calm steps forward past rain puddles, steady face and wardrobe, subtle analog film grain"
+        ),
+        "early_prompt": (
+            "[Tracking] 50mm medium shot in rainy midnight alley, woman in navy trench coat on wet cobblestones, "
+            "balanced framing and calm forward tracking motion"
+        ),
+        "late_prompt": (
+            "subtle 35mm analog film grain, fine rain streaks on clear umbrella canopy, soft cyan and amber "
+            "puddle reflections, crisp navy trench coat fabric detail"
+        ),
+        "constraints": ["保持女性身份与藏蓝色风衣", "保持雨巷稳定构图与自然反射"],
+        "video_timeline": [
+            {"seconds": [0.0, 1.8], "subject": "woman", "action": "raises and opens clear umbrella in rainy alley"},
+            {"seconds": [1.8, 3.6], "subject": "woman", "action": "takes calm steps forward past puddles"},
+            {"seconds": [3.6, 5.0], "subject": "woman", "action": "continues steadily under warm shopfront glow"},
+        ],
+        "regions": [],
+    },
+    "harbor_ferry": {
+        "label": "暮色渡轮（Holdout）",
+        "duration_s": 5,
+        "fps": 24,
+        "base_prompt": (
+            "[Static] 35mm wide cinema lens, quiet dusk harbor with thin sea mist over dark blue water, "
+            "a vintage passenger ferry with warm glowing cabin windows glides slowly from left to right "
+            "leaving gentle wake ripples, locked horizon, subtle analog film grain, calm harbor waves"
+        ),
+        "early_prompt": (
+            "[Static] 35mm wide locked harbor horizon at dusk, vintage passenger ferry gliding smoothly "
+            "from left to right across dark blue water"
+        ),
+        "late_prompt": (
+            "subtle 35mm analog film grain, warm cabin window reflections rippling on dark water, "
+            "soft sea mist atmosphere, clean ferry hull silhouette"
+        ),
+        "constraints": ["保持地平线水平与机位锁定", "保持渡轮船体与暖色窗灯连贯"],
+        "video_timeline": [
+            {"seconds": [0.0, 2.0], "subject": "ferry", "action": "enters left harbor water smoothly"},
+            {"seconds": [2.0, 5.0], "subject": "ferry", "action": "glides across center leaving soft wake ripples"},
+        ],
+        "regions": [],
+    },
 }
 
 
@@ -516,11 +565,21 @@ def summarize_paired_results(
     if "C_llm_autonomous" in group_stats and "B_fixed_rule" in group_stats:
         c_st = group_stats["C_llm_autonomous"]
         b_st = group_stats["B_fixed_rule"]
-        gain = c_st["final_pass_rate"] - b_st["final_pass_rate"]
-        cost_ok = (
-            (c_st["total_gpu_seconds"] / max(1, c_st["runs"])) <= th.max_gpu_seconds_per_shot
-            and (c_st["total_llm_cost_usd"] / max(1, c_st["runs"])) <= th.max_llm_cost_per_shot_usd
+        gain = c_st["final_pass_count"] / c_st["runs"] - b_st["final_pass_count"] / b_st["runs"]
+        c_runs = by_group["C_llm_autonomous"]
+        compared = c_runs + by_group["B_fixed_rule"]
+        # One overspent shot must not be hidden by averaging over cheaper shots.
+        cost_ok = all(
+            r.get("total_gpu_seconds") is not None
+            and r.get("total_llm_cost_usd") is not None
+            and float(r["total_gpu_seconds"]) <= th.max_gpu_seconds_per_shot
+            and float(r["total_llm_cost_usd"]) <= th.max_llm_cost_per_shot_usd
+            for r in c_runs
         )
+        complete = c_vs_b["pairs"] == c_st["runs"] == b_st["runs"] and all(
+            not r.get("dry_run") and r.get("final_score") is not None for r in compared
+        )
+        release_gate["complete_bc_pairs"] = complete
         warp_delta = (
             round(c_st["mean_warp_error"] - b_st["mean_warp_error"], 3)
             if (c_st["mean_warp_error"] is not None and b_st["mean_warp_error"] is not None)
@@ -531,8 +590,12 @@ def summarize_paired_results(
             if (c_st["mean_luma_spike"] is not None and b_st["mean_luma_spike"] is not None)
             else None
         )
-        warp_ok = warp_delta is None or warp_delta <= th.max_allowed_flicker_regression
-        luma_ok = luma_delta is None or luma_delta <= th.max_allowed_flicker_regression
+        warp_ok = all(r.get("final_warp_error") is not None for r in compared) and (
+            warp_delta is not None and warp_delta <= th.max_allowed_flicker_regression
+        )
+        luma_ok = all(r.get("final_luma_spike") is not None for r in compared) and (
+            luma_delta is not None and luma_delta <= th.max_allowed_flicker_regression
+        )
         flicker_ok = bool(warp_ok and luma_ok)
         release_gate["c_beats_b_pass_rate"] = gain >= th.min_pass_rate_gain_over_rule
         release_gate["within_cost_ceiling"] = cost_ok
@@ -541,7 +604,7 @@ def summarize_paired_results(
         release_gate["no_warp_error_regression"] = warp_ok
         release_gate["no_luma_spike_regression"] = luma_ok
         release_gate["no_flicker_regression"] = flicker_ok
-        if release_gate["c_beats_b_pass_rate"] and cost_ok and flicker_ok:
+        if complete and release_gate["c_beats_b_pass_rate"] and cost_ok and flicker_ok:
             release_gate["recommendation"] = "ready_for_holdout_validation"
 
     return {
@@ -584,6 +647,11 @@ async def run_ablation_suite(
         anchors_dir=anchors_dir,
         max_retakes=max_retakes,
     )
+
+    if not dry_run and route != "t2v":
+        missing = [row["scene_id"] for row in matrix if not (row["first_frame"] or row["reference_images"])]
+        if missing:
+            raise ValueError(f"{route} requires anchor images for {sorted(set(missing))}")
 
     client = None if dry_run else (MockH3(cfg, delay=0) if provider == "mock" else OmniClient(cfg))
     live_caps = None
@@ -772,6 +840,11 @@ async def run_ablation_suite(
                 "initial_proposal": result.get("initial_proposal"),
                 "attempts": attempts,
             }
+            if not dry_run:
+                # Preserve each completed shot if a later GPU request fails.
+                pending = run_folder / "result.json.tmp"
+                pending.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+                pending.replace(run_folder / "result.json")
             run_records.append(rec)
             for fs in result.get("failed_samples") or []:
                 failed_archive.append({"run_id": row["run_id"], "group": group, "scene_id": scene_id, **fs})
@@ -821,6 +894,8 @@ async def run_ablation_suite(
         "route": route,
         "allow_prompt_rewrite": allow_prompt_rewrite,
         "engine_meta": engine_meta,
+        "llm_model": cfg.llm_model,
+        "max_retakes": max_retakes,
         "thresholds": th.model_dump(mode="json"),
         "matrix_size": len(matrix),
         "summary": summary,
@@ -842,15 +917,31 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Issue #18 Controlled Ablation Experiment Runner")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for experiment results")
     parser.add_argument("--provider", choices=["mock", "omni"], default="mock")
-    parser.add_argument("--route", choices=["t2v", "fl2v", "ref2va"], default="t2v")
+    parser.add_argument("--route", choices=["t2v", "fl2v", "ref2va"])
     parser.add_argument("--anchors-dir", type=Path, default=None)
-    parser.add_argument("--max-retakes", type=int, default=2)
+    parser.add_argument("--max-retakes", type=int)
+    parser.add_argument("--protocol", choices=["custom", "main", "holdout"], default="custom",
+                        help="Use the fixed Issue 18 thresholds, scenes, seeds and one retake for main or holdout")
     parser.add_argument("--dry-run", action="store_true", help="Validate plans and matrix without calling H3")
     parser.add_argument("--allow-prompt-rewrite", action="store_true")
-    parser.add_argument("--seeds", type=str, default="101,202,303,404")
+    parser.add_argument("--seeds", type=str)
     args = parser.parse_args()
 
-    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip()) if args.seeds else DEFAULT_SEEDS
+    scenes = ("station_turn", "lighthouse_beam", "cafe_dialogue")
+    thresholds = None
+    if args.protocol != "custom":
+        if args.max_retakes is not None or args.seeds is not None or args.route or args.allow_prompt_rewrite:
+            parser.error("use --protocol custom to override the fixed experimental design")
+        args.max_retakes = 1
+        args.route = "fl2v" if args.protocol == "main" else "t2v"
+        if args.protocol == "holdout":
+            scenes = ("alley_umbrella", "harbor_ferry")
+            seeds = (505, 606)
+        thresholds = ExperimentThresholds(
+            min_pass_score=93, max_warp_error=7.5, max_luma_spike=6, min_seam_psnr_db=28,
+            max_gpu_seconds_per_shot=240, max_llm_cost_per_shot_usd=0.10,
+        )
     settings = Settings.from_env() if args.provider == "omni" else Settings()
     report = asyncio.run(
         run_ablation_suite(
@@ -858,9 +949,11 @@ def main() -> int:
             provider=args.provider,
             settings=settings,
             seeds=seeds,
-            route=args.route,
+            route=args.route or "t2v",
+            scenes=scenes,
+            thresholds=thresholds,
             anchors_dir=args.anchors_dir,
-            max_retakes=args.max_retakes,
+            max_retakes=2 if args.max_retakes is None else args.max_retakes,
             dry_run=args.dry_run,
             allow_prompt_rewrite=args.allow_prompt_rewrite,
         )

@@ -15,11 +15,14 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import taskboard
 from .config import Settings
+from .context_ir.condition_compiler import compile_shot_control
+from .context_ir.shot_control import ShotControlPlan
 from .film_edit import Finish as EditFinish
+from .h3 import BACKEND_CAPABILITIES
 from .nle_export import build_nle_zip
 from .pricing import active_model, estimate_session_cost, usd_per_second
 from .project_service import ProjectService
@@ -122,6 +125,39 @@ class PrevisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     bind_frames: bool = False
+
+
+class CinemaCompileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan: dict[str, Any]
+    provider: str | None = None
+
+
+class CinemaGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan: dict[str, Any]
+    provider: str | None = None
+    session_id: str | None = None
+
+
+def _resolve_cinema_provider(provider: str | None, settings: Settings) -> str:
+    if provider and provider != "auto":
+        if provider not in BACKEND_CAPABILITIES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown provider: {provider} (expected one of {sorted(BACKEND_CAPABILITIES)})",
+            )
+        return provider
+    mapping = {
+        "minimax": "h3",
+        "h3": "h3",
+        "sand": "sand",
+        "omni": "omni",
+        "mock": "mock",
+    }
+    return mapping.get((settings.h3_provider or "").lower(), "h3")
 
 
 _TECHNICAL_PATH_KEYS = {"clip_path", "contact_sheet_path"}
@@ -315,6 +351,74 @@ def create_app(
     @app.get("/studio/{project_id}")
     async def studio_workspace(project_id: str) -> FileResponse:
         return FileResponse(WEB_DIR / "studio.html")
+
+    @app.get("/cinema")
+    async def cinema_studio() -> FileResponse:
+        return FileResponse(WEB_DIR / "cinema.html")
+
+    @app.get("/api/cinema/capabilities")
+    async def cinema_capabilities() -> dict:
+        active_cap = _resolve_cinema_provider(None, settings)
+        return {
+            "active_provider": active_cap,
+            "h3_provider": settings.h3_provider,
+            "h3_model": active_model(settings),
+            "h3_resolution": settings.h3_resolution,
+            "h3_duration": settings.h3_duration,
+            "capabilities": BACKEND_CAPABILITIES,
+        }
+
+    @app.post("/api/cinema/compile")
+    async def cinema_compile(body: CinemaCompileRequest) -> dict:
+        provider = _resolve_cinema_provider(body.provider, settings)
+        try:
+            ir = ShotControlPlan.from_protocol_dict(body.plan)
+            compiled = compile_shot_control(ir, provider=provider)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "provider": provider,
+            "compiled": compiled.model_dump(mode="json"),
+        }
+
+    @app.post("/api/cinema/generate")
+    async def cinema_generate(body: CinemaGenerateRequest) -> dict:
+        provider = _resolve_cinema_provider(body.provider, settings)
+        try:
+            ir = ShotControlPlan.from_protocol_dict(body.plan)
+            compiled = compile_shot_control(ir, provider=provider)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        engine = _engine()
+        if body.session_id:
+            try:
+                session, _ = engine.get(body.session_id)
+            except EngineError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        else:
+            session = engine.new_session(
+                location=ir.scene_setting or "Cinema Studio",
+                style=", ".join(ir.constraints) if ir.constraints else "cinematic",
+            )
+
+        try:
+            shot = await engine.submit_plan(
+                session.id,
+                compiled.plan,
+                intent=f"[Cinema:{ir.shot_id}] {ir.camera.lens_mm:g}mm {ir.camera.movement}",
+            )
+        except EngineError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if shot.status == "submitted":
+            engine.spawn(engine.run_shot(shot.id), shot.id)
+        return {
+            "session_id": session.id,
+            "provider": provider,
+            "shot": shot.model_dump(mode="json"),
+            "compiled": compiled.model_dump(mode="json"),
+        }
 
     @app.get("/api/health")
     async def health() -> dict:

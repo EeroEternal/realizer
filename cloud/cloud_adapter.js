@@ -17,15 +17,50 @@
   const STORE_KEY = "realizer-cloud-studio-projects-v1";
   const TASK_HISTORY_KEY = "realizer-cloud-h3-tasks";
   const LEGACY_DRAFT_KEY = "realizer-studio-v28";
+  const ACCESS_KEY_SESSION = "realizer-cloud-access-key";
   const nativeFetch = window.fetch.bind(window);
 
   let apiKey = "";
+  let accessKey = "";
+  try {
+    accessKey = sessionStorage.getItem(ACCESS_KEY_SESSION) || "";
+  } catch {
+    accessKey = "";
+  }
   let apiRegion = "global";
   let h3Model = "MiniMax-H3-Highspeed";
   let h3Resolution = "768P";
   let libraryKey = "";
   const blobUrls = new Map();
   let showcaseCache = null;
+  let healthCache = null;
+
+  async function getServiceHealth() {
+    if (healthCache) return healthCache;
+    try {
+      const resp = await nativeFetch("/api/health", { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (data && typeof data === "object") {
+          healthCache = data;
+          return healthCache;
+        }
+      }
+    } catch {
+      // Fallback below.
+    }
+    return { mode: "byok", provider: "MiniMax-H3", access_key_required: false };
+  }
+
+  function setAccessKey(value) {
+    accessKey = String(value || "").trim();
+    try {
+      if (accessKey) sessionStorage.setItem(ACCESS_KEY_SESSION, accessKey);
+      else sessionStorage.removeItem(ACCESS_KEY_SESSION);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
 
   async function fetchShowcaseVideos() {
     if (showcaseCache !== null) return showcaseCache;
@@ -46,6 +81,8 @@
     const poster = video.poster || null;
     return {
       id: pid,
+      showcase: true,
+      duration_s: video.duration_s,
       title: video.title,
       status: "complete",
       script: video.description || video.title,
@@ -175,7 +212,6 @@
       items.unshift({ created_at: Date.now(), ...entry });
     }
     saveTaskHistory(items);
-    syncCloudBar();
   }
 
   function jsonResponse(payload, status = 200) {
@@ -200,6 +236,20 @@
     return Date.now() / 1000;
   }
 
+  function ensureAccessKey() {
+    if (!accessKey.trim()) {
+      const entered = window.prompt(
+        "请输入 Realizer 访问密钥（Access Key，无需 MiniMax API Key）：",
+        "",
+      );
+      if (!entered || !entered.trim()) {
+        throw new Error("请在设置中输入访问密钥（Access Key）");
+      }
+      setAccessKey(entered);
+    }
+    return accessKey.trim();
+  }
+
   function ensureApiKey() {
     if (!apiKey.trim()) {
       const entered = window.prompt(
@@ -207,27 +257,40 @@
         "",
       );
       if (!entered || !entered.trim()) {
-        throw new Error("请先在顶栏输入 MiniMax API Key");
+        throw new Error("请在设置中输入 MiniMax API Key");
       }
       apiKey = entered.trim();
-      syncCloudBar();
     }
     return apiKey.trim();
   }
 
   async function callH3(action, body, regionOverride) {
-    const token = ensureApiKey();
+    const health = await getServiceHealth();
+    const isP2 = health.mode === "p2";
+    const headers = { "Content-Type": "application/json" };
+    if (isP2) {
+      if (health.access_key_required) {
+        headers["X-Realizer-Key"] = ensureAccessKey();
+      } else if (accessKey.trim()) {
+        headers["X-Realizer-Key"] = accessKey.trim();
+      }
+    } else {
+      headers.Authorization = `Bearer ${ensureApiKey()}`;
+    }
+    const payloadBody = isP2
+      ? { ...body }
+      : { region: regionOverride || apiRegion, ...body };
     const response = await nativeFetch(`/api/h3/${action}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ region: regionOverride || apiRegion, ...body }),
+      headers,
+      body: JSON.stringify(payloadBody),
     });
     const data = await response.json().catch(() => null);
+    if (response.status === 401 && isP2) {
+      setAccessKey("");
+    }
     if (!response.ok || !data) {
-      throw new Error(data?.detail || `MiniMax 请求失败 (HTTP ${response.status})`);
+      throw new Error(data?.detail || `请求失败 (HTTP ${response.status})`);
     }
     return data;
   }
@@ -389,6 +452,8 @@
       title: project.title,
       status: project.status,
       revision: project.revision,
+      showcase: project.showcase,
+      duration_s: project.duration_s,
       shot_count: shots.length,
       accepted_count: accepted,
       created_at: project.created_at,
@@ -560,6 +625,7 @@
         if (!found) return jsonResponse({ detail: "未找到对应展示视频" }, 404);
         const proj = showcaseToProject(found);
         proj.id = slugId(found.title);
+        proj.showcase = false;
         store[proj.id] = proj;
         saveStore(store);
         return jsonResponse({ project: serializeProject(proj) });
@@ -738,7 +804,7 @@
       project.active_job = { id: jobId, kind: "plan_scene", shot_id: null, status: "running", started_at: started };
       saveStore(store);
       try {
-        const res = await callH3("write", { idea: project.script.slice(0, 1800), shots: 4 });
+        const res = await callH3("write", { idea: project.script.slice(0, 1800), shots: 4, duration: 5 });
         const sc = res.script || {};
         const actors = Object.entries(sc.actors || {}).map(([name, info]) => ({
           id: name,
@@ -1010,6 +1076,9 @@
       document.body.append(dialog);
     }
     dialog.replaceChildren();
+    dialog.setAttribute("aria-label", title);
+    dialog.classList.toggle("cloud-settings", title === "设置");
+    dialog.scrollTop = 0;
     const head = document.createElement("div");
     head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;";
     const h = document.createElement("h2");
@@ -1020,6 +1089,15 @@
     closeBtn.className = "button button--secondary";
     closeBtn.textContent = "关闭 ×";
     closeBtn.onclick = () => dialog.close();
+    if (title !== "设置") {
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "button";
+      back.textContent = "‹ 设置";
+      back.onclick = showSettings;
+      head.append(back);
+      h.style.flex = "1";
+    }
     head.append(h, closeBtn);
     const body = document.createElement("div");
     dialog.append(head, body);
@@ -1171,7 +1249,6 @@
         try {
           await callLibrary("projects", "GET", undefined, secret);
           libraryKey = secret;
-          syncCloudBar();
           void showLibraryModal();
         } catch (err) {
           statusEl.textContent = `登录失败：${err.message}`;
@@ -1284,7 +1361,6 @@
       logoutBtn.textContent = "退出电影库";
       logoutBtn.onclick = () => {
         libraryKey = "";
-        syncCloudBar();
         void showLibraryModal();
       };
       body.append(logoutBtn);
@@ -1293,87 +1369,184 @@
     }
   }
 
-  let keyStatusEl = null;
-  let historyBtnEl = null;
-  let libraryBtnEl = null;
-  function syncCloudBar() {
-    if (keyStatusEl) {
-      keyStatusEl.textContent = apiKey ? `BYOK (${apiRegion})` : "未设 Key";
+  async function showSettings() {
+    const health = await getServiceHealth();
+    const isP2 = health.mode === "p2";
+    const { body, dialog } = makeModal("设置");
+    if (isP2) {
+      const needKey = Boolean(health.access_key_required);
+      body.innerHTML = `
+        <div class="cloud-links">
+          <button class="button" id="settings-history">历史任务与视频</button>
+          <button class="button" id="settings-library">我的电影库 (R2)</button>
+        </div>
+        <p class="field-hint" style="margin:0 0 12px;">
+          已连接云端创作服务，开箱即用，无需配置 API Key。
+        </p>
+        <form class="cloud-options">
+          <label>输出分辨率<select name="resolution" class="text-input">
+            <option value="768P">768P（高清）</option>
+            <option value="480P">480P（快速）</option>
+          </select></label>
+          ${needKey ? `<label class="cloud-key">访问密钥 (Access Key)
+            <input type="password" name="key" autocomplete="off" class="text-input" placeholder="输入访问密钥">
+            <span class="field-hint">仅保存在当前浏览器会话中。观看公开影片无需密钥。</span>
+          </label>` : ""}
+          <div class="cloud-save">
+            ${needKey ? '<button type="button" class="button" id="settings-clear">清除密钥</button>' : ""}
+            <button type="submit" class="button button--primary">保存设置</button>
+          </div>
+        </form>`;
+    } else {
+      body.innerHTML = `
+        <div class="cloud-links">
+          <button class="button" id="settings-history">历史任务与视频</button>
+          <button class="button" id="settings-library">我的电影库 (R2)</button>
+        </div>
+        <form class="cloud-options">
+          <label>服务区域<select name="region" class="text-input">
+            <option value="global">国际 · minimax.io</option>
+            <option value="cn">中国 · minimax.cn</option>
+          </select></label>
+          <label>视频模型<select name="model" class="text-input">
+            <option value="MiniMax-H3-Highspeed">H3-Highspeed</option>
+            <option value="MiniMax-H3">H3</option>
+          </select></label>
+          <label class="cloud-key">MiniMax API Key
+            <input type="password" name="key" autocomplete="off" class="text-input" placeholder="输入 API Key">
+            <span class="field-hint">仅在当前标签页使用。观看公开影片无需密钥。</span>
+          </label>
+          <div class="cloud-save">
+            <button type="button" class="button" id="settings-clear">清除密钥</button>
+            <button type="submit" class="button button--primary">保存设置</button>
+          </div>
+        </form>`;
     }
-    if (historyBtnEl) {
-      const count = loadTaskHistory().length;
-      historyBtnEl.textContent = count > 0 ? `历史任务与视频 (${count})` : "历史任务与视频";
+    const history = body.querySelector("#settings-history");
+    const count = loadTaskHistory().length;
+    if (count) history.textContent += ` (${count})`;
+    history.onclick = showHistoryModal;
+    const library = body.querySelector("#settings-library");
+    if (libraryKey) library.textContent = "我的电影库 · 已登录";
+    library.onclick = showLibraryModal;
+    const form = body.querySelector("form");
+    const clear = body.querySelector("#settings-clear");
+    if (isP2) {
+      const { resolution, key } = form.elements;
+      resolution.value = h3Resolution;
+      if (clear && key) {
+        clear.hidden = !accessKey;
+        if (accessKey) key.placeholder = "已设置，留空保留当前访问密钥";
+        clear.onclick = () => {
+          setAccessKey("");
+          key.value = "";
+          key.placeholder = "输入访问密钥";
+          clear.hidden = true;
+        };
+      }
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        h3Resolution = resolution.value;
+        if (key && key.value.trim()) setAccessKey(key.value);
+        if (key) key.value = "";
+        dialog.close();
+      };
+    } else {
+      const { region, model, key } = form.elements;
+      region.value = apiRegion;
+      model.value = h3Model;
+      clear.hidden = !apiKey;
+      if (apiKey) key.placeholder = "已设置，留空保留当前密钥";
+      clear.onclick = () => {
+        apiKey = "";
+        key.value = "";
+        key.placeholder = "输入 API Key";
+        clear.hidden = true;
+      };
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        apiRegion = region.value;
+        h3Model = model.value;
+        if (key.value.trim()) apiKey = key.value.trim();
+        key.value = "";
+        dialog.close();
+      };
     }
-    if (libraryBtnEl) {
-      libraryBtnEl.textContent = libraryKey ? "我的电影库 · 已登录" : "我的电影库 (R2)";
-    }
+    dialog.onclose = () => dialog.replaceChildren();
+    history.focus();
+  }
+
+  const STUDIO_SAMPLES = [
+    {
+      title: "雨夜末班电车",
+      script: "深夜十一点半，细雨中的老城电车站。穿浅米色风衣、留齐肩短发的年轻女孩林夏，手里提着一盒热气腾腾的桂花糕，在雨幕中奔向即将关门的墨绿色复古电车。车厢暖黄灯光摇曳，靠窗戴圆框眼镜的老人抱着橘猫打盹。林夏上车收伞时，橘猫跳到过道蹭她的鞋尖，老人笑着递来纸巾。电车鸣响清脆铃声，缓缓驶入霓虹倒映的雨夜长街。",
+    },
+    {
+      title: "云海石桥晨雾",
+      script: "清晨破晓的群山云海之间，青苔石拱古桥横跨深谷。穿靛蓝布衣的年轻画师背着画筒走上石桥，在桥中央停步展开素描本，金色朝阳突然冲破云层照亮漫山松林，几只白鹭贴着雾面掠过桥下。画师微微抬头迎向晨光，露出会心微笑。",
+    },
+  ];
+  let studioSampleIdx = 0;
+
+  function attachStudioSampleButton() {
+    const form = document.getElementById("new-project");
+    const submitBtn = document.getElementById("create-project-submit");
+    if (!form || !submitBtn || document.getElementById("studio-fill-sample")) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "studio-fill-sample";
+    btn.className = "button button--secondary";
+    btn.style.marginLeft = "8px";
+    btn.textContent = "随机示例剧本 🎲";
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = "生成随机剧本中…";
+      const status = document.getElementById("new-project-status");
+      if (status) status.textContent = "正在用 Gemini 4 Neon 生成全新随机剧本…";
+      let sample = null;
+      try {
+        const res = await callH3("sample", { kind: "director" });
+        if (res?.sample?.prompt) {
+          sample = { title: res.sample.title || "随机短片", script: res.sample.prompt };
+        }
+      } catch {
+        sample = null;
+      }
+      if (!sample) {
+        sample = STUDIO_SAMPLES[Math.floor(Math.random() * STUDIO_SAMPLES.length)];
+      }
+      const titleInput = document.getElementById("new-project-title");
+      const scriptInput = document.getElementById("new-project-script");
+      if (titleInput) titleInput.value = sample.title;
+      if (scriptInput) {
+        scriptInput.value = sample.script;
+        scriptInput.focus();
+      }
+      if (status) {
+        status.textContent = `已随机生成《${sample.title}》，点「创建项目」后即可生成分镜与视频。`;
+      }
+      btn.disabled = false;
+      btn.textContent = "随机示例剧本 🎲";
+    };
+    submitBtn.insertAdjacentElement("afterend", btn);
   }
 
   window.addEventListener("DOMContentLoaded", () => {
+    void getServiceHealth();
     const nav = document.querySelector(".header-nav");
-    if (!nav) return;
-    nav.replaceChildren();
-
-    const bar = document.createElement("div");
-    bar.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;";
-
-    historyBtnEl = document.createElement("button");
-    historyBtnEl.type = "button";
-    historyBtnEl.className = "button button--secondary";
-    historyBtnEl.style.cssText = "padding:4px 10px;font-size:12px;";
-    historyBtnEl.onclick = () => showHistoryModal();
-
-    libraryBtnEl = document.createElement("button");
-    libraryBtnEl.type = "button";
-    libraryBtnEl.className = "button button--secondary";
-    libraryBtnEl.style.cssText = "padding:4px 10px;font-size:12px;";
-    libraryBtnEl.onclick = () => { void showLibraryModal(); };
-
-    const regionSel = document.createElement("select");
-    regionSel.className = "field-input";
-    regionSel.style.cssText = "width:auto;padding:4px 8px;font-size:12px;";
-    for (const [val, text] of [["global", "国际 · minimax.io"], ["cn", "中国 · minimax.cn"]]) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = text;
-      regionSel.append(opt);
+    if (nav) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button--secondary";
+      button.textContent = "设置";
+      button.setAttribute("aria-haspopup", "dialog");
+      button.onclick = () => { void showSettings(); };
+      nav.replaceChildren(button);
     }
-    regionSel.addEventListener("change", () => {
-      apiRegion = regionSel.value;
-      syncCloudBar();
-    });
-
-    const modelSel = document.createElement("select");
-    modelSel.className = "field-input";
-    modelSel.style.cssText = "width:auto;padding:4px 8px;font-size:12px;";
-    for (const [val, text] of [["MiniMax-H3-Highspeed", "H3-Highspeed"], ["MiniMax-H3", "H3"]]) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = text;
-      modelSel.append(opt);
+    const app = document.getElementById("app");
+    if (app && typeof MutationObserver !== "undefined") {
+      new MutationObserver(() => attachStudioSampleButton()).observe(app, { childList: true, subtree: true });
     }
-    modelSel.addEventListener("change", () => {
-      h3Model = modelSel.value;
-    });
-
-    const keyBtn = document.createElement("button");
-    keyBtn.type = "button";
-    keyBtn.className = "button button--secondary";
-    keyBtn.style.cssText = "padding:4px 10px;font-size:12px;";
-    keyBtn.textContent = "MiniMax Key";
-    keyBtn.addEventListener("click", () => {
-      const val = window.prompt("输入 MiniMax API Key（仅保存在当前标签页内存中，留空清除）：", apiKey);
-      if (val !== null) {
-        apiKey = val.trim();
-        syncCloudBar();
-      }
-    });
-
-    keyStatusEl = document.createElement("span");
-    keyStatusEl.className = "field-hint";
-    syncCloudBar();
-
-    bar.append(historyBtnEl, libraryBtnEl, regionSel, modelSel, keyBtn, keyStatusEl);
-    nav.append(bar);
+    attachStudioSampleButton();
   });
 })();

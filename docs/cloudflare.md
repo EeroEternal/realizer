@@ -1,8 +1,8 @@
 # Realizer on Cloudflare Workers
 
-The cloud build serves the Realizer storyboard editor at `https://realizer.cloud/`. It supports actor and scene editing, local JSON drafts, text-to-video, uploaded PNG/JPEG first frames, per-shot MiniMax H3 jobs, status checks and playback. Open the MP4 from a completed task to save it before the provider link expires.
+The home page at `https://realizer.cloud/` shows the video gallery and a creation dialog. Open the camera and character settings to import a [portable actor profile](higgsfield-realizer.md) and select it from the local library. The browser stores the photos locally until a generation request uses them. Studio is available at `/studio/`.
 
-Each creator supplies a MiniMax API key for the current tab. The browser sends it to the same-origin Worker as an Authorization header. The Worker forwards it only to the selected MiniMax API host. Use the global option for api.minimax.io or China for api.minimax.cn. Clear the key on shared devices. The app does not save the key in browser storage, the deployment bundle or Worker storage. The prompts, selected images and credentials are processed by Cloudflare and MiniMax. The browser stores drafts, image files and task IDs on this device. To check an old job after a reload, enter its original API key again.
+The production Worker uses the FastH3 gateway when P2_ORIGIN_URL is configured. Set P2_ORIGIN_URL and P2_ORIGIN_SECRET through Cloudflare, and GEMINI_API_KEY for screenplay assistance. The Worker preserves deployment variables on updates. Keep credentials and private origin details out of Git and the static assets. Optional ACCESS_KEY restricts generation requests. Without a gateway, the Worker uses the MiniMax BYOK configuration.
 
 The single-shot dialog creates one shot per confirmation. The [AI director](director.md) also supports a separately confirmed screenplay request and a budgeted multi-shot batch. The screenplay uses the [MiniMax OpenAI-compatible text endpoint](https://platform.minimax.io/docs/api-reference/text-openai-api). The director can request a new take after a completed clip fails a technical check, within the confirmed submission limit. An ambiguous submission stops the queue. If a submission times out, check your MiniMax account before submitting again. Each accepted generation may incur charges on the creator's account.
 
@@ -35,7 +35,7 @@ npx wrangler@4 deploy --config cloud/wrangler.jsonc
 curl -fsS https://realizer.cloud/api/health
 ```
 
-Verify that health reports MiniMax-H3 and byok. No shared MiniMax API key is required to deploy.
+Verify that health reports FastH3-P2 and p2 for gateway deployments, or MiniMax-H3 and byok for the direct configuration.
 
 ## V3.3 声音
 

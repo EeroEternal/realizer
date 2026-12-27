@@ -26,6 +26,7 @@ from .feedback import (
 )
 from .film_crew_audit import table_read
 from .film_mix import mix
+from .film_router import production_route
 from .film_previs_bob import find_bob
 from .film_previs_bob import render as render_bob_previs
 from .film_project import Project, Shot
@@ -40,7 +41,7 @@ from .film_review import (
 )
 from .film_wardrobe import inspect_wardrobe
 from .film_writer import Production, write_project
-from .h3 import H3Error, MockH3, OmniClient, clamp_plan
+from .h3 import H3Client, H3Error, MockH3, OmniClient, SandArkClient, clamp_plan
 from .media import MediaError, extract_first_frame, extract_last_frame
 from .memory import FilmMemory
 from .studio import ShotQualityReport, inspect_clip
@@ -109,7 +110,8 @@ async def _evaluate_take(
     """Inspect, run QA probes, grade, diagnose, and package one completed take."""
     take.update(path=str(clip), status="reviewing")
     sheet = folder / f"{name}.jpg"
-    samples = [] if any(role.wardrobe for role in shot.cast.values()) else None
+    local_model = project.actors[next(iter(shot.cast))].identity_model if len(shot.cast) == 1 else None
+    samples = [] if local_model or any(role.wardrobe for role in shot.cast.values()) else None
     try:
         report = await asyncio.to_thread(
             inspect_clip,
@@ -199,6 +201,16 @@ async def _evaluate_take(
             take["color_continuity"] = color_res
             take.setdefault("correction", "color_match")
             failures.append(f"color continuity unverified: clip unavailable ({clip})")
+    if local_model and samples and report.passed:
+        from .film_identity import check_identity
+
+        result = await asyncio.to_thread(check_identity, local_model, samples)
+        take["local_identity"] = result
+        if shot.min_local_identity is not None and (
+            result["score"] is None or result["score"] < shot.min_local_identity
+        ):
+            failures.append("local actor appearance is unclear or below threshold")
+            take["correction"] = "identity"
     if samples is not None and report.passed:
         take["wardrobe"] = {}
         for number, (actor, role) in enumerate(shot.cast.items(), 1):
@@ -305,7 +317,7 @@ async def _evaluate_take(
 async def choose(
     project: Project,
     shot: Shot,
-    client: MockH3 | OmniClient,
+    client: MockH3 | OmniClient | H3Client,
     plan: ShotPlan,
     folder: Path,
     settings: Settings,
@@ -570,7 +582,11 @@ async def choose(
             take.update(seed=seed, status="submitting", prompt=current.prompt)
             checkpoint()
             try:
-                task = await client.create(current, seed=seed)
+                if settings.h3_provider in ("h3", "sand"):
+                    take["seed_applied"] = False
+                    task = await client.create(current)
+                else:
+                    task = await client.create(current, seed=seed)
                 take.update(task=task, status="submitted")
                 checkpoint()
                 info = await client.wait(task)
@@ -920,6 +936,7 @@ def _shot_asset_fingerprints(project: Project, shot: Shot) -> dict[str, object]:
             continue
         actor_fps[actor_name] = {
             "portraits": [_asset_fingerprint(p) for p in actor.portraits],
+            **({"identity_model": _asset_fingerprint(actor.identity_model)} if actor.identity_model else {}),
             "costume": _asset_fingerprint(actor.costume_reference.image)
             if actor.costume_reference is not None
             else None,
@@ -944,6 +961,10 @@ def _generation_config(
     return {
         "provider": provider,
         "h3_model": settings.h3_model,
+        **({"routes": list(settings.film_backends), "sand_model": settings.sand_model,
+            "sand_enhance_prompt": settings.sand_enhance_prompt,
+            "local_steps": settings.omni_steps, "local_shift": settings.omni_flow_shift}
+           if provider == "auto" else {}),
         "lora": lora,
         "policy_mode": policy_mode,
         "h3_resolution": settings.h3_resolution,
@@ -979,6 +1000,7 @@ def _extract_unconfirmed_ledger(shots: list[dict]) -> dict[str, dict]:
         if pending:
             ledger[str(idx)] = {
                 "shot_index": idx + 1,
+                **({"backend": rec["backend"]} if rec.get("backend") else {}),
                 "seed_base": rec.get("seed_base"),
                 "takes": json.loads(json.dumps(pending)),
             }
@@ -1114,6 +1136,8 @@ def _load_resumed_state(
         for j, sep_rec in separate_unconfirmed.items():
             if j >= start_idx and j not in tail:
                 tail[j] = json.loads(json.dumps(sep_rec))
+        for pending in tail.values():
+            pending.setdefault("backend", prior.get("provider") or provider)
         return tail
 
     prior_gen_cfg = prior.get("generation_config")
@@ -1146,7 +1170,10 @@ def _load_resumed_state(
         assets_ok = True if prior_fps is None else (prior_fps == curr_fps)
         if (
             not _shot_matches_prior(idx, prior_project, curr_project, rec, expected_seed)
-            or not _plan_matches_settings(project.shots[idx], rec, settings)
+            or (provider == "auto" and rec.get("backend") != production_route(
+                project.shots[idx], settings.film_backends))
+            or not _plan_matches_settings(project.shots[idx], rec, settings.model_copy(
+                update={"h3_provider": rec["backend"]}) if provider == "auto" else settings)
             or not assets_ok
         ):
             break_idx = idx
@@ -1160,7 +1187,7 @@ def _load_resumed_state(
                     idx,
                     project.shots[idx],
                     rec_copy,
-                    provider=provider,
+                    provider=rec_copy.get("backend", provider),
                     seam_psnr_warn=settings.seam_psnr_warn,
                     auto_flow_qa=auto_flow_qa,
                 )
@@ -1175,7 +1202,7 @@ def _load_resumed_state(
                     idx,
                     project.shots[idx],
                     rec_copy,
-                    provider=provider,
+                    provider=rec_copy.get("backend", provider),
                     seam_psnr_warn=settings.seam_psnr_warn,
                     auto_flow_qa=auto_flow_qa,
                 )
@@ -1197,7 +1224,7 @@ def _load_resumed_state(
             idx,
             project.shots[idx],
             rec_copy,
-            provider=provider,
+            provider=rec_copy.get("backend", provider),
             seam_psnr_warn=settings.seam_psnr_warn,
             auto_flow_qa=auto_flow_qa,
         )
@@ -1232,8 +1259,16 @@ async def produce(
     llm_policy_fn=None,
 ) -> Path:
     provider = settings.h3_provider
-    if provider not in ("mock", "omni"):
-        raise ValueError("Film Studio V2 supports mock and omni only")
+    if provider not in ("mock", "omni", "auto"):
+        raise ValueError("use --route to explicitly enable external film backends")
+    routes = [production_route(s, settings.film_backends) if provider == "auto" else provider
+              for s in project.shots]
+    if not dry_run:
+        required = {p for p, s in zip(routes, project.shots) if not s.sources}
+        if "h3" in required and not settings.h3_api_key:
+            raise ValueError("MiniMax API key missing for selected shots")
+        if "sand" in required and not settings.sand_api_key:
+            raise ValueError("Sand API key missing for selected shots")
     if blender and bob:
         raise ValueError("choose --bob or --blender, not both")
     if not vision and any(shot.min_identity is not None for shot in project.shots):
@@ -1250,6 +1285,11 @@ async def produce(
     if not (blender or bob) and any(shot.use_previs for shot in project.shots):
         raise ValueError("use_previs needs --bob or --blender")
 
+    for shot in project.shots:
+        if shot.min_local_identity is not None and (
+            len(shot.cast) != 1 or not project.actors[next(iter(shot.cast))].identity_model
+        ):
+            raise ValueError("min_local_identity needs a solo shot and a fitted actor")
     audit_report = table_read(project)
     if strict_audit and not audit_report.passed:
         raise ValueError(f"pre-shoot table read failed: {audit_report.summary}")
@@ -1271,6 +1311,9 @@ async def produce(
             lora=lora,
             policy_mode=policy_mode,
         )
+        for idx, rec in {**incomplete_map, **unconfirmed_tail}.items():
+            if _has_unconfirmed_take(rec) and rec.get("backend", provider) != routes[idx]:
+                raise ValueError("resolve the pending task on its original backend before rerouting")
         for idx, rec in completed_prefix.items():
             resumed_reuse.setdefault(idx, rec)
         resumed_incomplete.update(incomplete_map)
@@ -1363,6 +1406,8 @@ async def produce(
             max_total_requests=max(1, sum((len(s.sources) or s.takes) + s.retakes for s in project.shots)),
         )
         for i, shot in enumerate(project.shots):
+            backend = routes[i]
+            shot_settings = settings.model_copy(update={"h3_provider": backend})
             source = anchors[i]
             anchor = shot.first_frame
             if shot.portrait_of is not None:
@@ -1370,20 +1415,21 @@ async def produce(
             ir, compiled = compile_project_shot(
                 project,
                 i + 1,
-                provider=provider,
-                settings=settings,
+                provider=backend,
+                settings=shot_settings,
                 state=state,
                 memory=memory,
                 anchor_frame=anchor,
                 last_frame=shot.last_frame,
-                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images),
+                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images or
+                                   any(project.actors[name].identity_model for name in shot.cast)),
                 prefer_schedule=shot.prefer_schedule,
                 preserve_prompt=True,
             )
             proposal = await strategy_policy.plan_initial(
                 base_plan=compiled.plan,
                 shot_ir=ir,
-                provider=provider,
+                provider=backend,
                 seed=project.seed + 12 * i,
                 budget=dry_budget,
                 dry_run=True,
@@ -1393,6 +1439,7 @@ async def produce(
                     "shot_index": i + 1,
                     "scene": shot.scene,
                     "anchor_shot": source,
+                    "backend": backend,
                     "seed_base": project.seed + 12 * i,
                     "asset_fingerprints": _shot_asset_fingerprints(project, shot),
                     "context_ir": ir.model_dump(mode="json"),
@@ -1410,7 +1457,7 @@ async def produce(
         checkpoint()
         return dry_plan_path
 
-    client = MockH3(settings, delay=0) if provider == "mock" else OmniClient(settings)
+    clients = {}
     picks = []
     wardrobes, solo = {}, {}
     anchors = project.anchor_shots()
@@ -1418,6 +1465,8 @@ async def produce(
     report["story"] = state.model_dump()
     try:
         for i, shot in enumerate(project.shots):
+            backend = routes[i]
+            shot_settings = settings.model_copy(update={"h3_provider": backend})
             folder = output / f"shot-{i + 1:03}"
             folder.mkdir(exist_ok=resume)
             if bob:
@@ -1435,13 +1484,14 @@ async def produce(
             ir, compiled = compile_project_shot(
                 project,
                 i + 1,
-                provider=provider,
-                settings=settings,
+                provider=backend,
+                settings=shot_settings,
                 state=state,
                 memory=memory,
                 anchor_frame=anchor,
                 last_frame=shot.last_frame,
-                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images),
+                prefer_ref2va=bool(shot.use_ref2va or shot.reference_images or
+                                   any(project.actors[name].identity_model for name in shot.cast)),
                 prefer_schedule=shot.prefer_schedule,
                 preserve_prompt=True,
             )
@@ -1455,7 +1505,7 @@ async def produce(
                 initial_proposal = await strategy_policy.plan_initial(
                     base_plan=plan,
                     shot_ir=ir,
-                    provider=provider,
+                    provider=backend,
                     seed=project.seed + 12 * i,
                     budget=eff_b,
                 )
@@ -1463,6 +1513,7 @@ async def produce(
             record = {
                 "scene": shot.scene,
                 "anchor_shot": source,
+                "backend": backend,
                 "story_before": state.model_dump(),
                 "asset_fingerprints": _shot_asset_fingerprints(project, shot),
                 "context_ir": ir.model_dump(mode="json"),
@@ -1511,13 +1562,17 @@ async def produce(
                     choose_kwargs["shot_ir"] = ir
                 if run_budget is not None:
                     choose_kwargs["budget_guard"] = run_budget
+                if backend not in clients:
+                    factory = {"h3": H3Client, "sand": SandArkClient, "omni": OmniClient}
+                    clients[backend] = (MockH3(shot_settings, delay=0) if backend == "mock"
+                                        else factory[backend](shot_settings))
                 pick = await choose(
                     project,
                     shot,
-                    client,
+                    clients[backend],
                     plan,
                     folder,
-                    settings,
+                    shot_settings,
                     vision,
                     record,
                     checkpoint,
@@ -1569,7 +1624,7 @@ async def produce(
         raise
     finally:
         checkpoint()
-        await client.aclose()
+        await asyncio.gather(*(client.aclose() for client in clients.values()))
 
 
 def main() -> int:
@@ -1587,7 +1642,10 @@ def main() -> int:
     cli.add_argument("--takes", type=int, help="initial candidates per shot (default 1)")
     cli.add_argument("--retakes", type=int, help="maximum extra attempts per shot (default 1)")
     cli.add_argument("--out", type=Path, required=True, help="new output directory (or existing dir with --resume)")
-    cli.add_argument("--provider", choices=["mock", "omni"], default="mock")
+    backends = cli.add_mutually_exclusive_group()
+    backends.add_argument("--provider", choices=["mock", "omni"], default="mock")
+    backends.add_argument("--route", nargs="+", choices=["h3", "omni", "sand"],
+                          help="allow these backends for per-shot routing; external APIs bill on submit")
     cli.add_argument("--resume", action="store_true", help="resume an interrupted film run from report.json & memory.json")
     cli.add_argument("--strict-audit", action="store_true", help="abort before shooting if pre-shoot table_read reports errors")
     cli.add_argument("--flow-qa", action="store_true", help="enable motion-compensated optical-flow flicker gate on all generated takes")
@@ -1681,7 +1739,7 @@ def main() -> int:
             folder.mkdir()
             print(preview(shot, folder, executable, engine=engine))
     else:
-        settings = Settings.from_env() if args.vision or args.provider == "omni" else Settings()
+        settings = Settings.from_env() if args.vision or args.route or args.provider == "omni" else Settings()
         if args.local_vision:
             settings = settings.model_copy(
                 update={
@@ -1692,7 +1750,8 @@ def main() -> int:
                     "llm_timeout": 180,
                 }
             )
-        settings.h3_provider = args.provider
+        settings.h3_provider = "auto" if args.route else args.provider
+        settings.film_backends = tuple(args.route or ())
         print(
             asyncio.run(
                 produce(

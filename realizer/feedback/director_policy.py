@@ -510,6 +510,14 @@ Strictly respect every numeric range and capability flag in the backend capabili
 Never repeat a previously tried strategy signature when revising a failed take.
 """
 
+_TURBO_GUIDANCE = """\
+Anti-flicker discipline for 4-step Turbo distilled checkpoints (e.g. FastH3 4-step LoRA):
+- Keep num_inference_steps at 4 (or null) — do NOT over-step a 4-step distilled LoRA to 8+ steps, which causes warping and luma spikes.
+- Keep flow_shift within [4.5, 6.5] and text_embed_scale within [0.92, 1.08].
+- Never use hard 'replace' blend mode; always use prompt_blend_mode='blend', prompt_blend_curve='cosine', prompt_base_weight >= 0.65, and at most 2 schedule segments.
+- If a prior attempt had high max_luma_spike (> 6.0) or sweeping high-contrast lighting, set prompt_schedule=[] to prioritize temporal luminance stability.
+"""
+
 
 class LLMDirectorStrategyPolicy:
     """Group C: LLM autonomous planner & retake reviser with strict validation and guardrails."""
@@ -520,7 +528,7 @@ class LLMDirectorStrategyPolicy:
         self,
         settings: Settings,
         *,
-        policy_version: str = "group_c_llm_v1",
+        policy_version: str = "group_c_llm_v2_antiflicker",
         on_failure: FailureAction = "fallback_rule",
         allow_prompt_rewrite: bool = False,
         allow_reference_change: bool = False,
@@ -528,6 +536,7 @@ class LLMDirectorStrategyPolicy:
         llm_timeout_s: float | None = None,
         est_call_cost_usd: float = 0.004,
         llm_fn: LLMCallable | None = None,
+        flicker_safe_turbo: bool = True,
     ) -> None:
         self.settings = settings
         self.policy_version = policy_version
@@ -538,7 +547,14 @@ class LLMDirectorStrategyPolicy:
         self.llm_timeout_s = llm_timeout_s or settings.llm_timeout
         self.est_call_cost_usd = max(0.0, float(est_call_cost_usd))
         self._llm_fn = llm_fn
+        self.flicker_safe_turbo = bool(flicker_safe_turbo)
         self._fallback = FixedRuleStrategyPolicy()
+
+    def _turbo_enabled(self, provider: str) -> bool:
+        return self.flicker_safe_turbo and provider == "omni" and self.settings.omni_steps == 4
+
+    def _system_prompt(self, provider: str) -> str:
+        return LLM_STRATEGY_SYSTEM_PROMPT + (_TURBO_GUIDANCE if self._turbo_enabled(provider) else "")
 
     async def _invoke_llm_with_usage(self, messages: list[dict[str, Any]]) -> tuple[str, dict[str, int]]:
         if self._llm_fn is not None:
@@ -610,7 +626,40 @@ class LLMDirectorStrategyPolicy:
         validate_against_capabilities(candidate, provider, capability_override=caps)
         candidate, down_notes = _strip_unsupported_optional_controls(candidate, provider, caps)
         warnings.extend(down_notes)
+
+        if self._turbo_enabled(provider):
+            candidate = self._stabilize_turbo(candidate, caps, warnings)
         return candidate, warnings
+
+    @staticmethod
+    def _stabilize_turbo(plan: ShotPlan, caps: dict[str, Any], warnings: list[str]) -> ShotPlan:
+        """Keep four-step distilled inference within the tested control ranges."""
+        updates: dict[str, Any] = {}
+
+        def set_control(name: str, value: Any) -> None:
+            old = getattr(plan, name)
+            if old != value:
+                updates[name] = value
+                warnings.append(f"anti-flicker: {name} {old} -> {value}")
+
+        if plan.num_inference_steps is not None:
+            set_control("num_inference_steps", 4)
+        if plan.flow_shift is not None:
+            set_control("flow_shift", max(4.5, min(6.5, float(plan.flow_shift))))
+        if plan.text_embed_scale is not None:
+            set_control("text_embed_scale", max(0.92, min(1.08, float(plan.text_embed_scale))))
+        if plan.prompt_schedule:
+            set_control("prompt_blend_mode", "blend")
+            if "cosine" in (caps.get("supports_blend_curves") or ()):
+                set_control("prompt_blend_curve", "cosine")
+            set_control("prompt_base_weight", max(0.65, plan.prompt_base_weight or 0.0))
+            if len(plan.prompt_schedule) > 2:
+                # Preserve both endpoint prompts without leaving the middle steps uncovered.
+                first, last = plan.prompt_schedule[0], plan.prompt_schedule[-1]
+                split = (float(first["end"]) + float(last["start"])) / 2
+                updates["prompt_schedule"] = [dict(first, end=split), dict(last, start=split)]
+                warnings.append("anti-flicker: reduced prompt schedule to two segments")
+        return plan.model_copy(update=updates) if updates else plan
 
     def _no_improve_streak(self, history: list[dict[str, Any]]) -> int:
         if len(history) < 2:
@@ -732,7 +781,7 @@ class LLMDirectorStrategyPolicy:
             "experience_hints": experience_hints or {},
         }
         messages = [
-            {"role": "system", "content": LLM_STRATEGY_SYSTEM_PROMPT},
+            {"role": "system", "content": self._system_prompt(provider)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
         llm_usage: dict[str, int] = {}
@@ -878,7 +927,7 @@ class LLMDirectorStrategyPolicy:
             "experience_hints": experience_hints or {},
         }
         messages = [
-            {"role": "system", "content": LLM_STRATEGY_SYSTEM_PROMPT},
+            {"role": "system", "content": self._system_prompt(provider)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
         llm_usage: dict[str, int] = {}
@@ -893,8 +942,28 @@ class LLMDirectorStrategyPolicy:
             candidate, warnings = self._apply_llm_output(
                 base_plan, parsed, provider=provider, capabilities=caps
             )
+            prev_spike = (diagnosis.metrics or {}).get("max_luma_spike")
+            if (
+                self._turbo_enabled(provider)
+                and prev_spike is not None
+                and float(prev_spike) > 6.0
+                and (candidate.prompt_schedule or (candidate.text_embed_scale or 1.0) > 1.0)
+            ):
+                candidate = candidate.model_copy(
+                    update={
+                        "prompt_schedule": [],
+                        "text_embed_scale": min(1.0, candidate.text_embed_scale) if candidate.text_embed_scale is not None else None,
+                    }
+                )
+                warnings.append(
+                    f"cleared prompt_schedule after luma_spike={float(prev_spike):.2f} > 6.0 (anti-flicker retake guard)"
+                )
             sig = strategy_signature(candidate)
             keep_seed = bool(parsed.get("keep_seed", False))
+            # Repeating the same noise after motion artifacts can reproduce the same bad frames.
+            if self._turbo_enabled(provider) and keep_seed and diagnosis.primary_cause == "physics":
+                keep_seed = False
+                warnings.append("advanced seed after physics failure")
             chosen_seed = last_seed if keep_seed else next_seed
             if sig in tried_signatures and chosen_seed == last_seed:
                 raise ValueError(f"duplicate strategy signature {sig} with identical seed {chosen_seed}")

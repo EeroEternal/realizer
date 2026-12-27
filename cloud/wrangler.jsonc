@@ -2,11 +2,16 @@
   "name": "realizer-cloud",
   "main": "worker.mjs",
   "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "keep_vars": true,
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "realizer.cloud", "custom_domain": true }],
-  "assets": {"directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "/s/*"]},
-  "vars": {"SHOWCASE_BASE_URL": "https://realizer-media-store-1254422121.cos.ap-guangzhou.myqcloud.com/showcase"},
+  "assets": {"directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "/s/*", "/studio/*"]},
+  "vars": {
+    "SHOWCASE_BASE_URL": "https://realizer-media-store-1254422121.cos.ap-guangzhou.myqcloud.com/showcase",
+    "GEMINI_MODEL": "gemini-4-neon"
+  },
   "r2_buckets": [{"binding":"FILMS","bucket_name":"realizer-private-films"}],
   "observability": {"enabled": false}
 }

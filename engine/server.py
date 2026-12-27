@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -469,7 +470,7 @@ def _mux_video_audio(video_frames: np.ndarray, audio: np.ndarray | None, fps: in
                 aud = aud.T
             sf.write(str(aud_wav), aud, 32000)
             cmd += ["-i", str(aud_wav), "-c:a", "aac", "-ar", "32000", "-ac", "2", "-shortest"]
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "20", "-pix_fmt", "yuv420p", str(out_mp4)]
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "20", "-g", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4)]
         subprocess.run(
             cmd,
             input=np.ascontiguousarray(video_frames).tobytes(),
@@ -487,6 +488,8 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
         msg = obj[0]
         if msg == "STOP":
             break
+        if msg == "PING":
+            continue
         cmd = msg[0]
         if cmd == "VAE":
             shape, dtype_str = msg[1]
@@ -555,7 +558,7 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
 
 
 def main() -> None:
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=30))
+    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(days=14))
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     device = torch.device(f"cuda:{rank}")
@@ -610,6 +613,9 @@ def main() -> None:
         scheduler=pipe.scheduler.__class__.from_config(pipe.scheduler.config, shift=default_shift),
     )
 
+    # ModularPipeline dispatches only inputs declared by its blocks. Undeclared
+    # kwargs produce a warning and are ignored, even when the call succeeds.
+    pipe_inputs = set(pipe.blocks.input_names)
     model_name = Path(MODEL_ROOT).name
     lora_name = Path(LORA_PATH).name if LORA_PATH else "none"
     # Advertise accurate step range for the loaded LoRA (4-step Turbo vs 8-step vs base)
@@ -623,8 +629,30 @@ def main() -> None:
     server_kv_cache: OrderedDict[tuple[str, str, str], dict[int, dict[str, torch.Tensor]]] = OrderedDict()
     kv_cache_max_entries = 16
 
-    app = FastAPI(title="FastH3 Standalone Engine")
     infer_lock = asyncio.Lock()
+
+    async def _nccl_heartbeat() -> None:
+        while True:
+            await asyncio.sleep(300)
+            if world_size <= 1 or infer_lock.locked():
+                continue
+            async with infer_lock:
+                await asyncio.to_thread(dist.broadcast_object_list, ["PING"], 0)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        hb = asyncio.create_task(_nccl_heartbeat()) if world_size > 1 else None
+        try:
+            yield
+        finally:
+            if hb is not None:
+                hb.cancel()
+                try:
+                    await hb
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(title="FastH3 Standalone Engine", lifespan=_lifespan)
 
     @app.get("/health")
     async def health():
@@ -650,9 +678,9 @@ def main() -> None:
                 "max_reference_images": 9,
                 "max_reference_videos": 0,
                 "max_reference_audios": 0,
-                "supports_last_frame": True,
-                "supports_guidance_scale": True,
-                "supports_negative_prompt": True,
+                "supports_last_frame": "last_image" in pipe_inputs,
+                "supports_guidance_scale": "guidance_scale" in pipe_inputs,
+                "supports_negative_prompt": "negative_prompt" in pipe_inputs,
                 "supports_prompt_schedule": True,
                 "supports_text_embed_scale": True,
                 "supports_blend_curves": ["constant", "linear", "cosine"],
@@ -666,7 +694,7 @@ def main() -> None:
                 "param_ranges": {
                     "duration": [5, 14],
                     "num_inference_steps": [1, max_supported_steps],
-                    "guidance_scale": [1.0, 15.0],
+                    **({"guidance_scale": [1.0, 15.0]} if "guidance_scale" in pipe_inputs else {}),
                     "flow_shift": [1.0, 16.0],
                     "text_embed_scale": [0.1, 3.0],
                     "prompt_base_weight": [0.0, 2.0],
@@ -865,7 +893,6 @@ def main() -> None:
             )
             generator = torch.Generator(device="cpu").manual_seed(int(seed))
 
-            pipe_inputs = set(getattr(pipe, "input_names", []) or [])
             kwargs: dict[str, Any] = {
                 "prompt": prompt,
                 "height": int(height),
@@ -879,16 +906,16 @@ def main() -> None:
             applied_neg = False
             if image is not None:
                 kwargs["image"] = image
-            if last_image is not None and (not pipe_inputs or "last_image" in pipe_inputs):
+            if last_image is not None and "last_image" in pipe_inputs:
                 kwargs["last_image"] = last_image
             if ref_pil_images:
                 from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
 
                 kwargs["references"] = [MiniMaxH3ImageReference(image=im) for im in ref_pil_images]
-            if eff_cfg is not None and (not pipe_inputs or "guidance_scale" in pipe_inputs):
+            if eff_cfg is not None and "guidance_scale" in pipe_inputs:
                 kwargs["guidance_scale"] = float(eff_cfg)
                 applied_cfg = float(eff_cfg)
-            if eff_neg and (not pipe_inputs or "negative_prompt" in pipe_inputs):
+            if eff_neg and "negative_prompt" in pipe_inputs:
                 kwargs["negative_prompt"] = str(eff_neg)
                 applied_neg = True
 

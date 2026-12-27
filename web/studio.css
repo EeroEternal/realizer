@@ -257,12 +257,38 @@ summary:focus-visible,
   margin-top: 16px;
 }
 
-.list-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
-  align-items: start;
-  gap: 24px;
+.project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
+
+.project-dialog {
+  width: min(560px, 92vw);
+  max-height: 90dvh;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: #14171c;
+  color: inherit;
+}
+
+.project-dialog::backdrop, #cloud-modal::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.project-dialog .new-project-panel {
+  position: static;
+  margin: 0;
+  padding: 24px;
+}
+
+.project-dialog h2 { padding-right: 76px; }
+.project-dialog .field { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.project-dialog .script-textarea { min-height: 120px; height: min(30dvh, 260px); }
+.project-dialog .form-status:empty { display: none; }
+.project-dialog-close { position: absolute; top: 16px; right: 16px; }
+body:has(dialog[open]) { overflow: hidden; }
 
 .projects-section {
   min-width: 0;
@@ -1342,7 +1368,6 @@ select.text-input:disabled {
 }
 
 @media (max-width: 1050px) {
-  .list-layout,
   .workspace-layout {
     grid-template-columns: 1fr;
   }
@@ -1497,22 +1522,6 @@ select.text-input:disabled {
   margin-bottom: 0;
 }
 
-.project-list-aside {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 0;
-}
-
-.project-list-aside > .new-project-panel {
-  position: static;
-  margin-top: 0;
-}
-
-.project-list-aside > .import-panel {
-  margin-top: 0;
-}
-
 .button--danger {
   border-color: #6b2b2d;
   color: #ffb0b3;
@@ -1609,4 +1618,48 @@ select.text-input:disabled {
   display: grid;
   gap: 0.9rem;
   margin-top: 0.9rem;
+}
+
+/* The player spans both editor columns. Keep the normal workspace below it. */
+.studio-workspace:has(.workspace-playback #master-player) {
+  .studio-tabs { margin-bottom: 10px; }
+  .workspace-header {
+    padding: 0;
+    margin-bottom: 12px;
+    gap: 10px;
+  }
+  .workspace-heading > :is(.eyebrow, .workspace-description, .workspace-meta),
+  .workspace-action-status:empty {
+    display: none;
+  }
+  .workspace-title-row h2 { font-size: clamp(17px, 2vw, 22px); margin: 0; }
+  .workspace-actions { flex-wrap: nowrap; gap: 6px; }
+  .workspace-actions .button { white-space: nowrap; padding: 5px 10px; min-height: 34px; }
+  .back-link { margin-bottom: 4px; }
+  .job-status:not(.is-active, .is-error) { padding: 8px 12px; margin: 0 0 12px; }
+}
+
+.workspace-playback .master-output {
+  width: min(100%, max(480px, (100dvh - 250px) * 16 / 9));
+  margin: 0 auto 18px;
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+.workspace-playback #master-output-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.workspace-playback .master-player {
+  margin-top: 0;
+  background: #000;
+  object-fit: contain;
+}
+.workspace-playback .form-actions { margin-top: 10px; align-items: center; }
+.workspace-playback .technical-details { margin-top: 8px; }
+
+@media (max-width: 640px) {
+  .studio-workspace > .studio-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+  }
+  .studio-tabs .tab { padding-inline: 2px; }
 }

@@ -1,8 +1,47 @@
 """Standalone Blender 4 worker, run via blender -b -P or a Python with bpy."""
 
 import json
+import math
 import sys
 from pathlib import Path
+
+
+def trajectory(spec, frames):
+    """Bake smooth camera motion with a fixed target, or track a parallel subject."""
+    path = spec.get("path", "manual")
+    start, target = spec["start"], spec["target"]
+    if path == "manual":
+        return [(1, start, target), (frames, spec["end"], target)]
+    dx, dy, dz = (a - b for a, b in zip(start, target))
+    radius = math.hypot(dx, dy)
+    if radius < 1e-4:
+        raise ValueError("place the camera off the vertical target axis")
+    keys = []
+    for frame in range(1, frames + 1):
+        t = (frame - 1) / (frames - 1)
+        t = t*t*(3 - 2*t)
+        travel = spec.get("travel_m", 1.2) * t
+        pos, aim = list(start), list(target)
+        if path == "orbit":
+            a = math.radians(spec.get("arc_deg", 35)) * t
+            pos[0] = target[0] + dx*math.cos(a) - dy*math.sin(a)
+            pos[1] = target[1] + dy*math.cos(a) + dx*math.sin(a)
+        elif path == "track":
+            for i, shift in enumerate((-dy, dx)):
+                pos[i] += travel * shift/radius
+                aim[i] += travel * shift/radius
+        elif path == "crane":
+            pos[2] += travel
+        elif path in ("push", "pull"):
+            distance = math.hypot(radius, dz)
+            if path == "push" and travel >= distance:
+                raise ValueError("push would cross the camera target")
+            scale = travel / distance * (-1 if path == "push" else 1)
+            pos = [a + (a-b)*scale for a, b in zip(start, target)]
+        elif path != "locked":
+            raise ValueError("unsupported camera path")
+        keys.append((frame, pos, aim))
+    return keys
 
 
 def render(job):
@@ -26,10 +65,14 @@ def render(job):
     cam = scene.camera = bpy.context.object
     spec = job["camera"]
     cam.data.lens = spec["lens_mm"]
-    for frame, pos in [(1, spec["start"]), (scene.frame_end, spec["end"])]:
+    keys = trajectory(spec, scene.frame_end)
+    for frame, pos, _ in keys:
         cam.location = pos
         cam.keyframe_insert("location", frame=frame)
     bpy.ops.object.empty_add(location=spec["target"])
+    for frame, _, aim in keys:
+        bpy.context.object.location = aim
+        bpy.context.object.keyframe_insert("location", frame=frame)
     constraint = cam.constraints.new("TRACK_TO")
     constraint.target = bpy.context.object
     constraint.track_axis = "TRACK_NEGATIVE_Z"
@@ -50,6 +93,7 @@ def render(job):
             root.location = pos
             root.keyframe_insert("location", frame=frame)
     out = Path(job["out"])
+    (out / "trajectory.json").write_text(json.dumps(keys))
     scene.frame_set(1)
     bpy.ops.wm.save_as_mainfile(filepath=str(out / "stage.blend"))
     for frame, label in [(1, "start"), (scene.frame_end // 2, "middle"), (scene.frame_end, "end")]:

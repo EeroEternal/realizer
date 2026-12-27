@@ -36,6 +36,7 @@ View = Literal["front", "screen_left", "screen_right"]
 
 
 class ActorProfile(Spec):
+    identity_model: Asset | None = None
     appearance: str = Field(min_length=1)
     costume: str = ""
     views: dict[View, Asset] = Field(min_length=1)
@@ -47,6 +48,7 @@ class VisualReference(Spec):
 
 
 class Actor(Spec):
+    identity_model: Asset | None = None
     costume_reference: VisualReference | None = None
     appearance: str = Field(min_length=1)
     costume: str = ""
@@ -72,6 +74,7 @@ class Actor(Spec):
             raise ValueError(f"missing profile view {first}")
         portraits = [views.pop(first), *views.values()]
         return {
+            "identity_model": profile.identity_model,
             "appearance": profile.appearance,
             "costume": profile.costume,
             "portraits": portraits,
@@ -106,6 +109,9 @@ class Blocking(Spec):
 
 
 class Camera(Spec):
+    path: Literal["manual", "locked", "push", "pull", "track", "orbit", "crane"] = "manual"
+    travel_m: float = Field(default=1.2, gt=0, le=50)
+    arc_deg: float = Field(default=35, ge=-175, le=175)
     lens_mm: float = Field(default=50, ge=8, le=300)
     start: Point = (0, -6, 1.6)
     end: Point = (0, -4, 1.6)
@@ -122,6 +128,7 @@ class Track(Spec):
 
 
 class ColorGrade(Spec):
+    scene_match: float = Field(default=0, ge=0, le=1)
     contrast: float = Field(default=1, ge=0.5, le=1.5)
     saturation: float = Field(default=1, ge=0, le=2)
     gamma: float = Field(default=1, ge=0.5, le=2)
@@ -201,6 +208,7 @@ class Speech(Delivery):
 class Sound(Spec):
     profiles: dict[Text, ProfileId] = Field(default_factory=dict)
     animate_lips: bool = False
+    auto_align: bool = False
     voices: dict[Text, Annotated[int, Field(ge=0, le=173)]] = Field(default_factory=dict)
     music: Literal["off", "warm", "mystery", "bright"] = "off"
     music_db: float = Field(default=-16, ge=-45, le=0)
@@ -224,6 +232,7 @@ class Shot(Spec):
     max_luma_jump: float | None = Field(default=None, ge=0, le=255)
     max_warp_error: float | None = Field(default=None, ge=0.5, le=100.0)
     check_color_continuity: bool = False
+    min_local_identity: float | None = Field(default=None, ge=0, le=100)
     min_identity: float | None = Field(default=None, ge=0, le=100)
     prompt: str = Field(min_length=1)
     cast: dict[str, Blocking] = Field(default_factory=dict)

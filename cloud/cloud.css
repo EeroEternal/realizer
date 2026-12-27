@@ -43,3 +43,27 @@ html[data-cloud] #dialogBody details p{font-size:12px;white-space:pre-line}
   html[data-cloud] .transport.boards{gap:6px}
   html[data-cloud] #fields small{overflow-wrap:anywhere}
 }
+
+html[data-cloud] .site-header .header-nav {
+  position: static;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+html[data-cloud] .header-nav .button { height: auto; padding: 6px 16px; }
+#cloud-modal.cloud-settings { width: min(92vw, 520px) !important; }
+#cloud-modal h2 { font-size: 18px; }
+.cloud-links, .cloud-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.cloud-links { padding-block: 6px 20px; margin-bottom: 18px; border-bottom: 1px solid #2c3440; }
+.cloud-options label { display: grid; min-width: 0; gap: 6px; font-size: 13px; color: #c8d0d9; }
+.cloud-options .text-input { min-width: 0; width: 100%; }
+.cloud-key, .cloud-save { grid-column: 1 / -1; }
+.cloud-save { display: flex; gap: 12px; justify-content: flex-end; }
+@media (max-width: 480px) {
+  .cloud-links, .cloud-options { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #cloud-modal h2 { font-size: 15px; }
+}

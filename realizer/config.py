@@ -52,6 +52,7 @@ class Settings(BaseModel):
 
     # --- H3 realizer -------------------------------------------------------
     h3_provider: str = Field(default="minimax", description="minimax | sand | omni | mock")
+    film_backends: tuple[str, ...] = ()
     h3_api_key: str = ""
     h3_base_url: str = "https://api.minimax.cn/v2"
     h3_model: str = "MiniMax-H3"

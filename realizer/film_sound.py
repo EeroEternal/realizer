@@ -295,7 +295,7 @@ def soundtrack(project, picks, folder, temp=None):
                 raise ValueError(f"第 {number} 镜台词过长，请缩短台词或提前起点")
             start = line.start
             timing = {"status": "manual"}
-            if line.align:
+            if line.align or sound.auto_align:
                 if len(shot.cast) != 1:
                     timing = {"status": "inconclusive", "reason": "multiple actors"}
                 elif find_spec("mediapipe") is None:

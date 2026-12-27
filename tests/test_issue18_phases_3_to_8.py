@@ -867,6 +867,9 @@ def test_phase8_ablation_runner_36_clip_matrix_dry_run_and_mock_execution(tmp_pa
         )
     )
     assert live_rep["matrix_size"] == 3
+    for row in live_rep["runs"]:
+        checkpoint = tmp_path / "ablation_live" / "clips" / row["run_id"] / "result.json"
+        assert json.loads(checkpoint.read_text()) == row
     assert set(live_rep["summary"]["group_stats"].keys()) == {
         "A_default",
         "B_fixed_rule",
@@ -1020,3 +1023,181 @@ def test_phase8_release_gate_flags_luma_spike_flicker_regression():
     assert gate["no_luma_spike_regression"] is False
     assert gate["no_flicker_regression"] is False
     assert gate["recommendation"] == "keep_experimental"
+
+
+def test_phase8_flicker_safe_turbo_guardrails_clamp_and_retake_clear():
+    """Verify v2 anti-flicker Turbo guardrails clamp over-stepping/high flow_shift and clear schedule on flicker retake."""
+    base_plan = ShotPlan(
+        prompt="lighthouse beam sweeping over dark storm sea",
+        mode="i2v",
+        duration=5,
+        first_frame="/tmp/anchor.png",
+    )
+    settings = Settings(omni_steps=4, omni_flow_shift=6.0)
+
+    # 1. Aggressive LLM output (8 steps, shift=9.5, replace mode, base_weight=0.35, 3 segments)
+    async def aggressive_llm(_messages: list[dict]) -> str:
+        return json.dumps(
+            {
+                "diffusion": {
+                    "num_inference_steps": 8,
+                    "flow_shift": 9.5,
+                    "text_embed_scale": 1.25,
+                    "prompt_blend_mode": "replace",
+                    "prompt_blend_curve": "constant",
+                    "prompt_base_weight": 0.35,
+                    "prompt_schedule": [
+                        {"start": 0.0, "end": 0.33, "weight": 1.0, "prompt": "seg 1"},
+                        {"start": 0.33, "end": 0.66, "weight": 1.0, "prompt": "seg 2"},
+                        {"start": 0.66, "end": 1.0, "weight": 1.0, "prompt": "seg 3"},
+                    ],
+                },
+                "keep_seed": False,
+                "expected_improvement": "test aggressive params",
+                "stop_conditions": ["budget_exhausted"],
+                "preserve_constraints": ["keep lighthouse"],
+                "rationale": "testing guardrail clamping",
+            }
+        )
+
+    policy = LLMDirectorStrategyPolicy(settings, llm_fn=aggressive_llm, flicker_safe_turbo=True)
+    prop = asyncio.run(
+        policy.plan_initial(
+            base_plan=base_plan,
+            shot_ir=None,
+            provider="omni",
+            seed=101,
+            budget=BudgetGuard(),
+        )
+    )
+    assert prop.fallback_triggered is False
+    assert prop.policy_version == "group_c_llm_v2_antiflicker"
+    assert prop.plan.num_inference_steps == 4
+    assert prop.plan.flow_shift == pytest.approx(6.5)
+    assert prop.plan.text_embed_scale == pytest.approx(1.08)
+    assert prop.plan.prompt_blend_mode == "blend"
+    assert prop.plan.prompt_blend_curve == "cosine"
+    assert prop.plan.prompt_base_weight >= 0.65
+    assert len(prop.plan.prompt_schedule) == 2
+    assert prop.plan.prompt_schedule[0]["end"] == prop.plan.prompt_schedule[1]["start"]
+    assert any("anti-flicker" in w or "Turbo LoRA guard" in w for w in prop.warnings)
+
+    # 2. Retake after severe luma_spike (> 6.0): must clear prompt_schedule and cap text_embed_scale <= 1.0
+    flicker_diag = FailureDiagnosis(
+        shot_index=1,
+        take_name="take-01",
+        passed=False,
+        primary_cause="lighting",
+        causes=["lighting"],
+        metrics={"score": 90.0, "max_luma_spike": 18.4, "warp_error": 5.2},
+    )
+    retake = asyncio.run(
+        policy.plan_retake(
+            base_plan=base_plan,
+            last_plan=prop.plan,
+            last_seed=101,
+            next_seed=102,
+            diagnosis=flicker_diag,
+            history=[{"attempt": 1, "score": 90.0, "signature": strategy_signature(prop.plan)}],
+            provider="omni",
+            budget=BudgetGuard(max_retakes=2),
+        )
+    )
+    assert retake.fallback_triggered is False
+    assert retake.plan.prompt_schedule == []
+    assert retake.plan.text_embed_scale <= 1.0
+    assert retake.plan.num_inference_steps == 4
+    assert any("cleared prompt_schedule" in w for w in retake.warnings)
+
+
+@pytest.mark.parametrize("steps,enabled,guarded", [(4, True, True), (8, True, False), (4, False, False)])
+def test_turbo_retake_scope_and_motion_seed(steps, enabled, guarded):
+    async def propose(messages):
+        assert ("Anti-flicker" in messages[0]["content"]) == guarded
+        return json.dumps({
+            "keep_seed": True,
+            "diffusion": {
+                "num_inference_steps": 2,
+                "flow_shift": 7.0,
+                "text_embed_scale": 1.2,
+                "prompt_schedule": [{"start": 0, "end": 1, "prompt": "rain"}],
+            },
+        })
+
+    policy = LLMDirectorStrategyPolicy(Settings(omni_steps=steps), llm_fn=propose, flicker_safe_turbo=enabled)
+    base = ShotPlan(mode="t2v", duration=5, prompt="rainy station")
+    for cause, spike in [("physics", 2.0), ("lighting", 9.0)]:
+        diagnosis = FailureDiagnosis(
+            shot_index=1, take_name="take-01", passed=False, primary_cause=cause,
+            causes=[cause], metrics={"max_luma_spike": spike},
+        )
+        proposal = asyncio.run(policy.plan_retake(
+            base_plan=base, last_plan=base, last_seed=101, next_seed=102,
+            diagnosis=diagnosis, history=[{"attempt": 1, "score": 70, "signature": strategy_signature(base)}],
+            provider="omni", budget=BudgetGuard(max_retakes=1),
+        ))
+        assert not proposal.fallback_triggered
+        assert proposal.seed == (102 if guarded and cause == "physics" else 101)
+        assert proposal.plan.num_inference_steps == (4 if guarded else 2)
+        assert bool(proposal.plan.prompt_schedule) == (not guarded or cause == "physics")
+        if guarded and cause == "physics":
+            assert proposal.plan.prompt_blend_mode == "blend"
+            assert proposal.plan.prompt_blend_curve == "cosine"
+
+
+def test_release_gate_requires_complete_metrics_and_per_shot_budget():
+    from realizer.experiments.ablation_runner import summarize_paired_results
+
+    runs = [
+        dict(scene_id="station_turn", seed=seed, group=group, approved=group.startswith("C"),
+             final_score=95, final_warp_error=2, final_luma_spike=2,
+             total_gpu_seconds=50, total_llm_cost_usd=0.01)
+        for seed in (101, 202) for group in ("B_fixed_rule", "C_llm_autonomous")
+    ]
+
+    def recommendation(rows):
+        return summarize_paired_results(rows)["release_gate"]["recommendation"]
+
+    assert recommendation(runs) == "ready_for_holdout_validation"
+    assert recommendation(runs[1:]) == "keep_experimental"
+    for change in ({"final_luma_spike": None}, {"final_warp_error": None},
+                   {"total_gpu_seconds": 200}, {"total_llm_cost_usd": 0.06}):
+        assert recommendation([*runs[:-1], {**runs[-1], **change}]) == "keep_experimental"
+
+
+@pytest.mark.parametrize("route", ["fl2v", "ref2va"])
+def test_live_ablation_requires_route_assets(tmp_path, route):
+    with pytest.raises(ValueError, match="requires anchor images"):
+        asyncio.run(run_ablation_suite(tmp_path, route=route, anchors_dir=tmp_path))
+
+
+def test_gemini_review_hides_groups_and_checks_both_orders(tmp_path):
+    from realizer.experiments.blind_review import review
+
+    rows = []
+    for group in ("B_fixed_rule", "C_llm_autonomous"):
+        path = tmp_path / f"{group}.mp4"
+        path.write_bytes(group[0].encode())
+        rows.append(dict(group=group, scene_id="station_turn", seed=101, attempts=[{"clip_path": str(path)}]))
+    report = tmp_path / "ablation_report.json"
+    report.write_text(json.dumps({"runs": rows}))
+    orders = []
+
+    def judge(request):
+        import base64
+
+        assert b"B_fixed_rule" not in request.content and b"C_llm_autonomous" not in request.content
+        parts = json.loads(request.content)["contents"][0]["parts"]
+        order = b"".join(base64.b64decode(p["inlineData"]["data"]) for p in parts if "inlineData" in p)
+        orders.append(order)
+        vote = json.dumps({"winner": "1", "reason": "first position bias"})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": vote}]}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(judge)) as client:
+        result = review(report, client, "test")
+        assert sorted(orders) == [b"BC", b"CB"]
+        assert result["counts"] == {"inconsistent": 1}
+        report.write_text(json.dumps({"runs": rows[:1]}))
+        with pytest.raises(ValueError, match="paired"):
+            review(report, client, "test")
+        assert len(orders) == 2

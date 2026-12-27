@@ -243,17 +243,52 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
     }
 
 
+def export_aligned(video: Path, dialogue: Path, output: Path, report: dict) -> dict:
+    """Mux a separate dialogue stem only when the measured offset is unambiguous."""
+    timing = report["lip_timing"]
+    if timing["status"] not in ("near_zero", "check_offset"):
+        raise ValueError("cannot reliably align this dialogue; no output written")
+    lag = timing["audio_lag_ms"] if timing["status"] == "check_offset" else 0
+    shift = f"atrim=start={lag / 1000:.6f},asetpts=PTS-STARTPTS" if lag > 0 else (
+        f"asetpts=PTS-STARTPTS,adelay={-lag}:all=1"
+    )
+    length = report["frames"] / report["fps"]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ffmpeg_path(), "-nostdin", "-v", "error", "-n", "-i", str(video),
+           "-i", str(dialogue), "-map", "0:v:0", "-map", "1:a:0",
+           "-af", shift + ",apad", "-t", str(length), "-c:v", "copy",
+           "-c:a", "pcm_s16le" if output.suffix.lower() == ".mkv" else "aac", str(output)]
+    result = subprocess.run(cmd, capture_output=True, check=False)
+    if result.returncode:
+        raise MediaError(result.stderr.decode(errors="replace")[-500:])
+    return {"file": str(output), "dialogue_shift_ms": -lag}
+
+
 def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("video", type=Path)
     cli.add_argument("--model", type=Path, required=True)
     cli.add_argument("--dialogue", type=Path, help="isolated dialogue aligned to the shot start")
     cli.add_argument("--out", type=Path, required=True)
+    cli.add_argument("--aligned", type=Path, help="new video with only the aligned dialogue track")
+    cli.add_argument("--transcript", help="exact English words for local phoneme-guided lip adjustment")
     args = cli.parse_args()
+    if args.transcript and not args.aligned:
+        cli.error("--transcript requires --aligned")
+    if args.aligned and (not args.dialogue or args.aligned.resolve() == args.out.resolve()):
+        cli.error("--aligned requires --dialogue and a separate output file")
     if args.out.exists():
         cli.error("output already exists")
     try:
-        result = analyze(args.video, args.model, args.dialogue)
+        result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript))
+        if args.transcript:
+            from .film_visemes import render_visemes
+
+            result["aligned"] = render_visemes(
+                args.video, args.dialogue, args.transcript, args.aligned, result
+            )
+        elif args.aligned:
+            result["aligned"] = export_aligned(args.video, args.dialogue, args.aligned, result)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("x", encoding="utf8") as dest:
             json.dump(result, dest, indent=2, allow_nan=False)

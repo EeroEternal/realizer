@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Realizer · 视频</title>
+  <link rel="preconnect" href="https://realizer-media-store-1254422121.cos.ap-guangzhou.myqcloud.com">
+  <link rel="preload" href="/api/showcase" as="fetch" crossorigin>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/gallery.css?v=7">
+  <script src="/continuity.js?v=6" defer></script>
+  <script src="/cinema.js?v=4" defer></script>
+  <script src="/gallery.js?v=16" defer></script>
+</head>
+<body>
+  <header>
+    <img src="/logo.svg" alt="" width="32" height="32">Realizer
+    <button class="accent" id="create"><span aria-hidden="true">＋</span> 创建视频</button>
+    <button id="settings" aria-label="设置" title="设置">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+        <path d="M10 2h4l.7 2.6 2 .9 2.4-1.1 2 3.5-1.9 1.9v4.4l1.9 1.9-2 3.5-2.4-1.1-2 .9L14 22h-4l-.7-2.6-2-.9-2.4 1.1-2-3.5 1.9-1.9V9.8L2.9 7.9l2-3.5 2.4 1.1 2-.9Z"/><circle cx="12" cy="12" r="3.6"/>
+      </svg>
+    </button>
+  </header>
+  <main>
+    <section id="hero" hidden>
+      <img id="cover" alt="" fetchpriority="high">
+      <div id="intro">
+        <small id="meta"></small>
+        <h1></h1>
+        <button id="play"><i></i>立即播放</button>
+      </div>
+      <div id="switch">
+        <span id="count"></span>
+        <button id="prev" aria-label="上一部">‹</button>
+        <button id="next" aria-label="下一部">›</button>
+      </div>
+    </section>
+    <section id="mine" hidden>
+      <h2>我的创作</h2>
+      <p id="notice" role="status"></p>
+      <div class="grid" id="tasks"></div>
+    </section>
+    <h2>全部视频 <small id="total"></small></h2>
+    <p id="loading" role="status">正在加载视频…</p>
+    <div class="grid" id="films"></div>
+  </main>
+  <dialog id="panel" aria-labelledby="heading">
+    <form method="dialog">
+      <button class="close" type="button" aria-label="关闭">×</button>
+      <h2 id="heading"></h2>
+      <fieldset id="options">
+        <div id="presets" aria-label="随机示例">
+          <div class="preset-head">
+            <span>AI 随机灵感（每次生成新创意）</span>
+            <button type="button" id="randomSample">随机来一个 🎲</button>
+          </div>
+          <div class="preset-list" id="presetList"></div>
+          <p id="sampleTip" role="status"></p>
+          <button type="button" id="openGuide" class="guide-link">📖 查看 4 种创作玩法指南（含示例与彩蛋）→</button>
+        </div>
+        <label>画面描述<textarea id="prompt" required maxlength="7000" rows="4" placeholder="清晨的北京胡同，镜头跟随一辆自行车穿过树影，暖色电影质感…" autofocus></textarea></label>
+        <div class="row">
+          <label>时长<select id="duration"></select></label>
+          <label>画幅<select id="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label>
+          <label>清晰度<select id="resolution"><option>768P</option><option>480P</option></select></label>
+        </div>
+        <details id="planner">
+          <summary>AI 导演 <span id="storyTitle"></span></summary>
+          <p>以画面描述为故事，调用一次 MiniMax M3.1 Flash 编写分镜，按账户计费。选择一镜可编辑和单独生成。</p>
+          <div class="row">
+            <select id="shotCount" aria-label="分镜数"><option value="3">3 镜</option><option value="4">4 镜</option><option value="6">6 镜</option></select>
+            <button type="button" id="write">生成分镜</button>
+          </div>
+          <div id="story"></div>
+          <button type="button" id="exportPlan">下载 Blender 预演计划</button>
+          <p>下载 Realizer 项目 JSON，在本机用 Blender 预演。未分镜时导出当前镜头。</p>
+        </details>
+        <details id="shot">
+          <summary>镜头与参考 · 自定义人物 <span id="selection">可选</span></summary>
+          <div class="row">
+            <label>运镜<select id="movement">
+              <option value="">自动</option><option value="locked">固定机位</option>
+              <option value="push">缓慢推进</option><option value="pull">后拉揭景</option>
+              <option value="track">侧向跟拍</option><option value="orbit">弧形环绕</option>
+              <option value="crane">升起俯瞰</option>
+            </select></label>
+            <label>镜头<select id="lens">
+              <option value="">自动</option><option value="24">24mm 广角</option>
+              <option value="35">35mm 环境</option><option value="50">50mm 标准</option>
+              <option value="85">85mm 人像</option>
+            </select></label>
+          </div>
+          <label>图片用途<select id="mode">
+            <option value="references">人物与场景参考</option>
+            <option value="frames">指定首帧或尾帧</option>
+          </select></label>
+          <div class="row" id="pictures"></div>
+          <div id="identity" hidden>
+            <label>角色名<input id="actorName" maxlength="48" placeholder="例如，米勒上尉"></label>
+            <label>固定外貌与服装<input id="appearance" maxlength="240" placeholder="发型、制服、徽章等"></label>
+            <label>补充侧脸或全身照（最多两张）<input id="angles" type="file" multiple accept="image/jpeg,image/png"></label>
+            <p id="views"></p>
+          </div>
+          <section id="collection">
+            <button type="button" id="importActor">导入角色</button>
+            <input id="actorFile" type="file" accept=".json" hidden>
+            <button type="button" id="exportActor" hidden>导出角色</button>
+            <button type="button" id="browse">本机素材库</button>
+            <button type="button" id="saveAssets" hidden>保存参考图</button>
+          </section>
+          <p id="saved" role="status"></p>
+          <p>导入 web-actor.json 后，从本机素材库选择角色。也可直接使用 JPG 或 PNG 参考图。提交生成时，所选图片会发送到视频生成服务。运镜和焦距通过提示词引导。</p>
+          <button type="button" id="resetShot">清除镜头与参考</button>
+        </details>
+      </fieldset>
+      <details id="provider">
+        <summary>生成设置</summary>
+        <label>MiniMax API Key<input type="password" id="key" autocomplete="off" maxlength="4096" placeholder="仅在本页使用，刷新后清除"></label>
+        <div class="row">
+          <label>区域<select id="region"><option value="global">国际</option><option value="cn">中国大陆</option></select></label>
+          <label>模型<select id="model"><option value="MiniMax-H3-Highspeed">H3 快速版</option><option value="MiniMax-H3">H3 标准版</option><option value="auto">按镜头自动选</option></select></label>
+        </div>
+      </details>
+      <p id="route" hidden></p>
+      <p id="cost" hidden></p>
+      <a href="/studio" id="advanced">打开 Studio 进行多镜头编辑 →</a>
+      <p id="error" role="alert"></p>
+      <button class="accent" id="submit"></button>
+    </form>
+  </dialog>
+  <dialog id="player" aria-labelledby="title">
+    <button class="close" aria-label="关闭">×</button>
+    <h2 id="title"></h2>
+    <video controls playsinline></video>
+    <p id="description"></p>
+    <button id="quality" hidden>切换原画</button>
+    <button id="continue" class="accent">接拍下一镜</button>
+    <button id="fromHere">从当前画面接拍</button>
+    <button id="inspect" type="button">画面检查</button>
+    <p role="status" id="progress"></p>
+    <section id="samples" hidden>
+      <img alt="按时间排序的七帧画面">
+      <button id="review" type="button">AI 评审</button>
+      <div id="reviewResult" role="status"></div>
+    </section>
+    <a id="source" target="_blank" rel="noopener noreferrer">打开原视频 ↗</a>
+  </dialog>
+  <dialog id="library" aria-labelledby="libraryTitle">
+    <button class="close" aria-label="关闭">×</button>
+    <h2 id="libraryTitle">本机素材库</h2>
+    <p>仅保存在当前浏览器。清除网站数据会删除素材。选择素材会替换对应的参考图。</p>
+    <div id="entries"></div>
+    <p id="libraryStatus" role="status"></p>
+  </dialog>
+  <dialog id="guide" aria-labelledby="guideTitle">
+    <button class="close" aria-label="关闭">×</button>
+    <h2 id="guideTitle">4 种创作玩法指南</h2>
+    <p class="guide-intro">以短片《雨夜末班电车》为例，展示 Realizer 的 4 种创作方式与 AI 审片功能。点击「一键填入」可直接载入对应参数与提示词。</p>
+    <div class="guide-list">
+      <section class="guide-card">
+        <h3>方式 1：AI 导演多镜自动编剧（Gemini 4 Neon → 逐镜生成）</h3>
+        <p><strong>怎么用：</strong>在「创建视频」中将下面内容填入「画面描述」→ 展开<strong>「AI 导演」</strong>→ 选 <strong>4 镜</strong> → 点<strong>「生成分镜」</strong>（或在 <a href="/studio">/studio</a> 新建项目直接粘贴）。生成完 4 个分镜后，依次点击第 1～4 镜，直接点「生成视频」即可。</p>
+        <blockquote class="guide-prompt" id="gp1">深夜十一点半，细雨中的老城电车站。穿浅米色风衣、留齐肩短发的年轻女孩林夏，手里提着一盒热气腾腾的桂花糕，在雨幕中奔向即将关门的墨绿色复古电车。车厢里暖黄灯光摇曳，靠窗坐着戴圆框眼镜的老人正抱着一只橘猫打盹。林夏上车收起透明雨伞时，橘猫跳到过道蹭她的鞋尖，老人笑着递给她一张纸巾。电车鸣响清脆的铃声，缓缓驶入霓虹倒映的雨夜长街。</blockquote>
+        <div class="guide-actions">
+          <button type="button" class="guide-fill" data-guide="1">一键填入此示例</button>
+          <button type="button" class="guide-copy" data-copy="gp1">复制提示词</button>
+        </div>
+      </section>
+      <section class="guide-card">
+        <h3>方式 2：单镜纯文生视频（T2V + 镜头语言 + 原生声音）</h3>
+        <p><strong>怎么用：</strong>在「创建视频」填入下面提示词 → 时长选 <strong>5 秒</strong>、画幅 <strong>16:9</strong>、清晰度 <strong>768P</strong> → 展开<strong>「镜头与参考」</strong>→ 运镜选<strong>缓慢推进</strong>、镜头选 <strong>35mm 环境</strong> → 点<strong>「生成视频」</strong>。</p>
+        <blockquote class="guide-prompt" id="gp2">深夜下着细雨的老城街道，青石板路面映出暖黄路灯与红蓝霓虹倒影。穿浅米色长款风衣的二十岁短发女孩林夏，撑着透明长柄雨伞，左手提着牛皮纸点心盒，小跑穿过雨幕赶向街角停靠的墨绿色复古电车。水花在鞋边溅起，电车车厢透出温暖橘黄灯光，车顶雨滴滑落。电影胶片质感，浅景深，细密雨声与清脆的电车摇铃声清晰自然。</blockquote>
+        <div class="guide-actions">
+          <button type="button" class="guide-fill" data-guide="2">一键填入此示例</button>
+          <button type="button" class="guide-copy" data-copy="gp2">复制提示词</button>
+        </div>
+      </section>
+      <section class="guide-card">
+        <h3>方式 3：尾帧接拍下一镜（I2V 连续镜头）</h3>
+        <p><strong>怎么用：</strong>等上面方式 2 的视频生成完后，在<strong>「我的创作」</strong>里点开播放 → 点<strong>「接拍下一镜」</strong>（系统会自动截尾帧当首帧，画幅自动切为随图）→ 粘贴下面这段 → 运镜选<strong>侧向跟拍</strong>、镜头选 <strong>50mm 标准</strong> → 点<strong>「生成视频」</strong>。</p>
+        <blockquote class="guide-prompt" id="gp3">女孩林夏跨上电车踏板走进温暖的木质车厢，顺手收起透明雨伞抖落水珠。她抬头看向车厢深处，轻轻喘了口气露出放松的微笑，低声说：“还好赶上了。”车门缓缓合上，窗外雨丝划过玻璃，车厢内柔和的钨丝灯光照亮她被雨打湿的发梢，伴随轻微的车厢启动低鸣与雨打车窗声。</blockquote>
+        <p class="guide-note">提示：如果想从视频中间某帧接拍，暂停在那一帧后点<strong>「从当前画面接拍」</strong>即可。</p>
+        <div class="guide-actions">
+          <button type="button" class="guide-fill" data-guide="3">一键填入此示例</button>
+          <button type="button" class="guide-copy" data-copy="gp3">复制提示词</button>
+        </div>
+      </section>
+      <section class="guide-card">
+        <h3>方式 4：人物/场景参考图一致性生成（Ref2VA）</h3>
+        <p><strong>怎么用：</strong>展开<strong>「镜头与参考」</strong>→「图片用途」保持<strong>人物与场景参考</strong> → 上传一张<strong>人物照片</strong>（以及可选的一张<strong>场景图</strong>）→ 在出现的「角色名 / 固定外貌与服装」里填上人物特征（例如角色名：<code>林夏</code>，外貌：<code>齐肩黑色短发，浅米色风衣</code>）→ 运镜选<strong>固定机位</strong>、镜头选 <strong>85mm 人像</strong> → 填入下面提示词 → 点<strong>「生成视频」</strong>。</p>
+        <blockquote class="guide-prompt" id="gp4">暖黄灯光摇曳的复古电车靠窗座位，林夏坐在木质长椅上，轻轻打开腿上的牛皮纸盒，微弱热气升腾。一只胖乎乎的橘白短毛猫跳上邻座好奇地凑近嗅了嗅，林夏忍俊不禁，伸手轻抚猫头，低声温柔地说：“你也饿了吗？”窗外霓虹光斑随车流缓缓滑过她的侧脸，眼神清澈自然，伴随柔和的铁轨律动声与猫咪轻呼噜声。</blockquote>
+        <div class="guide-actions">
+          <button type="button" class="guide-fill" data-guide="4">一键填入此示例</button>
+          <button type="button" class="guide-copy" data-copy="gp4">复制提示词</button>
+        </div>
+      </section>
+      <section class="guide-card guide-bonus">
+        <h3>彩蛋：AI 审片（Gemini 4 Neon 视觉场记）</h3>
+        <p>任意视频生成完毕在<strong>「我的创作」</strong>中点开播放后，点击<strong>「画面检查」</strong>（浏览器自动抽取 7 帧等距拼图）→ 再点击<strong>「AI 评审」</strong>，即可由 Gemini 4 Neon 检查清晰度、角色服装与场景一致性，并给出中文补拍建议。</p>
+      </section>
+    </div>
+  </dialog>
+</body>
+</html>

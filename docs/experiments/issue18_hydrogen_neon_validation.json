@@ -1,0 +1,632 @@
+{
+  "director": "gemini-4-hydrogen",
+  "reviewer": "gemini-4-neon",
+  "engine": {
+    "hardware": "x86_64",
+    "provider": "omni",
+    "model": "MiniMax-H3",
+    "lora": "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+    "engine_version": "fast_h3_standalone",
+    "world_size": 4
+  },
+  "hardware": "4 x RTX 6000D",
+  "protocol": "Issue 18. 1 retake per shot. Video order reversed on second review. Times are server elapsed seconds, not aggregate device time.",
+  "limitations": [
+    "Recorded on FastH3 v2 before capability reporting fix. Pipeline ignores guidance_scale and negative_prompt.",
+    "Physics replay reuses the original first takes and director plans, replacing only three affected retakes.",
+    "Neon is an automated judge. No human scores are included."
+  ],
+  "main": {
+    "group_stats": {
+      "A_default": {
+        "runs": 12,
+        "first_take_pass_count": 5,
+        "first_take_pass_rate": 0.4167,
+        "final_pass_count": 6,
+        "final_pass_rate": 0.5,
+        "mean_first_take_score": 93.48,
+        "mean_final_score": 93.3,
+        "mean_warp_error": 3.867,
+        "mean_luma_spike": 7.751,
+        "mean_seam_psnr_db": 36.27,
+        "avg_retakes": 0.583,
+        "total_gpu_seconds": 978.577,
+        "gpu_seconds_per_approved": 163.096,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "B_fixed_rule": {
+        "runs": 12,
+        "first_take_pass_count": 4,
+        "first_take_pass_rate": 0.3333,
+        "final_pass_count": 5,
+        "final_pass_rate": 0.4167,
+        "mean_first_take_score": 94.04,
+        "mean_final_score": 93.42,
+        "mean_warp_error": 3.8,
+        "mean_luma_spike": 5.52,
+        "mean_seam_psnr_db": 36.27,
+        "avg_retakes": 0.667,
+        "total_gpu_seconds": 1044.219,
+        "gpu_seconds_per_approved": 208.844,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "C_llm_autonomous": {
+        "runs": 12,
+        "first_take_pass_count": 5,
+        "first_take_pass_rate": 0.4167,
+        "final_pass_count": 5,
+        "final_pass_rate": 0.4167,
+        "mean_first_take_score": 93.45,
+        "mean_final_score": 93.79,
+        "mean_warp_error": 4.15,
+        "mean_luma_spike": 6.32,
+        "mean_seam_psnr_db": 36.26,
+        "avg_retakes": 0.583,
+        "total_gpu_seconds": 973.748,
+        "gpu_seconds_per_approved": 194.75,
+        "total_llm_cost_usd": 0.401788,
+        "total_llm_prompt_tokens": 56319,
+        "total_llm_completion_tokens": 8774,
+        "total_llm_reasoning_tokens": 24365,
+        "total_llm_total_tokens": 89458,
+        "llm_direct_calls": 19,
+        "llm_fallback_calls": 0
+      }
+    },
+    "paired_c_vs_b": {
+      "c_wins": 7,
+      "b_wins": 4,
+      "ties": 1,
+      "pairs": 12
+    },
+    "paired_c_vs_a": {
+      "c_wins": 5,
+      "a_wins": 6,
+      "ties": 1,
+      "pairs": 12
+    },
+    "release_gate": {
+      "thresholds": {
+        "min_pass_score": 93.0,
+        "max_warp_error": 7.5,
+        "max_luma_spike": 6.0,
+        "min_seam_psnr_db": 28.0,
+        "max_action_onset_error_s": 0.5,
+        "max_crosstalk_ratio": 0.35,
+        "max_gpu_seconds_per_shot": 240.0,
+        "max_llm_cost_per_shot_usd": 0.1,
+        "min_pass_rate_gain_over_rule": 0.05,
+        "max_allowed_flicker_regression": 1.0
+      },
+      "c_beats_b_pass_rate": false,
+      "within_cost_ceiling": true,
+      "recommendation": "keep_experimental",
+      "complete_bc_pairs": true,
+      "warp_error_delta_vs_b": 0.35,
+      "luma_spike_delta_vs_b": 0.8,
+      "no_warp_error_regression": true,
+      "no_luma_spike_regression": true,
+      "no_flicker_regression": true
+    },
+    "model_review": {
+      "pairs": [
+        {
+          "scene": "station_turn",
+          "seed": 101,
+          "BC": "B",
+          "CB": "B",
+          "verdict": "B"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 202,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 303,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 404,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 101,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 202,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 303,
+          "BC": "tie",
+          "CB": "tie",
+          "verdict": "tie"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 404,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 101,
+          "BC": "B",
+          "CB": "B",
+          "verdict": "B"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 202,
+          "BC": "tie",
+          "CB": "C",
+          "verdict": "inconsistent"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 303,
+          "BC": "tie",
+          "CB": "C",
+          "verdict": "inconsistent"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 404,
+          "BC": "tie",
+          "CB": "tie",
+          "verdict": "tie"
+        }
+      ],
+      "counts": {
+        "B": 2,
+        "C": 6,
+        "tie": 2,
+        "inconsistent": 2
+      }
+    },
+    "clips": 58
+  },
+  "physics_replay": {
+    "group_stats": {
+      "A_default": {
+        "runs": 12,
+        "first_take_pass_count": 5,
+        "first_take_pass_rate": 0.4167,
+        "final_pass_count": 6,
+        "final_pass_rate": 0.5,
+        "mean_first_take_score": 93.48,
+        "mean_final_score": 93.3,
+        "mean_warp_error": 3.867,
+        "mean_luma_spike": 7.751,
+        "mean_seam_psnr_db": 36.27,
+        "avg_retakes": 0.583,
+        "total_gpu_seconds": 978.577,
+        "gpu_seconds_per_approved": 163.096,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "B_fixed_rule": {
+        "runs": 12,
+        "first_take_pass_count": 4,
+        "first_take_pass_rate": 0.3333,
+        "final_pass_count": 5,
+        "final_pass_rate": 0.4167,
+        "mean_first_take_score": 94.04,
+        "mean_final_score": 93.42,
+        "mean_warp_error": 3.8,
+        "mean_luma_spike": 5.52,
+        "mean_seam_psnr_db": 36.27,
+        "avg_retakes": 0.667,
+        "total_gpu_seconds": 1044.219,
+        "gpu_seconds_per_approved": 208.844,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "C_llm_autonomous": {
+        "runs": 12,
+        "first_take_pass_count": 5,
+        "first_take_pass_rate": 0.4167,
+        "final_pass_count": 6,
+        "final_pass_rate": 0.5,
+        "mean_first_take_score": 93.45,
+        "mean_final_score": 93.87,
+        "mean_warp_error": 4.066,
+        "mean_luma_spike": 6.337,
+        "mean_seam_psnr_db": 36.26,
+        "avg_retakes": 0.583,
+        "total_gpu_seconds": 975.428,
+        "gpu_seconds_per_approved": 162.571,
+        "total_llm_cost_usd": 0.401788,
+        "total_llm_prompt_tokens": 56319,
+        "total_llm_completion_tokens": 8774,
+        "total_llm_reasoning_tokens": 24365,
+        "total_llm_total_tokens": 89458,
+        "llm_direct_calls": 19,
+        "llm_fallback_calls": 0
+      }
+    },
+    "paired_c_vs_b": {
+      "c_wins": 7,
+      "b_wins": 4,
+      "ties": 1,
+      "pairs": 12
+    },
+    "paired_c_vs_a": {
+      "c_wins": 6,
+      "a_wins": 5,
+      "ties": 1,
+      "pairs": 12
+    },
+    "release_gate": {
+      "thresholds": {
+        "min_pass_score": 93.0,
+        "max_warp_error": 7.5,
+        "max_luma_spike": 6.0,
+        "min_seam_psnr_db": 28.0,
+        "max_action_onset_error_s": 0.5,
+        "max_crosstalk_ratio": 0.35,
+        "max_gpu_seconds_per_shot": 240.0,
+        "max_llm_cost_per_shot_usd": 0.1,
+        "min_pass_rate_gain_over_rule": 0.05,
+        "max_allowed_flicker_regression": 1.0
+      },
+      "c_beats_b_pass_rate": true,
+      "within_cost_ceiling": true,
+      "recommendation": "ready_for_holdout_validation",
+      "complete_bc_pairs": true,
+      "warp_error_delta_vs_b": 0.266,
+      "luma_spike_delta_vs_b": 0.817,
+      "no_warp_error_regression": true,
+      "no_luma_spike_regression": true,
+      "no_flicker_regression": true
+    },
+    "model_review": {
+      "pairs": [
+        {
+          "scene": "station_turn",
+          "seed": 101,
+          "BC": "B",
+          "CB": "C",
+          "verdict": "inconsistent"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 202,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 303,
+          "BC": "tie",
+          "CB": "tie",
+          "verdict": "tie"
+        },
+        {
+          "scene": "station_turn",
+          "seed": 404,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 101,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 202,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 303,
+          "BC": "tie",
+          "CB": "tie",
+          "verdict": "tie"
+        },
+        {
+          "scene": "lighthouse_beam",
+          "seed": 404,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 101,
+          "BC": "B",
+          "CB": "B",
+          "verdict": "B"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 202,
+          "BC": "tie",
+          "CB": "C",
+          "verdict": "inconsistent"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 303,
+          "BC": "tie",
+          "CB": "C",
+          "verdict": "inconsistent"
+        },
+        {
+          "scene": "cafe_dialogue",
+          "seed": 404,
+          "BC": "tie",
+          "CB": "tie",
+          "verdict": "tie"
+        }
+      ],
+      "counts": {
+        "inconsistent": 3,
+        "C": 5,
+        "tie": 3,
+        "B": 1
+      }
+    },
+    "clips": 58
+  },
+  "replayed": [
+    {
+      "run_id": "station_turn__s101__C_llm_autonomous",
+      "old_seed": 101,
+      "new_seed": 102,
+      "approved": true,
+      "score": 96.13,
+      "metrics": {
+        "score": 96.13,
+        "seam_psnr_db": 33.01,
+        "max_luma_jump": 6.9,
+        "motion_score": 27.11,
+        "mean_warp_error": 4.413,
+        "max_luma_spike": 1.873,
+        "color_luma_diff": null,
+        "color_temp_diff": null
+      },
+      "generation_s": 62.526
+    },
+    {
+      "run_id": "station_turn__s202__C_llm_autonomous",
+      "old_seed": 202,
+      "new_seed": 203,
+      "approved": false,
+      "score": 96.06,
+      "metrics": {
+        "score": 96.06,
+        "seam_psnr_db": 33.08,
+        "max_luma_jump": 7.58,
+        "motion_score": 26.48,
+        "mean_warp_error": 6.201,
+        "max_luma_spike": 2.745,
+        "color_luma_diff": null,
+        "color_temp_diff": null
+      },
+      "generation_s": 61.765
+    },
+    {
+      "run_id": "station_turn__s303__C_llm_autonomous",
+      "old_seed": 303,
+      "new_seed": 304,
+      "approved": false,
+      "score": 96.69,
+      "metrics": {
+        "score": 96.69,
+        "seam_psnr_db": 33.13,
+        "max_luma_jump": 9.11,
+        "motion_score": 25.92,
+        "mean_warp_error": 5.633,
+        "max_luma_spike": 2.706,
+        "color_luma_diff": null,
+        "color_temp_diff": null
+      },
+      "generation_s": 62.602
+    }
+  ],
+  "route_checks": [
+    {
+      "route": "t2va",
+      "reference_count": 0,
+      "score": 92.41,
+      "eligible": false,
+      "cause": "framing"
+    },
+    {
+      "route": "ref2va",
+      "reference_count": 1,
+      "score": 94.82,
+      "eligible": false,
+      "cause": "physics"
+    }
+  ],
+  "holdout": {
+    "group_stats": {
+      "A_default": {
+        "runs": 4,
+        "first_take_pass_count": 4,
+        "first_take_pass_rate": 1.0,
+        "final_pass_count": 4,
+        "final_pass_rate": 1.0,
+        "mean_first_take_score": 96.99,
+        "mean_final_score": 96.99,
+        "mean_warp_error": 3.311,
+        "mean_luma_spike": 0.779,
+        "mean_seam_psnr_db": null,
+        "avg_retakes": 0.0,
+        "total_gpu_seconds": 174.46,
+        "gpu_seconds_per_approved": 43.615,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "B_fixed_rule": {
+        "runs": 4,
+        "first_take_pass_count": 4,
+        "first_take_pass_rate": 1.0,
+        "final_pass_count": 4,
+        "final_pass_rate": 1.0,
+        "mean_first_take_score": 95.47,
+        "mean_final_score": 95.47,
+        "mean_warp_error": 3.12,
+        "mean_luma_spike": 1.052,
+        "mean_seam_psnr_db": null,
+        "avg_retakes": 0.0,
+        "total_gpu_seconds": 171.731,
+        "gpu_seconds_per_approved": 42.933,
+        "total_llm_cost_usd": 0.0,
+        "total_llm_prompt_tokens": 0,
+        "total_llm_completion_tokens": 0,
+        "total_llm_reasoning_tokens": 0,
+        "total_llm_total_tokens": 0,
+        "llm_direct_calls": 0,
+        "llm_fallback_calls": 0
+      },
+      "C_llm_autonomous": {
+        "runs": 4,
+        "first_take_pass_count": 4,
+        "first_take_pass_rate": 1.0,
+        "final_pass_count": 4,
+        "final_pass_rate": 1.0,
+        "mean_first_take_score": 96.91,
+        "mean_final_score": 96.91,
+        "mean_warp_error": 3.252,
+        "mean_luma_spike": 0.769,
+        "mean_seam_psnr_db": null,
+        "avg_retakes": 0.0,
+        "total_gpu_seconds": 169.437,
+        "gpu_seconds_per_approved": 42.359,
+        "total_llm_cost_usd": 0.0607,
+        "total_llm_prompt_tokens": 6824,
+        "total_llm_completion_tokens": 1584,
+        "total_llm_reasoning_tokens": 3633,
+        "total_llm_total_tokens": 12041,
+        "llm_direct_calls": 4,
+        "llm_fallback_calls": 0
+      }
+    },
+    "paired_c_vs_b": {
+      "c_wins": 2,
+      "b_wins": 2,
+      "ties": 0,
+      "pairs": 4
+    },
+    "paired_c_vs_a": {
+      "c_wins": 0,
+      "a_wins": 3,
+      "ties": 1,
+      "pairs": 4
+    },
+    "release_gate": {
+      "thresholds": {
+        "min_pass_score": 93.0,
+        "max_warp_error": 7.5,
+        "max_luma_spike": 6.0,
+        "min_seam_psnr_db": 28.0,
+        "max_action_onset_error_s": 0.5,
+        "max_crosstalk_ratio": 0.35,
+        "max_gpu_seconds_per_shot": 240.0,
+        "max_llm_cost_per_shot_usd": 0.1,
+        "min_pass_rate_gain_over_rule": 0.05,
+        "max_allowed_flicker_regression": 1.0
+      },
+      "c_beats_b_pass_rate": false,
+      "within_cost_ceiling": true,
+      "recommendation": "keep_experimental",
+      "complete_bc_pairs": true,
+      "warp_error_delta_vs_b": 0.132,
+      "luma_spike_delta_vs_b": -0.283,
+      "no_warp_error_regression": true,
+      "no_luma_spike_regression": true,
+      "no_flicker_regression": true
+    },
+    "model_review": {
+      "pairs": [
+        {
+          "scene": "alley_umbrella",
+          "seed": 505,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "alley_umbrella",
+          "seed": 606,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "harbor_ferry",
+          "seed": 505,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        },
+        {
+          "scene": "harbor_ferry",
+          "seed": 606,
+          "BC": "C",
+          "CB": "C",
+          "verdict": "C"
+        }
+      ],
+      "counts": {
+        "C": 4
+      }
+    },
+    "clips": 12
+  }
+}

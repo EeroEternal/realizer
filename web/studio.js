@@ -243,6 +243,12 @@ function createProjectCard(project) {
   );
   body.append(heading, stats, makeElement("span", "project-open", status === "complete" ? "观看成片 →" : "打开工作区 →"));
   card.append(media, body);
+  if (item.showcase) {
+    const seconds = Number(item.duration_s);
+    stats.replaceChildren(makeStat("来源", "公开展映"));
+    if (seconds > 0) stats.append(makeStat("时长", Math.round(seconds) + " 秒"));
+    return card;
+  }
   const shell = makeElement("div", "project-card-shell");
   const remove = makeButton("删除", "button button--danger project-delete", (event) => {
     event.preventDefault();
@@ -276,20 +282,31 @@ function renderProjectList() {
   headingText.append(
     makeElement("p", "eyebrow", "AGENT FILM PROJECTS"),
     makeElement("h2", "", "项目"),
-    makeElement("p", "page-description", "从剧本开始，逐步完成分镜、镜头制作与成片。现有 /tasks 任务中心仍用于只读历史记录。"),
+    makeElement("p", "page-description", "从剧本开始，逐步完成分镜、镜头制作与成片。"),
   );
-  const importJump = makeButton("导入已有 Task", "button", () => {
-    const select = document.getElementById("import-task-select");
-    if (!select) return;
-    select.scrollIntoView({ behavior: "smooth", block: "center" });
-    select.focus();
-  });
-  importJump.id = "import-task-jump";
+  function projectDialog(id, panel, initialFocus) {
+    const dialog = makeElement("dialog", "project-dialog");
+    dialog.id = id;
+    panel.firstChild.id = id + "-title";
+    dialog.setAttribute("aria-labelledby", panel.firstChild.id);
+    const close = makeButton("关闭 ×", "button project-dialog-close", () => dialog.close());
+    dialog.append(panel, close);
+    section.append(dialog);
+    const trigger = makeButton(panel.firstChild.textContent, "button", () => {
+      dialog.showModal();
+      dialog.scrollTop = 0;
+      if (!initialFocus.disabled) initialFocus.focus();
+    });
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.setAttribute("aria-controls", id);
+    return trigger;
+  }
+
   const refresh = makeButton("刷新", "button", () => { void loadProjects(); });
   refresh.id = "project-list-refresh";
-  heading.append(headingText, importJump, refresh);
+  const actions = makeElement("div", "project-actions");
+  heading.append(headingText, actions);
 
-  const layout = makeElement("div", "list-layout");
   const projectsSection = makeElement("section", "projects-section");
   projectsSection.setAttribute("aria-labelledby", "projects-title");
   projectsSection.append(makeElement("h2", "section-heading", "我的项目"));
@@ -305,7 +322,7 @@ function renderProjectList() {
   form.id = "new-project";
   form.append(
     makeElement("h2", "", "新建项目"),
-    makeElement("p", "panel-description", "先提交剧本；生成分镜、制作视频和合成都由你逐步确认。"),
+    makeElement("p", "panel-description", "提交剧本后，你可以逐步确认分镜、视频和成片。"),
   );
   const titleField = makeElement("div", "field");
   const titleLabel = makeElement("label", "", "项目标题（可选）");
@@ -346,7 +363,7 @@ function renderProjectList() {
     makeElement(
       "p",
       "panel-description",
-      "把一个已有 task 的剧本、分镜、生成结果和 review 复制成一个可继续编辑的 Studio 项目；不会修改原 task。",
+      "复制任务的剧本、分镜、生成结果和评审记录，创建可编辑的项目。原任务保持不变。",
     ),
   );
   const importField = makeElement("div", "field");
@@ -367,10 +384,12 @@ function renderProjectList() {
   importPanel.append(importField, importButton, importStatus);
   importButton.addEventListener("click", importTaskFromExisting);
 
-  const aside = makeElement("div", "project-list-aside");
-  aside.append(importPanel, form);
-  layout.append(projectsSection, aside);
-  section.append(heading, layout);
+  const importJump = projectDialog("import-dialog", importPanel, importSelect);
+  importJump.id = "import-task-jump";
+  const newProject = projectDialog("create-dialog", form, titleInput);
+  newProject.classList.add("button--primary");
+  actions.append(refresh, importJump, newProject);
+  section.append(heading, projectsSection);
   app.replaceChildren(section);
   void loadProjects();
   void loadImportCandidates();
@@ -420,7 +439,7 @@ async function loadProjects() {
     list.replaceChildren(fragment);
     state.replaceChildren();
     if (count === 0) {
-      state.append(makeState("暂无项目", "在右侧输入剧本，创建第一个 Studio 项目。", "empty"));
+      state.append(makeState("暂无项目", "点击“新建项目”，输入第一份剧本。", "empty"));
     } else if (count < body.projects.length) {
       state.append(makeState("部分项目无法显示", "格式不正确的项目记录已跳过。", "error"));
     }
@@ -740,12 +759,14 @@ function renderWorkspaceShell(projectId) {
     tabPanels.set(tab.id, panel);
     panels.append(panel);
   });
-  main.append(tabs, panels);
+  main.append(panels);
 
   const agent = makeElement("aside", "agent-panel");
   renderAgentPanel(agent);
   layout.append(main, agent);
-  section.append(back, header, jobStatus, actionStatus, layout);
+  const playback = makeElement("div", "workspace-playback");
+  playback.id = "workspace-playback";
+  section.append(back, header, tabs, playback, jobStatus, actionStatus, layout);
   app.replaceChildren(section);
   renderWorkspaceFromUrl();
 }
@@ -783,6 +804,10 @@ function renderWorkspaceFromUrl() {
     const url = new URL(window.location.href);
     url.search = params.toString();
     history.replaceState({ tab }, "", url);
+  }
+  if (activeTab === "master" && tab !== "master") {
+    document.getElementById("master-player")?.pause();
+    document.getElementById("workspace-playback").replaceChildren();
   }
   activeTab = tab;
 
@@ -2565,12 +2590,121 @@ function hasUnsavedProjectEdits() {
   return scriptDirty || hasDirtyShots() || hasDirtyProduction();
 }
 
+function makeMasterOutput(master) {
+  const output = makeElement("section", "master-output");
+  output.setAttribute("aria-labelledby", "master-output-title");
+  const outputTitle = makeElement("h3", "", "当前成片");
+  outputTitle.id = "master-output-title";
+  output.append(outputTitle);
+  const clipUrl = sameOriginMediaUrl(master.url);
+  const posterUrl = sameOriginMediaUrl(master.poster_url);
+  if (clipUrl) {
+    const player = makeElement("video", "master-player");
+    player.id = "master-player";
+    player.controls = true;
+    player.playsInline = true;
+    player.setAttribute("playsinline", "");
+    player.preload = "auto";
+    player.src = clipUrl;
+    if (posterUrl) player.poster = posterUrl;
+    player.setAttribute("aria-label", `${asText(currentProject.title, currentProject.id)} 成片`);
+    const bufferRow = makeElement("div", "form-actions");
+    const bufferHint = makeElement("span", "field-hint", "自动缓冲中…");
+    const updateBuffer = () => {
+      try {
+        if (player.duration > 0 && player.buffered && player.buffered.length > 0) {
+          const end = player.buffered.end(player.buffered.length - 1);
+          const pct = Math.min(100, Math.round((end / player.duration) * 100));
+          bufferHint.textContent = pct >= 99 ? "已缓冲 100%（流畅可拖放）" : `已缓冲 ${pct}%`;
+        }
+      } catch (_err) {
+        // Ignore environments without MediaTimeRanges.
+      }
+    };
+    player.addEventListener("progress", updateBuffer);
+    player.addEventListener("canplaythrough", () => {
+      updateBuffer();
+      if (!bufferHint.textContent.includes("100%")) bufferHint.textContent = "已就绪，可流畅播放";
+    });
+    player.addEventListener("waiting", () => {
+      bufferHint.textContent = "正在缓冲更多画面…";
+    });
+    const prebufferBtn = makeButton("预缓冲完整视频", "button button--secondary", async () => {
+      prebufferBtn.disabled = true;
+      bufferHint.textContent = "正在高速预缓冲完整视频 0%…";
+      try {
+        const resp = await fetch(clipUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const total = Number(resp.headers.get("Content-Length") || 0);
+        let blob;
+        if (resp.body && typeof resp.body.getReader === "function") {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          let loaded = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            loaded += value.byteLength;
+            if (total > 0) {
+              bufferHint.textContent = `正在预缓冲完整视频 ${Math.min(100, Math.round((loaded / total) * 100))}% (${(loaded / 1048576).toFixed(1)} MB)…`;
+            } else {
+              bufferHint.textContent = `已预缓冲 ${(loaded / 1048576).toFixed(1)} MB…`;
+            }
+          }
+          blob = new Blob(chunks, { type: "video/mp4" });
+        } else {
+          blob = await resp.blob();
+        }
+        const wasPlaying = !player.paused;
+        const pos = player.currentTime || 0;
+        player.src = URL.createObjectURL(blob);
+        player.currentTime = pos;
+        if (wasPlaying) void player.play().catch(() => {});
+        bufferHint.textContent = `已完整缓冲到内存（${(blob.size / 1048576).toFixed(1)} MB）`;
+      } catch (error) {
+        bufferHint.textContent = `预缓冲失败：${error instanceof Error ? error.message : "未知错误"}`;
+        prebufferBtn.disabled = false;
+      }
+    });
+    bufferRow.append(prebufferBtn, bufferHint);
+    output.append(player, bufferRow);
+  } else if (posterUrl) {
+    const poster = makeElement("img", "master-poster");
+    poster.src = posterUrl;
+    poster.alt = `${asText(currentProject.title, currentProject.id)} 成片海报`;
+    poster.loading = "lazy";
+    output.append(poster, makeElement("p", "inline-warning", "成片视频地址不可用；请检查媒体文件或重新合成。"));
+  } else {
+    output.append(makeElement("p", "inline-warning", "成片媒体地址不可用；请检查媒体文件或重新合成。"));
+  }
+  if (currentProject.showcase) {
+    output.append(makeElement("p", "field-hint", asText(currentProject.script, "")));
+  } else {
+    output.append(makeElement("p", "field-hint", `成片生成时间：${formatDate(master.created_at)}`));
+  }
+  const technical = makeElement("details", "technical-details");
+  technical.append(
+    makeElement("summary", "", "成片技术检查"),
+    makeElement("pre", "", formatDiffValue(master.technical)),
+  );
+  output.append(technical);
+  return output;
+}
+
 function renderMasterTab(panel) {
   const readiness = getMasterReadiness();
   const container = makeElement("div", "master-stage");
-  const heading = makeElement("div", "shots-heading master-heading");
-  heading.append(makeElement("h3", "", "成片"));
-  container.append(heading);
+  const master = record(currentProject.master);
+  const playback = document.getElementById("workspace-playback");
+  playback.replaceChildren();
+  if (master) {
+    playback.append(makeMasterOutput(master));
+  } else {
+    const heading = makeElement("div", "shots-heading master-heading");
+    heading.append(makeElement("h3", "", "成片"));
+    container.append(heading);
+  }
 
   const summary = makeElement("section", "master-summary");
   summary.id = "master-shot-summary";
@@ -2638,104 +2772,7 @@ function renderMasterTab(panel) {
     makeElement("p", "field-hint", "点击后只提交一个 mix 任务，并每 2 秒刷新状态；不会触发生成、接受或自动重试。"),
   );
 
-  const master = record(currentProject.master);
-  if (master) {
-    const output = makeElement("section", "master-output");
-    output.setAttribute("aria-labelledby", "master-output-title");
-    const outputTitle = makeElement("h3", "", "当前成片");
-    outputTitle.id = "master-output-title";
-    output.append(outputTitle);
-    const clipUrl = sameOriginMediaUrl(master.url);
-    const posterUrl = sameOriginMediaUrl(master.poster_url);
-    if (clipUrl) {
-      const player = makeElement("video", "master-player");
-      player.id = "master-player";
-      player.controls = true;
-      player.playsInline = true;
-      player.setAttribute("playsinline", "");
-      player.preload = "auto";
-      player.src = clipUrl;
-      if (posterUrl) player.poster = posterUrl;
-      player.setAttribute("aria-label", `${asText(currentProject.title, currentProject.id)} 成片`);
-      const bufferRow = makeElement("div", "form-actions");
-      const bufferHint = makeElement("span", "field-hint", "自动缓冲中…");
-      const updateBuffer = () => {
-        try {
-          if (player.duration > 0 && player.buffered && player.buffered.length > 0) {
-            const end = player.buffered.end(player.buffered.length - 1);
-            const pct = Math.min(100, Math.round((end / player.duration) * 100));
-            bufferHint.textContent = pct >= 99 ? "已缓冲 100%（流畅可拖放）" : `已缓冲 ${pct}%`;
-          }
-        } catch (_err) {
-          // Ignore environments without MediaTimeRanges.
-        }
-      };
-      player.addEventListener("progress", updateBuffer);
-      player.addEventListener("canplaythrough", () => {
-        updateBuffer();
-        if (!bufferHint.textContent.includes("100%")) bufferHint.textContent = "已就绪，可流畅播放";
-      });
-      player.addEventListener("waiting", () => {
-        bufferHint.textContent = "正在缓冲更多画面…";
-      });
-      const prebufferBtn = makeButton("预缓冲完整视频（零卡顿）", "button button--secondary", async () => {
-        prebufferBtn.disabled = true;
-        bufferHint.textContent = "正在高速预缓冲完整视频 0%…";
-        try {
-          const resp = await fetch(clipUrl);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const total = Number(resp.headers.get("Content-Length") || 0);
-          let blob;
-          if (resp.body && typeof resp.body.getReader === "function") {
-            const reader = resp.body.getReader();
-            const chunks = [];
-            let loaded = 0;
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              chunks.push(value);
-              loaded += value.byteLength;
-              if (total > 0) {
-                bufferHint.textContent = `正在预缓冲完整视频 ${Math.min(100, Math.round((loaded / total) * 100))}% (${(loaded / 1048576).toFixed(1)} MB)…`;
-              } else {
-                bufferHint.textContent = `已预缓冲 ${(loaded / 1048576).toFixed(1)} MB…`;
-              }
-            }
-            blob = new Blob(chunks, { type: "video/mp4" });
-          } else {
-            blob = await resp.blob();
-          }
-          const wasPlaying = !player.paused;
-          const pos = player.currentTime || 0;
-          player.src = URL.createObjectURL(blob);
-          player.currentTime = pos;
-          if (wasPlaying) void player.play().catch(() => {});
-          bufferHint.textContent = `已完整缓冲到内存（${(blob.size / 1048576).toFixed(1)} MB），零卡顿秒拖！`;
-        } catch (error) {
-          bufferHint.textContent = `预缓冲失败：${error instanceof Error ? error.message : "未知错误"}`;
-          prebufferBtn.disabled = false;
-        }
-      });
-      bufferRow.append(prebufferBtn, bufferHint);
-      output.append(player, bufferRow);
-    } else if (posterUrl) {
-      const poster = makeElement("img", "master-poster");
-      poster.src = posterUrl;
-      poster.alt = `${asText(currentProject.title, currentProject.id)} 成片海报`;
-      poster.loading = "lazy";
-      output.append(poster, makeElement("p", "inline-warning", "成片视频地址不可用；请检查媒体文件或重新合成。"));
-    } else {
-      output.append(makeElement("p", "inline-warning", "成片媒体地址不可用；请检查媒体文件或重新合成。"));
-    }
-    output.append(makeElement("p", "field-hint", `成片生成时间：${formatDate(master.created_at)}`));
-    const technical = makeElement("details", "technical-details");
-    technical.append(
-      makeElement("summary", "", "成片技术检查"),
-      makeElement("pre", "", formatDiffValue(master.technical)),
-    );
-    output.append(technical);
-    container.append(output);
-  } else {
+  if (!master) {
     container.append(makeState("尚未合成", "接受全部镜头后，点击“合成成片”生成视频、海报与任务中心报告。", "empty"));
   }
 

@@ -38,6 +38,7 @@ def _mix(project, picks, out, temp):
         extra, sound = soundtrack(project, picks, out.parent, temp)
         tracks.extend(extra)
     export_voice = project.export_dialogue or bool(sound and sound["lines"])
+    anchors = {}
     chapters = []
     frames = 0
     next_input = 0
@@ -52,6 +53,14 @@ def _mix(project, picks, out, temp):
             cut_info["audio_lead_s"] = shot.audio_lead_s
         if shot.target_duration is not None:
             cut_info["target_duration"] = shot.target_duration
+        match = ""
+        if project.color_grade and project.color_grade.scene_match:
+            from .film_match import sample_yuv, scene_filter
+
+            match, cut_info["color_match"] = scene_filter(
+                anchors, shot.scene, sample_yuv(clip.clip_path, clip.video_duration_s),
+                project.color_grade.scene_match,
+            )
         cuts.append(cut_info)
         if shot.scene:
             cuts[-1]["scene"] = shot.scene
@@ -72,7 +81,7 @@ def _mix(project, picks, out, temp):
             video = next_input
             next_input += 1
         fx.append(
-            f"[{video}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"[{video}:v]{match}scale={w}:{h}:force_original_aspect_ratio=decrease,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p,"
             f"tpad=stop_mode=clone:stop=1,trim=end_frame={count},setpts=PTS-STARTPTS[v{i}]"
         )

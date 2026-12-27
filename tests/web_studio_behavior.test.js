@@ -1351,6 +1351,7 @@ test("master renders accepted shots, safe player poster, and a read-only task re
   assert.match(byId(app, "master-shot-shot_1").textContent, /Night <script>alert\('x'\)<\/script>/);
   assert.match(byId(app, "master-shot-shot_1").textContent, /第 1 次/);
   const player = byId(app, "master-player");
+  assert.equal(byId(app, "workspace-playback").firstChild, player.parentNode);
   assert.equal(player.tagName, "VIDEO");
   assert.equal(player.controls, true);
   assert.equal(player.src, "http://realizer.test/api/projects/project-1/media/master.mp4");
@@ -1361,6 +1362,22 @@ test("master renders accepted shots, safe player poster, and a read-only task re
   assert.match(byId(app, "master-report").textContent, /只读/);
   assert.equal(byId(app, "mix-project").disabled, false);
   assert.match(byId(app, "mix-project").textContent, /重新合成成片/);
+});
+
+test("showcase keeps the stage menu and editing tools alongside the full-width player", async () => {
+  const project = makeCompletedMasterProject();
+  project.showcase = true;
+  const { app } = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=master",
+  });
+  const playback = byId(app, "workspace-playback");
+  assert.ok(byId(playback, "master-player"));
+  assert.ok(byId(app, "studio-tab-script"));
+  assert.ok(byId(app, "master-shot-summary"));
+  assert.ok(byId(app, "mix-project"));
+  assert.ok(byId(app, "master-color-grade"));
+  assert.ok(byId(app, "workspace-refresh"));
 });
 
 test("master refuses mix until every shot has a current accepted selected attempt", async () => {

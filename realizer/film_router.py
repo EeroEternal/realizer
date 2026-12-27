@@ -218,3 +218,25 @@ def build_shot_plan(
         hard_cut=not (shot.continue_previous or shot.resume_scene),
         rationale=f"[{route.provider}/{route.category}] {route.reason}",
     )
+
+
+def production_route(shot: Shot, enabled: tuple[str, ...]) -> str:
+    """Choose before submission. Never retry an accepted task on another provider."""
+    if not enabled or set(enabled) - {"omni", "h3", "sand"}:
+        raise ValueError("select at least one of omni, h3, sand")
+    category = classify_shot(shot)
+    priorities = {
+        "dialogue_closeup": ("h3", "omni", "sand"),
+        "long_take": ("sand", "h3", "omni"),
+        "action_physics": ("omni", "h3", "sand"),
+        "establishing": ("sand", "omni", "h3"),
+    }
+    # The local 24 fps engine accepts 5–14 seconds and is the only
+    # implementation that consumes an explicit diffusion schedule.
+    choices = [p for p in priorities[category] if p in enabled and
+               (p != "omni" or 5 <= shot.duration <= 14)]
+    if not choices:
+        raise ValueError(f"no enabled backend supports {shot.duration}s")
+    if shot.prefer_schedule and "omni" in choices:
+        return "omni"
+    return choices[0]

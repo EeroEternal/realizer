@@ -1,0 +1,1193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Realizer · Cinema Studio</title>
+<style>
+  :root {
+    --bg: #0c0e12;
+    --panel: #14171f;
+    --panel-2: #1b202b;
+    --border: #272d3b;
+    --text: #e8ecf4;
+    --muted: #8b95a9;
+    --accent: #f59e0b;
+    --accent-2: #38bdf8;
+    --danger: #f43f5e;
+    --ok: #10b981;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px;
+    height: 100%; overflow: hidden;
+  }
+  .app {
+    display: grid;
+    grid-template-rows: 48px 1fr;
+    height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 10px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    font-weight: 700; letter-spacing: 0.4px;
+  }
+  .brand a { color: var(--muted); text-decoration: none; font-weight: 500; font-size: 12px; }
+  .brand a:hover { color: var(--text); }
+  .badge {
+    font-size: 10px; font-family: var(--mono);
+    padding: 2px 6px; border-radius: 4px;
+    background: rgba(245,158,11,0.16); color: var(--accent);
+    border: 1px solid rgba(245,158,11,0.35);
+  }
+  .badge.ok {
+    background: rgba(16,185,129,0.15); color: var(--ok);
+    border-color: rgba(16,185,129,0.35);
+  }
+  .presets-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    background: var(--panel-2); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 9px; font-size: 11px; cursor: pointer;
+    transition: all .15s;
+  }
+  .chip:hover { color: var(--text); border-color: #424d63; }
+  .chip.active {
+    background: rgba(245,158,11,0.16); color: var(--accent);
+    border-color: var(--accent);
+  }
+  .actions { display: flex; gap: 8px; align-items: center; }
+  .btn {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 11px; font-size: 12px; cursor: pointer;
+    font-weight: 500; transition: all .15s;
+  }
+  .btn:hover:not(:disabled) { border-color: #4c5870; background: #232a38; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn.primary {
+    background: var(--accent); color: #111; border-color: var(--accent);
+    font-weight: 700;
+  }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .main {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    min-height: 0;
+  }
+  @media (max-width: 860px) {
+    html, body { overflow: auto; }
+    .app { height: auto; }
+    .main { grid-template-columns: 1fr; }
+  }
+  .left-col {
+    display: grid;
+    grid-template-rows: minmax(230px, 50%) minmax(220px, 50%);
+    border-right: 1px solid var(--border);
+    min-height: 0;
+  }
+  .pane {
+    display: flex; flex-direction: column;
+    min-height: 0; padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .pane:last-child { border-bottom: none; }
+  .pane-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px; gap: 8px; flex-wrap: wrap;
+  }
+  .pane-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px;
+    color: var(--muted); font-weight: 700;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .dot.blue { background: var(--accent-2); }
+  .canvas-wrap {
+    position: relative; flex: 1; min-height: 160px;
+    background: #07080b; border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #clipPlayer {
+    display: none; width: 100%; height: 100%;
+    object-fit: contain; background: #000;
+  }
+  .transport {
+    display: flex; align-items: center; gap: 8px; margin-top: 8px;
+  }
+  .transport input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .timecode {
+    font-family: var(--mono); font-size: 11px; color: var(--accent);
+    min-width: 78px; text-align: right;
+  }
+  .status-line {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .legend {
+    display: flex; gap: 10px; font-size: 11px; color: var(--muted); flex-wrap: wrap;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .sw { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .right-col {
+    display: flex; flex-direction: column;
+    min-height: 0; background: var(--panel);
+  }
+  .tabs {
+    display: flex; border-bottom: 1px solid var(--border);
+    padding: 0 10px; gap: 4px; background: #10131a;
+  }
+  .tab {
+    padding: 9px 11px; font-size: 12px; color: var(--muted);
+    cursor: pointer; border-bottom: 2px solid transparent;
+    font-weight: 600;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab-body {
+    flex: 1; overflow-y: auto; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .group {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 11px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .group-title {
+    font-size: 11px; font-weight: 700; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.7px;
+  }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label {
+    font-size: 11px; color: var(--muted);
+    display: flex; justify-content: space-between;
+  }
+  .field label b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%; background: #0e1118; color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 8px; font-size: 12px; font-family: var(--sans);
+  }
+  textarea { resize: vertical; min-height: 54px; line-height: 1.4; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .pill-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill {
+    background: #0e1118; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 8px; font-size: 11px; cursor: pointer;
+  }
+  .pill:hover { color: var(--text); border-color: #48546b; }
+  .pill.active {
+    background: rgba(56,189,248,0.16); color: var(--accent-2);
+    border-color: var(--accent-2);
+  }
+  pre.ir {
+    margin: 0; padding: 10px;
+    background: #090b10; border: 1px solid var(--border);
+    border-radius: 8px; color: #c7d2fe;
+    font-family: var(--mono); font-size: 11px; line-height: 1.45;
+    overflow: auto; max-height: 280px; white-space: pre-wrap; word-break: break-word;
+  }
+  .compile-box {
+    background: #0b1220; border: 1px solid #22304a;
+    border-radius: 8px; padding: 10px;
+    font-size: 12px; line-height: 1.5;
+  }
+  .compile-box .warn { color: var(--accent); }
+  .compile-box .ok { color: var(--ok); }
+  .compile-box .err { color: var(--danger); }
+  .toast {
+    position: fixed; bottom: 14px; right: 14px;
+    background: #111827; color: var(--ok);
+    border: 1px solid rgba(16,185,129,0.4);
+    padding: 8px 12px; border-radius: 8px; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>REALIZER CINEMA</span>
+      <span class="badge ok" id="backendBadge">connecting...</span>
+      <a href="/studio">Studio</a>
+      <a href="/tasks">任务中心</a>
+      <a href="/">创作台</a>
+    </div>
+    <div class="presets-bar" id="genrePresets">
+      <button class="chip" data-preset="noir">Noir 悬疑</button>
+      <button class="chip" data-preset="scifi">Sci-Fi 霓虹</button>
+      <button class="chip" data-preset="action">Action 推轨</button>
+      <button class="chip" data-preset="drama">Intimate 特写</button>
+    </div>
+    <div class="actions">
+      <select id="providerSelect" style="width:auto; padding:5px 8px;">
+        <option value="auto">Provider: auto</option>
+        <option value="h3">h3</option>
+        <option value="omni">omni</option>
+        <option value="sand">sand</option>
+        <option value="mock">mock</option>
+      </select>
+      <button class="btn" id="compileBtn">编译检查</button>
+      <button class="btn primary" id="generateBtn">生成片段</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <div class="left-col">
+      <div class="pane">
+        <div class="pane-head">
+          <div class="pane-title"><span class="dot"></span>Director's Viewfinder 监视器</div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button class="pill active" id="modeViewfinderBtn">3D 预览</button>
+            <button class="pill" id="modeClipBtn" disabled>成片回放</button>
+            <div class="pill-grid" id="aspectBar">
+              <button class="pill active" data-aspect="16:9">16:9</button>
+              <button class="pill" data-aspect="2.39:1">2.39:1</button>
+              <button class="pill" data-aspect="9:16">9:16</button>
+            </div>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="viewfinder"></canvas>
+          <video id="clipPlayer" controls loop playsinline></video>
+        </div>
+        <div class="transport">
+          <button class="btn" id="playBtn" style="padding:4px 10px;">▶ 预览运镜</button>
+          <input type="range" id="scrub" min="0" max="1" step="0.005" value="0" />
+          <div class="timecode" id="timecode">0.0s / 6s</div>
+          <div class="status-line" id="genStatus">就绪</div>
+        </div>
+      </div>
+
+      <div class="pane">
+        <div class="pane-head">
+          <div class="pane-title"><span class="dot blue"></span>Mini 3D Blocking Stage 俯视走位与机位图（可拖拽）</div>
+          <div class="legend">
+            <span><i class="sw" style="background:#f59e0b"></i>C0 起点</span>
+            <span><i class="sw" style="background:#38bdf8"></i>C1 终点</span>
+            <span><i class="sw" style="background:#10b981"></i>A 演员</span>
+            <span><i class="sw" style="background:#fde047"></i>L 主光</span>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="stage"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="right-col">
+      <div class="tabs" id="tabs">
+        <div class="tab active" data-tab="camera">摄影 &amp; 运镜</div>
+        <div class="tab" data-tab="look">灯光 &amp; 色彩 LUT</div>
+        <div class="tab" data-tab="elements">演员 &amp; 场景</div>
+        <div class="tab" data-tab="diffusion">FastH3 控制</div>
+        <div class="tab" data-tab="ir">编译 &amp; IR</div>
+      </div>
+
+      <div class="tab-body" id="tab-camera">
+        <div class="group">
+          <div class="group-title">镜头焦距 (Lens mm) &amp; 光圈 (Aperture)</div>
+          <div class="pill-grid" id="lensPills">
+            <button class="pill" data-lens="16">16mm 超广</button>
+            <button class="pill" data-lens="24">24mm 广角</button>
+            <button class="pill" data-lens="35">35mm 电影</button>
+            <button class="pill" data-lens="50">50mm 标准</button>
+            <button class="pill" data-lens="85">85mm 人像</button>
+            <button class="pill" data-lens="135">135mm 长焦</button>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>焦距 <b id="lensVal">35mm</b></label>
+              <input type="range" id="lensSlider" min="14" max="150" step="1" value="35" />
+            </div>
+            <div class="field">
+              <label>光圈景深 <b id="apVal">f/2.0</b></label>
+              <input type="range" id="apSlider" min="1.4" max="16" step="0.2" value="2.0" />
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">运镜语法 (Camera Movement)</div>
+          <div class="pill-grid" id="movePills">
+            <button class="pill" data-move="static">Static 固定</button>
+            <button class="pill" data-move="slow dolly-in">Dolly-In 缓推</button>
+            <button class="pill" data-move="dolly-out">Dolly-Out 拉远</button>
+            <button class="pill" data-move="orbit left">Orbit Left 左环绕</button>
+            <button class="pill" data-move="orbit right">Orbit Right 右环绕</button>
+            <button class="pill" data-move="crane up">Crane Up 摇臂升</button>
+            <button class="pill" data-move="handheld POV">Handheld 手持</button>
+            <button class="pill" data-move="bullet-time arc">Bullet-Time 子弹时间</button>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>时长 (s) <b id="durVal">6s</b></label>
+              <input type="range" id="durSlider" min="4" max="15" step="1" value="6" />
+            </div>
+            <div class="field">
+              <label>对焦点 (Focus)</label>
+              <input type="text" id="focusInput" value="actor eyes, shallow DOF" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-look" style="display:none">
+        <div class="group">
+          <div class="group-title">HCS 电影色彩科学 (Color Science / LUT)</div>
+          <div class="pill-grid" id="lutPills">
+            <button class="pill" data-lut="arri">ARRI LogC4</button>
+            <button class="pill" data-lut="red">RED IPP2</button>
+            <button class="pill" data-lut="kodak">Kodak 2383</button>
+            <button class="pill" data-lut="noir">Neo-Noir 青橙</button>
+            <button class="pill" data-lut="bleach">Bleach Bypass 漂白</button>
+          </div>
+        </div>
+        <div class="group">
+          <div class="group-title">色温与布光 (Lighting Control)</div>
+          <div class="row">
+            <div class="field">
+              <label>环境色温 <b id="ambKVal">4200K</b></label>
+              <input type="range" id="ambK" min="2000" max="10000" step="100" value="4200" />
+            </div>
+            <div class="field">
+              <label>主光色温 <b id="keyKVal">3200K</b></label>
+              <input type="range" id="keyK" min="2000" max="10000" step="100" value="3200" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>主光起强 <b id="ki0Val">0.85</b></label>
+              <input type="range" id="ki0" min="0.1" max="1.5" step="0.05" value="0.85" />
+            </div>
+            <div class="field">
+              <label>主光终强 <b id="ki1Val">1.00</b></label>
+              <input type="range" id="ki1" min="0.1" max="1.5" step="0.05" value="1.00" />
+            </div>
+          </div>
+          <div class="field">
+            <label>灯光描述</label>
+            <input type="text" id="lightDesc" value="moody rim light, wet neon reflections on asphalt" />
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-elements" style="display:none">
+        <div class="group">
+          <div class="group-title">Elements · 演员档案 (ActorControl)</div>
+          <div class="row">
+            <div class="field">
+              <label>演员 ID</label>
+              <input type="text" id="actorId" value="lin_mei" />
+            </div>
+            <div class="field">
+              <label>服装 / 造型</label>
+              <input type="text" id="actorCostume" value="dark trench coat, wet hair" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>轴线站位 (Axis Side)</label>
+              <select id="axisSide">
+                <option value="left">left (画左)</option>
+                <option value="right">right (画右)</option>
+                <option value="center">center (居中)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>视线方向 (Gaze)</label>
+              <select id="gazeDir">
+                <option value="camera">camera (直视镜头)</option>
+                <option value="screen_right">screen_right (画右)</option>
+                <option value="screen_left">screen_left (画左)</option>
+                <option value="away">away (背离/远眺)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="group">
+          <div class="group-title">场景与动作节拍 (Scene &amp; Timeline Beat)</div>
+          <div class="field">
+            <label>场景设定 (scene_setting)</label>
+            <textarea id="sceneSetting">Rainy Tokyo backstreet at night, glowing kanji neon signs, steam rising from street vents</textarea>
+          </div>
+          <div class="field">
+            <label>镜头主动作 (Timeline Beat 0s → end)</label>
+            <input type="text" id="beatAction" value="turns slowly toward camera as rain streaks catch the key light" />
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-diffusion" style="display:none">
+        <div class="group">
+          <div class="group-title">FastH3 / DiT 底层控制 (DiffusionPolicyParams)</div>
+          <div class="row">
+            <div class="field">
+              <label>生成模式 (preferred_mode)</label>
+              <select id="genMode">
+                <option value="auto">auto (自动路由)</option>
+                <option value="t2v">t2v (文生视频)</option>
+                <option value="i2v">i2v (首帧连续)</option>
+                <option value="r2v">r2v (Ref2VA 多参考)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>推理步数 <b id="stepsVal">30</b></label>
+              <input type="range" id="stepsSlider" min="10" max="60" step="2" value="30" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>CFG (guidance_scale) <b id="cfgVal">6.0</b></label>
+              <input type="range" id="cfgSlider" min="1.5" max="12" step="0.5" value="6.0" />
+            </div>
+            <div class="field">
+              <label>Flow Shift <b id="shiftVal">5.0</b></label>
+              <input type="range" id="shiftSlider" min="1.0" max="12.0" step="0.5" value="5.0" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Text Embed Scale <b id="tesVal">1.0</b></label>
+              <input type="range" id="tesSlider" min="0.5" max="1.8" step="0.05" value="1.0" />
+            </div>
+            <div class="field">
+              <label>Blend Curve</label>
+              <select id="blendCurve">
+                <option value="cosine">cosine</option>
+                <option value="linear">linear</option>
+                <option value="constant">constant</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Negative Prompt</label>
+            <input type="text" id="negPrompt" value="flickering, face drift, distorted hands, oversaturated AI look" />
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-ir" style="display:none">
+        <div class="group-title">后端编译结果 (/api/cinema/compile)</div>
+        <div class="compile-box" id="compileReport">点击顶部「编译检查」查看目标 Provider 的编译结果与能力校验。</div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div class="group-title">ShotControlPlan (Protocol v1)</div>
+          <button class="btn" id="copyBtn" style="padding:3px 8px; font-size:11px;">复制 JSON</button>
+        </div>
+        <pre class="ir" id="irPreview"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const DEFAULTS = {
+  shot_id: "shot_01",
+  duration: 6,
+  lens_mm: 35,
+  aperture: 2.0,
+  movement: "slow dolly-in",
+  focus: "actor eyes, shallow DOF",
+  lut: "noir",
+  ambient_kelvin: 4200,
+  key_kelvin: 3200,
+  ki0: 0.85,
+  ki1: 1.0,
+  light_desc: "moody rim light, wet neon reflections on asphalt",
+  actor_id: "lin_mei",
+  actor_costume: "dark trench coat, wet hair",
+  axis_side: "left",
+  gaze: "camera",
+  scene_setting: "Rainy Tokyo backstreet at night, glowing kanji neon signs, steam rising from street vents",
+  beat_action: "turns slowly toward camera as rain streaks catch the key light",
+  preferred_mode: "auto",
+  steps: 30,
+  cfg: 6.0,
+  flow_shift: 5.0,
+  text_embed_scale: 1.0,
+  blend_curve: "cosine",
+  negative_prompt: "flickering, face drift, distorted hands, oversaturated AI look",
+  c0x: 0.50, c0y: 0.82,
+  c1x: 0.50, c1y: 0.56,
+  ax: 0.50, ay: 0.30,
+  lx: 0.24, ly: 0.36
+};
+
+const PRESETS = {
+  noir: {
+    lens_mm: 35, aperture: 2.0, movement: "slow dolly-in", lut: "noir",
+    ambient_kelvin: 4200, key_kelvin: 3000, ki0: 0.8, ki1: 1.0,
+    light_desc: "chiaroscuro venetian blinds shadow, rain-slicked street",
+    c0x: 0.52, c0y: 0.84, c1x: 0.50, c1y: 0.56, ax: 0.50, ay: 0.30, lx: 0.22, ly: 0.35
+  },
+  scifi: {
+    lens_mm: 24, aperture: 2.8, movement: "orbit left", lut: "red",
+    ambient_kelvin: 7500, key_kelvin: 3400, ki0: 0.9, ki1: 1.15,
+    light_desc: "cyan holographic fill, magenta neon edge light, volumetric fog",
+    c0x: 0.72, c0y: 0.72, c1x: 0.28, c1y: 0.72, ax: 0.50, ay: 0.32, lx: 0.78, ly: 0.28
+  },
+  action: {
+    lens_mm: 24, aperture: 4.0, movement: "bullet-time arc", lut: "bleach",
+    ambient_kelvin: 5600, key_kelvin: 5200, ki0: 1.0, ki1: 1.2,
+    light_desc: "high contrast overcast rim, flying debris sparks",
+    c0x: 0.22, c0y: 0.68, c1x: 0.78, c1y: 0.68, ax: 0.50, ay: 0.34, lx: 0.50, ly: 0.14
+  },
+  drama: {
+    lens_mm: 85, aperture: 1.4, movement: "static", lut: "kodak",
+    ambient_kelvin: 3200, key_kelvin: 2800, ki0: 0.75, ki1: 0.75,
+    light_desc: "warm golden-hour window key, soft bounce fill",
+    c0x: 0.50, c0y: 0.62, c1x: 0.50, c1y: 0.58, ax: 0.50, ay: 0.30, lx: 0.74, ly: 0.38
+  }
+};
+
+const LUT_PROFILES = {
+  arri:   { name: "ARRI LogC4",       tint: [18, 22, 28] },
+  red:    { name: "RED IPP2",         tint: [22, 16, 26] },
+  kodak:  { name: "Kodak 2383",       tint: [30, 20, 12] },
+  noir:   { name: "Neo-Noir 青橙",    tint: [8, 26, 36]  },
+  bleach: { name: "Bleach Bypass",    tint: [20, 22, 22] }
+};
+
+let S = { ...DEFAULTS };
+let aspect = "16:9";
+let playhead = 0;
+let playing = false;
+let lastTs = 0;
+let dragging = null;
+let currentSessionId = null;
+let pollTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+function kelvinToRGB(k) {
+  const t = k / 100;
+  let r, g, b;
+  if (t <= 66) {
+    r = 255;
+    g = Math.max(0, Math.min(255, 99.47 * Math.log(t) - 161.12));
+    b = t <= 19 ? 0 : Math.max(0, Math.min(255, 138.52 * Math.log(t - 10) - 305.04));
+  } else {
+    r = Math.max(0, Math.min(255, 329.7 * Math.pow(t - 60, -0.1332)));
+    g = Math.max(0, Math.min(255, 288.12 * Math.pow(t - 60, -0.0755)));
+    b = 255;
+  }
+  return [Math.round(r), Math.round(g), Math.round(b)];
+}
+
+function distMeters(x1, y1, x2, y2) {
+  return Number((Math.hypot(x2 - x1, y2 - y1) * 10).toFixed(2));
+}
+
+function buildShotControlPlan() {
+  const d0 = distMeters(S.c0x, S.c0y, S.ax, S.ay);
+  const d1 = distMeters(S.c1x, S.c1y, S.ax, S.ay);
+  const lutName = (LUT_PROFILES[S.lut] || LUT_PROFILES.arri).name;
+  return {
+    schema_version: 1,
+    shot_id: S.shot_id,
+    duration: Number(S.duration),
+    fps: 24,
+    scene_setting: S.scene_setting,
+    constraints: [
+      "color_science:" + lutName,
+      "aspect_ratio:" + aspect
+    ],
+    camera: {
+      lens_mm: Number(S.lens_mm),
+      movement: S.movement,
+      distance_m: [d0, d1],
+      aperture: Number(S.aperture),
+      focus: S.focus
+    },
+    actor: {
+      identity: S.actor_id,
+      costume: S.actor_costume,
+      axis_side: S.axis_side,
+      gaze: S.gaze,
+      portraits: []
+    },
+    lighting: {
+      ambient_kelvin: Number(S.ambient_kelvin),
+      key_kelvin: Number(S.key_kelvin),
+      key_intensity: [Number(S.ki0), Number(S.ki1)],
+      description: S.light_desc
+    },
+    timeline: [
+      {
+        time: [0.0, Number(S.duration)],
+        action: S.beat_action,
+        subject: S.actor_id,
+        lighting_cue: lutName + " · key " + S.key_kelvin + "K"
+      }
+    ],
+    diffusion: {
+      num_inference_steps: Number(S.steps),
+      guidance_scale: Number(S.cfg),
+      flow_shift: Number(S.flow_shift),
+      text_embed_scale: Number(S.text_embed_scale),
+      prompt_blend_mode: "blend",
+      prompt_blend_curve: S.blend_curve,
+      negative_prompt: S.negative_prompt,
+      enable_video_timeline: true,
+      enable_mid_preview: true
+    },
+    preferred_mode: S.preferred_mode
+  };
+}
+
+function savePatch(patch) {
+  S = { ...S, ...patch };
+  syncUI();
+}
+
+function syncUI() {
+  document.getElementById("lensSlider").value = S.lens_mm;
+  document.getElementById("lensVal").textContent = S.lens_mm + "mm";
+  document.getElementById("apSlider").value = S.aperture;
+  document.getElementById("apVal").textContent = "f/" + Number(S.aperture).toFixed(1);
+  document.getElementById("durSlider").value = S.duration;
+  document.getElementById("durVal").textContent = S.duration + "s";
+  document.getElementById("focusInput").value = S.focus;
+
+  document.getElementById("ambK").value = S.ambient_kelvin;
+  document.getElementById("ambKVal").textContent = S.ambient_kelvin + "K";
+  document.getElementById("keyK").value = S.key_kelvin;
+  document.getElementById("keyKVal").textContent = S.key_kelvin + "K";
+  document.getElementById("ki0").value = S.ki0;
+  document.getElementById("ki0Val").textContent = Number(S.ki0).toFixed(2);
+  document.getElementById("ki1").value = S.ki1;
+  document.getElementById("ki1Val").textContent = Number(S.ki1).toFixed(2);
+  document.getElementById("lightDesc").value = S.light_desc;
+
+  document.getElementById("actorId").value = S.actor_id;
+  document.getElementById("actorCostume").value = S.actor_costume;
+  document.getElementById("axisSide").value = S.axis_side;
+  document.getElementById("gazeDir").value = S.gaze;
+  document.getElementById("sceneSetting").value = S.scene_setting;
+  document.getElementById("beatAction").value = S.beat_action;
+
+  document.getElementById("genMode").value = S.preferred_mode;
+  document.getElementById("stepsSlider").value = S.steps;
+  document.getElementById("stepsVal").textContent = S.steps;
+  document.getElementById("cfgSlider").value = S.cfg;
+  document.getElementById("cfgVal").textContent = Number(S.cfg).toFixed(1);
+  document.getElementById("shiftSlider").value = S.flow_shift;
+  document.getElementById("shiftVal").textContent = Number(S.flow_shift).toFixed(1);
+  document.getElementById("tesSlider").value = S.text_embed_scale;
+  document.getElementById("tesVal").textContent = Number(S.text_embed_scale).toFixed(2);
+  document.getElementById("blendCurve").value = S.blend_curve;
+  document.getElementById("negPrompt").value = S.negative_prompt;
+
+  for (const el of document.querySelectorAll("#lensPills .pill")) {
+    el.classList.toggle("active", Number(el.dataset.lens) === Number(S.lens_mm));
+  }
+  for (const el of document.querySelectorAll("#movePills .pill")) {
+    el.classList.toggle("active", el.dataset.move === S.movement);
+  }
+  for (const el of document.querySelectorAll("#lutPills .pill")) {
+    el.classList.toggle("active", el.dataset.lut === S.lut);
+  }
+
+  document.getElementById("irPreview").textContent = JSON.stringify(buildShotControlPlan(), null, 2);
+  drawAll();
+}
+
+function resizeCanvas(c) {
+  const rect = c.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(10, Math.floor(rect.width * dpr));
+  const h = Math.max(10, Math.floor(rect.height * dpr));
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  return { w, h, dpr };
+}
+
+function drawStage() {
+  const c = document.getElementById("stage");
+  const { w, h, dpr } = resizeCanvas(c);
+  const ctx = c.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W = w / dpr, H = h / dpr;
+
+  ctx.fillStyle = "#080a0f";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 10; i++) {
+    ctx.beginPath(); ctx.moveTo((W/10)*i, 0); ctx.lineTo((W/10)*i, H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, (H/10)*i); ctx.lineTo(W, (H/10)*i); ctx.stroke();
+  }
+
+  const ax = S.ax * W, ay = S.ay * H;
+  const c0x = S.c0x * W, c0y = S.c0y * H;
+  const c1x = S.c1x * W, c1y = S.c1y * H;
+  const lx = S.lx * W, ly = S.ly * H;
+  const cx = c0x + (c1x - c0x) * playhead;
+  const cy = c0y + (c1y - c0y) * playhead;
+
+  const [kr, kg, kb] = kelvinToRGB(S.key_kelvin);
+  const lgrad = ctx.createRadialGradient(lx, ly, 4, lx, ly, Math.min(W, H) * 0.45);
+  lgrad.addColorStop(0, `rgba(${kr},${kg},${kb},0.32)`);
+  lgrad.addColorStop(1, `rgba(${kr},${kg},${kb},0)`);
+  ctx.fillStyle = lgrad;
+  ctx.beginPath(); ctx.arc(lx, ly, Math.min(W, H) * 0.45, 0, Math.PI * 2); ctx.fill();
+
+  ctx.strokeStyle = `rgba(${kr},${kg},${kb},0.35)`;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(ax, ay); ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.strokeStyle = "rgba(16,185,129,0.22)";
+  ctx.setLineDash([3, 5]);
+  ctx.beginPath(); ctx.moveTo(0, ay); ctx.lineTo(W, ay); ctx.stroke();
+  ctx.setLineDash([]);
+
+  const aim = Math.atan2(ay - cy, ax - cx);
+  const fovRad = 2 * Math.atan(18 / S.lens_mm);
+  const coneLen = Math.hypot(ax - cx, ay - cy) + 60;
+  ctx.fillStyle = "rgba(245,158,11,0.10)";
+  ctx.strokeStyle = "rgba(245,158,11,0.45)";
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, coneLen, aim - fovRad / 2, aim + fovRad / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath(); ctx.moveTo(c0x, c0y); ctx.lineTo(c1x, c1y); ctx.stroke();
+  ctx.setLineDash([]);
+
+  function drawNode(x, y, r, color, label) {
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#0b0d12"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#0b0d12";
+    ctx.font = "700 10px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(label, x, y + 0.5);
+  }
+  drawNode(lx, ly, 10, "#fde047", "L");
+  drawNode(ax, ay, 12, "#10b981", "A");
+  drawNode(c1x, c1y, 10, "#38bdf8", "C1");
+  drawNode(c0x, c0y, 11, "#f59e0b", "C0");
+
+  const dNow = distMeters(cx / W, cy / H, S.ax, S.ay);
+  ctx.fillStyle = "rgba(255,255,255,0.65)";
+  ctx.font = "11px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(`DIST: ${dNow.toFixed(2)}m · FOV: ${Math.round(fovRad*180/Math.PI)}°`, 10, H - 10);
+  ctx.restore();
+}
+
+function drawViewfinder() {
+  const c = document.getElementById("viewfinder");
+  if (c.style.display === "none") return;
+  const { w, h, dpr } = resizeCanvas(c);
+  const ctx = c.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W = w / dpr, H = h / dpr;
+
+  ctx.fillStyle = "#040507";
+  ctx.fillRect(0, 0, W, H);
+
+  const ratio = aspect === "2.39:1" ? 2.39 : (aspect === "9:16" ? 9 / 16 : 16 / 9);
+  let fw = W - 16, fh = fw / ratio;
+  if (fh > H - 16) { fh = H - 16; fw = fh * ratio; }
+  const fx = (W - fw) / 2, fy = (H - fh) / 2;
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(fx, fy, fw, fh); ctx.clip();
+
+  const lut = LUT_PROFILES[S.lut] || LUT_PROFILES.arri;
+  const [ar, ag, ab] = kelvinToRGB(S.ambient_kelvin);
+  const [kr, kg, kb] = kelvinToRGB(S.key_kelvin);
+
+  const cx = S.c0x + (S.c1x - S.c0x) * playhead;
+  const cy = S.c0y + (S.c1y - S.c0y) * playhead;
+  const dist = Math.max(0.8, distMeters(cx, cy, S.ax, S.ay));
+
+  const jitterX = S.movement.includes("handheld") ? Math.sin(playhead * 34) * 3 : 0;
+  const jitterY = S.movement.includes("handheld") ? Math.cos(playhead * 29) * 2.5 : 0;
+  const craneY = S.movement.includes("crane") ? playhead * 18 : 0;
+
+  const bgGrad = ctx.createLinearGradient(fx, fy, fx, fy + fh);
+  bgGrad.addColorStop(0, `rgb(${Math.round(lut.tint[0]*0.8 + ar*0.09)}, ${Math.round(lut.tint[1]*0.8 + ag*0.09)}, ${Math.round(lut.tint[2]*0.9 + ab*0.12)})`);
+  bgGrad.addColorStop(0.62, `rgb(${Math.round(lut.tint[0]*0.5 + ar*0.06)}, ${Math.round(lut.tint[1]*0.5 + ag*0.06)}, ${Math.round(lut.tint[2]*0.6 + ab*0.08)})`);
+  bgGrad.addColorStop(1, "#090b10");
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(fx, fy, fw, fh);
+
+  const horizonY = fy + fh * 0.56 + craneY + jitterY;
+  ctx.strokeStyle = `rgba(${ar},${ag},${ab},0.16)`;
+  ctx.lineWidth = 1;
+  const panShift = (cx - S.ax) * fw * 0.9 + jitterX;
+  for (let i = -6; i <= 6; i++) {
+    ctx.beginPath();
+    ctx.moveTo(fx + fw / 2 - panShift * 0.25 + i * 18, horizonY);
+    ctx.lineTo(fx + fw / 2 - panShift * 1.1 + i * (fw * 0.24), fy + fh);
+    ctx.stroke();
+  }
+
+  const bokehR = Math.max(3, (18 - S.aperture) * 1.15);
+  const bokehAlpha = Math.max(0.12, 0.42 - S.aperture * 0.02);
+  for (const [sx, sy] of [[-0.36, -0.18], [-0.18, -0.09], [0.22, -0.15], [0.38, -0.06], [0.05, -0.22]]) {
+    const bx = fx + fw * (0.5 + sx) - panShift * 0.35;
+    const by = horizonY + fh * sy;
+    const g = ctx.createRadialGradient(bx, by, 1, bx, by, bokehR);
+    g.addColorStop(0, `rgba(${kr},${kg},${kb},${bokehAlpha})`);
+    g.addColorStop(1, `rgba(${kr},${kg},${kb},0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(bx, by, bokehR, 0, Math.PI * 2); ctx.fill();
+  }
+
+  const scale = Math.max(0.28, Math.min(2.2, (S.lens_mm / 38) * (3.2 / dist)));
+  const axisBias = S.axis_side === "left" ? -0.12 : (S.axis_side === "right" ? 0.12 : 0);
+  const actorX = fx + fw * (0.5 + axisBias) + jitterX;
+  const actorFootY = horizonY + fh * 0.28;
+  const bodyH = fh * 0.36 * scale;
+  const headR = bodyH * 0.14;
+  const headY = actorFootY - bodyH + headR;
+
+  const rimSide = S.lx < S.ax ? -1 : 1;
+  const keyI = S.ki0 + (S.ki1 - S.ki0) * playhead;
+
+  const aglow = ctx.createRadialGradient(actorX + rimSide * headR * 1.2, headY + bodyH * 0.2, 4, actorX, headY + bodyH * 0.2, bodyH * 0.75);
+  aglow.addColorStop(0, `rgba(${kr},${kg},${kb},${Math.min(0.45, 0.26 * keyI)})`);
+  aglow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = aglow;
+  ctx.beginPath(); ctx.arc(actorX, headY + bodyH * 0.2, bodyH * 0.75, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = "#161b26";
+  ctx.beginPath();
+  ctx.ellipse(actorX, headY + bodyH * 0.42, headR * 1.9, bodyH * 0.34, 0, Math.PI, 0, false);
+  ctx.lineTo(actorX + headR * 1.7, actorFootY);
+  ctx.lineTo(actorX - headR * 1.7, actorFootY);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath(); ctx.arc(actorX, headY, headR, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = `rgba(${kr},${kg},${kb},${Math.min(0.95, 0.65 * keyI)})`;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(actorX, headY, headR, rimSide < 0 ? Math.PI * 0.65 : -Math.PI * 0.35, rimSide < 0 ? Math.PI * 1.35 : Math.PI * 0.35);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(255,255,255,0.09)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 2; i++) {
+    ctx.beginPath(); ctx.moveTo(fx + fw * i / 3, fy); ctx.lineTo(fx + fw * i / 3, fy + fh); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(fx, fy + fh * i / 3); ctx.lineTo(fx + fw, fy + fh * i / 3); ctx.stroke();
+  }
+
+  ctx.fillStyle = "rgba(255,255,255,0.82)";
+  ctx.font = "600 10px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(`${S.lens_mm}mm  f/${Number(S.aperture).toFixed(1)}  ${S.movement.toUpperCase()}`, fx + 8, fy + 15);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#f59e0b";
+  ctx.fillText(`● REC  ${lut.name} · ${S.key_kelvin}K`, fx + fw - 8, fy + 15);
+  ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(255,255,255,0.65)";
+  ctx.fillText(`ACTOR: ${S.actor_id} (${S.axis_side} / ${S.gaze})`, fx + 8, fy + fh - 8);
+  ctx.textAlign = "right";
+  ctx.fillText(`MODE: ${S.preferred_mode.toUpperCase()} · CFG ${S.cfg}`, fx + fw - 8, fy + fh - 8);
+
+  ctx.restore();
+  ctx.strokeStyle = "#333c4f";
+  ctx.strokeRect(fx, fy, fw, fh);
+  ctx.restore();
+  document.getElementById("timecode").textContent = `${(playhead * S.duration).toFixed(1)}s / ${S.duration}s`;
+}
+
+function drawAll() {
+  drawViewfinder();
+  drawStage();
+}
+
+function showViewfinderMode(showClip) {
+  const vf = document.getElementById("viewfinder");
+  const vid = document.getElementById("clipPlayer");
+  document.getElementById("modeViewfinderBtn").classList.toggle("active", !showClip);
+  document.getElementById("modeClipBtn").classList.toggle("active", showClip);
+  vf.style.display = showClip ? "none" : "block";
+  vid.style.display = showClip ? "block" : "none";
+  if (!showClip) drawViewfinder();
+}
+
+document.getElementById("modeViewfinderBtn").addEventListener("click", () => showViewfinderMode(false));
+document.getElementById("modeClipBtn").addEventListener("click", () => showViewfinderMode(true));
+
+// Dragging on top-down stage
+const stageCanvas = document.getElementById("stage");
+function stageNorm(e) {
+  const r = stageCanvas.getBoundingClientRect();
+  return {
+    x: Math.max(0.05, Math.min(0.95, (e.clientX - r.left) / r.width)),
+    y: Math.max(0.05, Math.min(0.95, (e.clientY - r.top) / r.height))
+  };
+}
+stageCanvas.addEventListener("pointerdown", (e) => {
+  const p = stageNorm(e);
+  let best = null, bestD = 0.09;
+  for (const [id, hx, hy] of [["c0", S.c0x, S.c0y], ["c1", S.c1x, S.c1y], ["a", S.ax, S.ay], ["l", S.lx, S.ly]]) {
+    const d = Math.hypot(p.x - hx, p.y - hy);
+    if (d < bestD) { bestD = d; best = id; }
+  }
+  if (best) { dragging = best; stageCanvas.setPointerCapture(e.pointerId); }
+});
+stageCanvas.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  const p = stageNorm(e);
+  const patch = {};
+  if (dragging === "c0") { patch.c0x = Number(p.x.toFixed(3)); patch.c0y = Number(p.y.toFixed(3)); }
+  if (dragging === "c1") { patch.c1x = Number(p.x.toFixed(3)); patch.c1y = Number(p.y.toFixed(3)); }
+  if (dragging === "a")  { patch.ax  = Number(p.x.toFixed(3)); patch.ay  = Number(p.y.toFixed(3)); }
+  if (dragging === "l")  { patch.lx  = Number(p.x.toFixed(3)); patch.ly  = Number(p.y.toFixed(3)); }
+  savePatch(patch);
+});
+stageCanvas.addEventListener("pointerup", () => { dragging = null; });
+
+function activateTab(id) {
+  for (const el of document.querySelectorAll(".tab")) el.classList.toggle("active", el.dataset.tab === id);
+  for (const body of document.querySelectorAll(".tab-body")) {
+    body.style.display = body.id === "tab-" + id ? "flex" : "none";
+  }
+}
+document.getElementById("tabs").addEventListener("click", (e) => {
+  const t = e.target.closest(".tab");
+  if (t) activateTab(t.dataset.tab);
+});
+
+document.getElementById("aspectBar").addEventListener("click", (e) => {
+  const p = e.target.closest(".pill");
+  if (!p) return;
+  aspect = p.dataset.aspect;
+  for (const el of document.querySelectorAll("#aspectBar .pill")) el.classList.toggle("active", el === p);
+  syncUI();
+});
+document.getElementById("genrePresets").addEventListener("click", (e) => {
+  const btn = e.target.closest(".chip");
+  if (!btn || !PRESETS[btn.dataset.preset]) return;
+  for (const el of document.querySelectorAll("#genrePresets .chip")) el.classList.toggle("active", el === btn);
+  savePatch(PRESETS[btn.dataset.preset]);
+  showToast("已应用预设: " + btn.textContent);
+});
+document.getElementById("lensPills").addEventListener("click", (e) => {
+  const p = e.target.closest(".pill");
+  if (p) savePatch({ lens_mm: Number(p.dataset.lens) });
+});
+document.getElementById("movePills").addEventListener("click", (e) => {
+  const p = e.target.closest(".pill");
+  if (p) savePatch({ movement: p.dataset.move });
+});
+document.getElementById("lutPills").addEventListener("click", (e) => {
+  const p = e.target.closest(".pill");
+  if (p) savePatch({ lut: p.dataset.lut });
+});
+
+const bind = (id, key, num = false) => {
+  document.getElementById(id).addEventListener("input", (e) => {
+    savePatch({ [key]: num ? Number(e.target.value) : e.target.value });
+  });
+};
+bind("lensSlider", "lens_mm", true);
+bind("apSlider", "aperture", true);
+bind("durSlider", "duration", true);
+bind("focusInput", "focus");
+bind("ambK", "ambient_kelvin", true);
+bind("keyK", "key_kelvin", true);
+bind("ki0", "ki0", true);
+bind("ki1", "ki1", true);
+bind("lightDesc", "light_desc");
+bind("actorId", "actor_id");
+bind("actorCostume", "actor_costume");
+bind("axisSide", "axis_side");
+bind("gazeDir", "gaze");
+bind("sceneSetting", "scene_setting");
+bind("beatAction", "beat_action");
+bind("genMode", "preferred_mode");
+bind("stepsSlider", "steps", true);
+bind("cfgSlider", "cfg", true);
+bind("shiftSlider", "flow_shift", true);
+bind("tesSlider", "text_embed_scale", true);
+bind("blendCurve", "blend_curve");
+bind("negPrompt", "negative_prompt");
+
+// Transport
+const playBtn = document.getElementById("playBtn");
+const scrub = document.getElementById("scrub");
+playBtn.addEventListener("click", () => {
+  showViewfinderMode(false);
+  playing = !playing;
+  playBtn.textContent = playing ? "⏸ 暂停" : "▶ 预览运镜";
+  if (playing) { lastTs = performance.now(); requestAnimationFrame(tick); }
+});
+scrub.addEventListener("input", () => {
+  showViewfinderMode(false);
+  playhead = Number(scrub.value);
+  drawAll();
+});
+function tick(ts) {
+  if (!playing) return;
+  const dt = (ts - lastTs) / 1000;
+  lastTs = ts;
+  playhead = (playhead + dt / S.duration) % 1;
+  scrub.value = playhead;
+  drawAll();
+  requestAnimationFrame(tick);
+}
+
+// Realizer API integration
+async function loadCapabilities() {
+  try {
+    const res = await fetch("/api/cinema/capabilities");
+    const data = await res.json();
+    document.getElementById("backendBadge").textContent = `${data.h3_provider} · ${data.h3_model}`;
+  } catch (err) {
+    document.getElementById("backendBadge").textContent = "offline";
+  }
+}
+
+function renderCompileReport(data) {
+  const c = data.compiled;
+  const adapted = (c.dropped_or_adapted || []).length
+    ? `<div class="warn">降级/适配: ${c.dropped_or_adapted.join("；")}</div>`
+    : `<div class="ok">能力匹配完整，无降级</div>`;
+  const fb = (c.fallback_reasons || []).length
+    ? `<div class="warn">Fallback: ${c.fallback_reasons.join("；")}</div>`
+    : "";
+  document.getElementById("compileReport").innerHTML = `
+    <div><b>Provider:</b> ${data.provider} · <b>Mode:</b> ${c.plan.mode} · <b>Duration:</b> ${c.plan.duration}s</div>
+    ${adapted}${fb}
+    <div style="margin-top:6px; color:#cbd5e1;"><b>Compiled Prompt:</b><br/>${c.plan.prompt}</div>
+  `;
+}
+
+document.getElementById("compileBtn").addEventListener("click", async () => {
+  const provider = document.getElementById("providerSelect").value;
+  activateTab("ir");
+  document.getElementById("compileReport").textContent = "正在编译...";
+  try {
+    const res = await fetch("/api/cinema/compile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: buildShotControlPlan(), provider })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById("compileReport").innerHTML = `<div class="err">编译失败 (${res.status}): ${data.detail}</div>`;
+      return;
+    }
+    renderCompileReport(data);
+    showToast("Context IR 编译通过");
+  } catch (err) {
+    document.getElementById("compileReport").innerHTML = `<div class="err">请求失败: ${err}</div>`;
+  }
+});
+
+async function pollShot(sessionId, shotId) {
+  clearInterval(pollTimer);
+  const statusEl = document.getElementById("genStatus");
+  pollTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const shot = (data.shots || []).find((x) => x.id === shotId);
+      if (!shot) return;
+      statusEl.textContent = `状态: ${shot.status}`;
+      if (shot.status === "ready") {
+        clearInterval(pollTimer);
+        const vid = document.getElementById("clipPlayer");
+        vid.src = `/api/shots/${shotId}/clip?t=${Date.now()}`;
+        document.getElementById("modeClipBtn").disabled = false;
+        showViewfinderMode(true);
+        vid.play().catch(() => {});
+        showToast("片段生成完成！");
+        document.getElementById("generateBtn").disabled = false;
+      } else if (shot.status === "failed") {
+        clearInterval(pollTimer);
+        statusEl.textContent = `失败: ${shot.error || "unknown"}`;
+        showToast("生成失败");
+        document.getElementById("generateBtn").disabled = false;
+      }
+    } catch {}
+  }, 1200);
+}
+
+document.getElementById("generateBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("generateBtn");
+  const provider = document.getElementById("providerSelect").value;
+  btn.disabled = true;
+  document.getElementById("genStatus").textContent = "提交中...";
+  try {
+    const res = await fetch("/api/cinema/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        plan: buildShotControlPlan(),
+        provider,
+        session_id: currentSessionId
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById("genStatus").textContent = `错误: ${data.detail}`;
+      showToast("提交失败: " + data.detail);
+      btn.disabled = false;
+      return;
+    }
+    currentSessionId = data.session_id;
+    renderCompileReport(data);
+    document.getElementById("genStatus").textContent = `已提交 (${data.shot.id.slice(0, 8)})`;
+    showToast("已提交至 Realizer 引擎");
+    pollShot(data.session_id, data.shot.id);
+  } catch (err) {
+    document.getElementById("genStatus").textContent = "网络错误";
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("copyBtn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(buildShotControlPlan(), null, 2));
+    showToast("ShotControlPlan JSON 已复制");
+  } catch {
+    showToast("复制失败，请手动选中复制");
+  }
+});
+
+window.addEventListener("resize", drawAll);
+loadCapabilities();
+syncUI();
+</script>
+</body>
+</html>

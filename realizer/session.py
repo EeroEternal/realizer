@@ -471,6 +471,68 @@ class Engine:
         self.store.update_session(session)
         return shot
 
+    async def submit_plan(
+        self,
+        session_id: str,
+        plan: ShotPlan,
+        *,
+        intent: str = "",
+    ) -> Shot:
+        """Submit an already-compiled ShotPlan (e.g. from Cinema Studio / Context IR)."""
+        session, shots = self.get(session_id)
+        self._supersede_speculative(shots)
+
+        pending = [s for s in shots if s.status in PENDING and not s.speculative]
+        if len(pending) >= self.settings.max_pending_shots:
+            untracked = [s for s in pending if s.id not in self._tracked]
+            for shot in untracked:
+                self.spawn(self.run_shot(shot.id), shot.id)
+            detail = " re-attached to it; try again in a moment" if untracked else ""
+            raise EngineError(
+                f"{len(pending)} generation(s) already in flight; wait for them to finish{detail}"
+            )
+        real = [s for s in shots if not s.speculative and s.status != "superseded"]
+        if len(real) >= session.max_shots:
+            raise EngineError(f"session reached its cap of {session.max_shots} shots")
+
+        clamped = clamp_plan(plan, self.settings)
+        if (
+            clamped.mode == "i2v"
+            and not clamped.first_frame
+            and session.state.last_frame_path
+        ):
+            clamped.first_frame = session.state.last_frame_path
+
+        cost = estimate_shot_cost(clamped, self.settings)
+        if self.settings.budget_usd > 0:
+            spent = estimate_session_cost(shots, self.settings)
+            if spent + cost > self.settings.budget_usd + 1e-9:
+                raise EngineError(
+                    f"budget guard: about ${spent:.2f} spent + ${cost:.2f} for this shot "
+                    f"exceeds REALIZER_BUDGET_USD=${self.settings.budget_usd:.2f}"
+                )
+
+        shot = Shot(
+            session_id=session_id,
+            index=len(shots),
+            intent=intent or clamped.prompt[:200],
+            plan=clamped,
+            storyboard_prompt=clamped.prompt,
+            status="planned",
+        )
+        session.state.touch()
+
+        try:
+            shot.task_id = await self.h3.create(clamped)
+            shot.status = "submitted"
+        except H3Error as exc:
+            shot.status = "failed"
+            shot.error = str(exc)
+            shot.finished_at = time.time()
+        self.store.add_shot(shot)
+        self.store.update_session(session)
+        return shot
+
     async def run_shot(self, shot_id: str) -> Shot:
         shot = self.store.get_shot(shot_id)
         if shot is None:
