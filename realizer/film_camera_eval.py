@@ -46,7 +46,9 @@ def motion(frames):
     }
 
 
-def measure(path):
+def measure(path, stride=3):
+    if stride < 1:
+        raise ValueError("stride must be positive")
     cap = cv2.VideoCapture(str(path))
 
     def sampled():
@@ -55,7 +57,7 @@ def measure(path):
             ok, frame = cap.read()
             if not ok:
                 return
-            if i % 3 == 0:
+            if i % stride == 0:
                 h, w = frame.shape[:2]
                 small = cv2.resize(
                     frame, (672, round(672 * h / w)), interpolation=cv2.INTER_AREA
@@ -69,12 +71,24 @@ def measure(path):
         cap.release()
 
 
+def track_status(result, travel_m):
+    """Screen motion heuristic for static scenes with a level lateral move."""
+    if result["inlier_pct"] < 40:
+        return "inconclusive"
+    lateral = result["x_pct"] * (-1 if travel_m > 0 else 1)
+    if lateral < 1:
+        return "wrong_direction" if lateral <= -1 else "little_motion"
+    if max(abs(result["y_pct"]), abs(result["zoom_pct"])) > lateral:
+        return "off_axis"
+    return "matched"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("videos", type=Path, nargs="+")
-    print(
-        json.dumps({str(p): measure(p) for p in parser.parse_args().videos}, indent=2)
-    )
+    parser.add_argument("--stride", type=int, default=3)
+    args = parser.parse_args()
+    print(json.dumps({str(p): measure(p, args.stride) for p in args.videos}, indent=2))
 
 
 if __name__ == "__main__":

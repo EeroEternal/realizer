@@ -63,7 +63,7 @@ realizer-passes shot.json --index 1 --out run01 --tier turbo8 \
 ```
 
 native_dialogue 让模型生成英语或普通话原声，不能和配音字段 dialogue 混用。
-将 camera.path 设为 track 且省略 movement 时，自动生成向右横移描述。
+将 camera.path 设为 track 且省略 movement 时，正 travel_m 自动描述向右横移，负值描述向左横移。
 
 使用两个直连 FastH3 同步服务地址。输出目录必须是新目录。
 可额外指定 last_frame，或改用 reference_images 和两个 Ref2VA 服务。
@@ -169,3 +169,45 @@ torchrun --nproc_per_node=8 engine/server.py
 缩放变化和内点比例。相机向右平移时静态背景应向左移，x_pct 应为负。
 纹理不足、近景遮挡、切镜、视差和固定噪点会干扰估计。内点比例低时人工复核。
 该测量不能还原三维外参。
+
+## 方向对照训练与特征损失
+
+以下实验参数默认均为 0。每个实验应从冻结基座开始，给输出文件取新名称。
+验证集仍是清单最后一条，比较时保持清单、裁剪、噪声和损失定义相同。
+
+```bash
+python engine/train_h3_layers.py streets/manifest.json --kind camera --rank 32 \
+  --steps 40 --lr .001 --direction-weight .5 --out camera-next.safetensors
+python engine/train_h3_layers.py actor.json --kind actor --rank 16 \
+  --steps 15 --lr .0001 --face-weight 6 --feature-weight .15 --out actor-next.safetensors
+python engine/train_h3_layers.py cinema.json --kind cinema --ff --rank 16 \
+  --steps 25 --lr .0001 --feature-weight .25 --out cinema-next.safetensors
+```
+
+- 相机训练给同一视频、文本、时间步和噪声配两条相反轨迹。正向误差比反向误差
+  低不到 0.0005 时，加上按 direction-weight 加权的差额。静止或反转后完全相同
+  的射线不适合这项训练。导出要求正向误差低于冻结基线，同时 reverse_gap
+  为正值，即反向误差大于正向误差。仍需实拍确认位移方向。
+- 角色训练从预测速度还原干净潜变量，比较脸框内各 token 与目标特征的余弦距离。
+  它没有使用专门的人脸识别网络。每条记录都要给 face_box，face-weight 要大于 1。
+- 电影风格训练比较归一化潜变量的通道相关矩阵。它对纹理统计敏感，无法评判
+  动作表演、历史准确性或电影叙事。三类训练的损失数值不能横向比较。
+
+## 对照镜头验收
+
+```bash
+python -m realizer.film_face_eval actor.jpg base.mp4 tuned.mp4 --stride 3
+python -m realizer.film_camera_eval off.mp4 on.mp4 --stride 1
+```
+
+角色对照要求同帧率、同帧数、单人、固定首帧和种子。需要本地 MediaPipe face.task。
+工具只在所有版本均检测到一张可用脸的帧上计算分数。检查每个版本 detected 和
+共同帧数 matched，掉检会改变样本分布。appearance_median 为与参考图外观相似度
+的中位数。paired_delta_median 先逐帧减去首个视频的相似度再取中位数。
+sharpness_median 反映面部局部边缘强度，噪声和锐化同样会推高它。
+
+对静态街景横移可在 realizer-passes 上加 `--verify-track`，独立于 `--camera`。
+两个阶段均逐帧测量。默认判据为平均内点比例至少 40%，背景向预期方向移动
+至少画宽的 1%，且水平位移百分比不小于纵向位移和缩放的绝对百分比。
+若已选镜头未通过，改选通过检查的最高分候选。全部未通过时停止并保留 report.json。
+这些阈值是经验值。大面积移动前景、低纹理、切镜或刻意复合运镜请关闭此检查。

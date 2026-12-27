@@ -46,6 +46,41 @@ def check_dialogue(record, model, *, align=False):
     record["selected"] = best["name"]
 
 
+def check_track(record, travel_m):
+    from .film_camera_eval import measure, track_status
+
+    valid = []
+    for take in record["takes"]:
+        if not take.get("eligible") or take.get("status") not in (
+            "selected",
+            "alternate",
+        ):
+            continue
+        try:
+            result = measure(take["path"], stride=1)
+            status = track_status(result, travel_m)
+        except ValueError as exc:
+            result, status = {"reason": str(exc)}, "inconclusive"
+        take["track"] = {**result, "status": status}
+        if status == "matched":
+            valid.append(take)
+            take["status"] = "alternate"
+        else:
+            take.update(eligible=False, status="rejected")
+            take["notes"].append(f"lateral tracking: {status}")
+    if not valid:
+        record.pop("selected", None)
+        raise ValueError("no candidate passed lateral camera tracking")
+    best = next((t for t in valid if t["name"] == record.get("selected")), None)
+    if best is None:
+        best = max(valid, key=lambda t: t["score"])
+    best["status"] = "selected"
+    record["selected"] = best["name"]
+    record.pop("before_after", None)
+    if best.get("before_after"):
+        record["before_after"] = best["before_after"]
+
+
 async def shoot(
     project,
     index,
@@ -58,6 +93,7 @@ async def shoot(
     flow=False,
     base_steps=24,
     camera=False,
+    verify_track=False,
     dialogue_model=None,
     align_audio=False,
 ):
@@ -68,6 +104,8 @@ async def shoot(
     if dialogue_model and not dialogue_model.is_file():
         raise FileNotFoundError(dialogue_model)
     shot = project.shots[index - 1]
+    if verify_track and shot.camera.path != "track":
+        raise ValueError("--verify-track requires a track camera path")
     if shot.sources or not 5 <= shot.duration <= 14:
         raise ValueError("expected a generated 5–14 second H3 shot")
     refs = list(map(str, shot.reference_images))
@@ -162,6 +200,11 @@ async def shoot(
                     )
                 finally:
                     checkpoint()
+            if verify_track:
+                try:
+                    check_track(record, shot.camera.travel_m)
+                finally:
+                    checkpoint()
             selected = next(
                 t for t in record["takes"] if t["name"] == record["selected"]
             )
@@ -184,6 +227,11 @@ def main():
     cli.add_argument("--base-steps", choices=(24, 32, 50), type=int, default=24)
     cli.add_argument("--vision", action="store_true")
     cli.add_argument("--camera", action="store_true")
+    cli.add_argument(
+        "--verify-track",
+        action="store_true",
+        help="Require dominant lateral background motion in the intended direction",
+    )
     cli.add_argument(
         "--dialogue-model",
         type=Path,

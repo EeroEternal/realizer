@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from h3_camera import token_rays
 from h3_layers import Branches, face_weights
+from h3_objectives import contrast_step, feature_loss, reverse_path
 from safetensors.torch import save_file
 from train_h3_head import load_models, prepare
 
@@ -26,6 +27,8 @@ def train(
     ff=False,
     size=(320, 192),
     face_weight=1.0,
+    feature_weight=0.0,
+    direction_weight=0.0,
 ):
     width, height = size
     if any(n <= 0 or n % 32 for n in size):
@@ -47,12 +50,21 @@ def train(
         kind != "actor" or any("face_box" not in row for row in rows)
     ):
         raise ValueError("face weighting requires actor clips with face_box")
+    if not 0 <= direction_weight <= 1 or (direction_weight and kind != "camera"):
+        raise ValueError("direction weight requires camera and must be in [0,1]")
+    if not 0 <= feature_weight <= 1 or (
+        feature_weight and (kind == "camera" or (kind == "actor" and face_weight <= 1))
+    ):
+        raise ValueError(
+            "feature weight requires cinema or a face-weighted actor and must be in [0,1]"
+        )
     torch.manual_seed(42)
     model.requires_grad_(False)
     branches = Branches(model, layers, rank, kind, ff).to(model.device)
     optimizer = torch.optim.AdamW(branches.parameters(), lr=lr)
     cache = []
     weights = []
+    reversed_rays = []
     for row in rows:
         item = prepare(pipe, text, vae, model, row, size)
         if face_weight != 1:
@@ -60,15 +72,23 @@ def train(
                 face_weights(item[2][item[4]], row["face_box"], face_weight).cpu()
             )
         ray = token_rays(row["camera"], item[2][item[4]]) if kind == "camera" else None
+        if direction_weight:
+            opposite = token_rays(reverse_path(row["camera"]), item[2][item[4]])
+            if torch.allclose(opposite, ray):
+                raise ValueError("direction training requires moving camera paths")
+            reversed_rays.append(opposite.cpu())
         cache.append(
             tuple(t.cpu() for t in item) + (ray.cpu() if ray is not None else None,)
         )
 
-    def loss(index, t, seed):
+    def loss(index, t, seed, reverse=False):
         clean, emb, pos, tags, vid, aud, txt, ray = (
             x.to(model.device) if x is not None else None for x in cache[index]
         )
-        branches.camera = (vid, ray)
+        branches.camera = (
+            vid,
+            reversed_rays[index].to(model.device) if reverse else ray,
+        )
         g = torch.Generator(device=model.device).manual_seed(seed)
         noise = torch.randn(clean.shape, device=model.device, generator=g)
         xt = clean * t + noise * (1 - t)
@@ -95,19 +115,28 @@ def train(
             return_dict=False,
         )[0][0]
         error = (pred.float() - (clean - noise)).square()
-        if weights:
-            return (error.mean(dim=-1) * weights[index].to(error.device)).mean()
-        return error.mean()
+        weight = weights[index].to(error.device) if weights else None
+        base = (
+            (error.mean(dim=-1) * weight).mean() if weight is not None else error.mean()
+        )
+        if feature_weight:
+            estimate = xt.float() + (1 - t) * pred.float()
+            base = base + feature_weight * feature_loss(kind, estimate, clean, weight)
+        return base
 
     @torch.no_grad()
-    def validate():
+    def validate(reverse=False):
         return (
-            sum(loss(-1, t, 9000 + i).item() for i, t in enumerate((0.25, 0.5, 0.75)))
+            sum(
+                loss(-1, t, 9000 + i, reverse).item()
+                for i, t in enumerate((0.25, 0.5, 0.75))
+            )
             / 3
         )
 
     before = best = validate()
     selected = 0
+    best_gap = 0.0
     state = None
     print("baseline", before, flush=True)
     checkpointed = model.is_gradient_checkpointing
@@ -116,16 +145,25 @@ def train(
         branches.attach(model)
         for i in range(steps):
             optimizer.zero_grad(set_to_none=True)
-            err = loss(i % (len(rows) - 1), 0.1 + 0.8 * torch.rand(()).item(), 100 + i)
-            err.backward()
+            args = (i % (len(rows) - 1), 0.1 + 0.8 * torch.rand(()).item(), 100 + i)
+            if direction_weight:
+                contrast_step(
+                    lambda a=args: loss(*a),
+                    lambda a=args: loss(*a, reverse=True),
+                    direction_weight,
+                )
+            else:
+                loss(*args).backward()
             torch.nn.utils.clip_grad_norm_(
                 branches.parameters(), 1.0, error_if_nonfinite=True
             )
             optimizer.step()
             if (i + 1) % 5 == 0 or i + 1 == steps:
                 score = validate()
-                print(kind, i + 1, score, flush=True)
-                if score < best:
+                gap = validate(reverse=True) - score if direction_weight else 0.0
+                print(kind, i + 1, score, "reverse_gap", gap, flush=True)
+                if score < best and (not direction_weight or gap > 0):
+                    best_gap = gap
                     best = score
                     selected = i + 1
                     state = {
@@ -153,6 +191,7 @@ def train(
         "baseline": before,
         "best": best,
         "selected_step": selected,
+        "reverse_gap": best_gap if direction_weight else None,
         "exported": bool(state),
     }
 
@@ -168,6 +207,8 @@ def main():
     p.add_argument("--steps", type=int, default=24)
     p.add_argument("--lr", type=float, default=0.0002)
     p.add_argument("--face-weight", type=float, default=1.0)
+    p.add_argument("--feature-weight", type=float, default=0.0)
+    p.add_argument("--direction-weight", type=float, default=0.0)
     p.add_argument("--ff", action="store_true")
     p.add_argument("--size", type=int, nargs=2, default=[320, 192])
     opts = vars(p.parse_args())

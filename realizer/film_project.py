@@ -110,13 +110,19 @@ class Blocking(Spec):
 
 class Camera(Spec):
     path: Literal["manual", "locked", "push", "pull", "track", "orbit", "crane"] = "manual"
-    travel_m: float = Field(default=1.2, gt=0, le=50)
+    travel_m: float = Field(default=1.2, ge=-50, le=50)
     arc_deg: float = Field(default=35, ge=-175, le=175)
     lens_mm: float = Field(default=50, ge=8, le=300)
     start: Point = (0, -6, 1.6)
     end: Point = (0, -4, 1.6)
     target: Point = (0, 0, 1)
     movement: str = "slow dolly in"
+
+    @model_validator(mode="after")
+    def check_travel(self):
+        if self.travel_m == 0 or (self.travel_m < 0 and self.path != "track"):
+            raise ValueError("only track permits negative travel, zero travel is invalid")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -132,6 +138,15 @@ class Camera(Spec):
             "crane": "crane upward while keeping the subject in frame",
         }
         path = value.get("path")
+        if path == "track":
+            try:
+                if float(value.get("travel_m", 1.2)) < 0:
+                    directions["track"] = (
+                        "track left parallel to the subject, background slides right, "
+                        "maintain altitude and distance"
+                    )
+            except (ValueError, TypeError):
+                return value
         if path in directions:
             return {**value, "movement": directions[path]}
         return value
