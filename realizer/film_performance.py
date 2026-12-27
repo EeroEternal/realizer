@@ -220,7 +220,7 @@ def phrase_timing(samples, audio, fps, phones, width, height):
     return phrases
 
 
-def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, vad_model: Path | None = None, phones=None) -> dict:
+def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, face_boxes=False, vad_model: Path | None = None, phones=None) -> dict:
     import cv2
     import mediapipe as mp
 
@@ -254,9 +254,15 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
                 shapes = result.face_blendshapes
                 sample = signals(shapes[0]) if len(shapes) == 1 else {}
                 samples.append({k: round(v, 4) if v is not None else None for k, v in sample.items()})
-                if lips and len(result.face_landmarks) == 1:
+                if (lips or face_boxes) and len(result.face_landmarks) == 1:
                     face = result.face_landmarks[0]
-                    samples[-1]["lips"] = [(face[i].x, face[i].y, face[i].z) for i in (61,291,13,14)]
+                    if lips:
+                        samples[-1]["lips"] = [(face[i].x, face[i].y, face[i].z) for i in (61,291,13,14)]
+                    if face_boxes:
+                        samples[-1]["face_box"] = [
+                            min(p.x for p in face), min(p.y for p in face),
+                            max(p.x for p in face), max(p.y for p in face),
+                        ]
         if not samples or len(samples) != int(capture.get(cv2.CAP_PROP_FRAME_COUNT)):
             raise MediaError("incomplete video decode")
     finally:

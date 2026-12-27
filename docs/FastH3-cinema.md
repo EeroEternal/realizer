@@ -299,3 +299,35 @@ realizer-performance shot.mp4 --dialogue shot.mp4 --model data/models/face.task 
 output_timing.full 是对导出视频的复测，output_timing.phrases 给出每个区间的
 下颌与唇间距测量。正值表示声音晚于动作。短句或含糊的相关峰会标记为
 inconclusive，分句数据不会覆盖全片结论。
+
+## 单人对白的独立音画复核
+
+用 [SyncNet](https://github.com/joonson/syncnet_python) 检查一段连续、固定帧率、
+音视频均从零开始的单人对白。先切出镜头，尽量使用干净的人声。多人对话、
+切镜、配乐或长静音可能产生错误的最低点。此命令只输出 JSON，不改动视频或原有验收结果。
+
+在已安装 MediaPipe 和 OpenCV 的独立分析环境里准备 CPU 版 PyTorch、
+SciPy 和 `python_speech_features==0.6`。将上游源码目录加入 PYTHONPATH，
+无需运行上游的检测器。使用官方 [v2 权重](https://www.robots.ox.ac.uk/~vgg/software/lipsync/data/syncnet_v2.model)，
+本次文件 SHA256 为 `961e8696f888fce4f3f3a6c3d5b3267cf5b343100b238e79b2659bff2c605442`。
+本次使用 PyTorch 2.8.0+cpu 读取旧格式权重，始终使用 `weights_only=True`。
+
+```bash
+git clone https://github.com/joonson/syncnet_python.git data/syncnet_python
+git -C data/syncnet_python checkout 907c0b579c2e2d83f0eae1b2ac9e720cde4e5623
+PYTHONPATH="$PWD/data/syncnet_python:$PYTHONPATH" OMP_NUM_THREADS=4 \
+  python -m realizer.film_syncnet dialogue.mp4 --model data/models/face.task \
+  --weights data/models/syncnet_v2.model --alignment performance.json --controls > sync.json
+```
+
+可省略 `--alignment` 只测全段。分句需要同一时间线的表演报告中有
+`aligned.phones`，音素间隔至少 550 ms 时分句。以 25 fps 取连续五帧，
+按窗口中心归属句子。在 ±320 ms 范围内以 40 ms 为一步，用同一批有效
+画面窗口比较音画特征距离，排除缺脸及多脸窗口。正值表示声音晚于画面。
+
+`candidate_ms` 只在得到候选时提供。窗口少于 10 个或覆盖率低于 80%、
+画面特征静止、最低点在边界、距离中位数与最低点差小于 0.5 或相隔至少
+120 ms 的竞争点距离差小于 0.2 时不提供候选。这些是实验阈值，未做跨片标定。
+`--controls` 从原始 PCM 分别提前和延后 120 ms 并重新计算音频特征。
+只有两次候选移动方向正确且误差均不超过 40 ms 才标记 `shift_check=consistent`。
+这只能验证相对偏移响应，无法证明口型正确或绝对同步，禁止据此自动平移声音。
