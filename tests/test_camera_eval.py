@@ -157,3 +157,26 @@ def test_mid_shot_reversal_despite_correct_endpoint():
     assert steady["x_linear_max_error_pct"] < 0.1
     assert reverse["x_backtrack_pct"] == pytest.approx(1.25, abs=0.1)
     assert reverse["x_linear_max_error_pct"] == pytest.approx(1.25, abs=0.1)
+
+
+def test_anchor_tracks_structure_despite_foreground_shift():
+    from realizer.film_camera_eval import anchor_motion
+
+    first = np.random.default_rng(8).integers(0, 256, (320, 640), dtype=np.uint8)
+    last = np.roll(first, 40, axis=1)
+    last[:160] = np.roll(first[:160], -64, axis=1)
+    result = anchor_motion(first, last, [200, 20, 240, 120])
+    assert result["status"] == "measured"
+    assert result["x_pct"] == pytest.approx(-10, abs=0.1)
+    assert abs(result["zoom_pct"]) < 0.1
+
+
+def test_anchor_rejects_bad_box_and_blank_image():
+    from realizer.film_camera_eval import anchor_motion
+
+    blank = np.zeros((128, 128), dtype=np.uint8)
+    with pytest.raises(ValueError, match="anchor"):
+        anchor_motion(blank, blank, (110, 0, 50, 50))
+    result = anchor_motion(blank, blank, (0, 0, 100, 100))
+    assert result["status"] == "inconclusive"
+    assert "zoom_pct" not in result

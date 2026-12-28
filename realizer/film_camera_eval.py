@@ -54,10 +54,61 @@ def motion(frames):
     }
 
 
-def measure(path, stride=3):
+def anchor_motion(first, last, box):
+    """Compare the same rigid landmark at the endpoints, independently of foreground flow."""
+    if first.shape != last.shape:
+        raise ValueError("frame dimensions changed")
+    h, w = first.shape
+    x, y, width, height = box
+    if min(x, y) < 0 or min(width, height) < 16 or x + width > w or y + height > h:
+        raise ValueError("anchor must be inside the first frame and at least 16x16")
+    mask = np.zeros_like(first)
+    mask[y : y + height, x : x + width] = 255
+    sift = cv2.SIFT_create(contrastThreshold=0.02)
+    a, da = sift.detectAndCompute(first, mask)
+    b, db = sift.detectAndCompute(last, None)
+    result = {"status": "inconclusive", "box": list(box)}
+    if da is None or db is None or len(db) < 2:
+        return result
+    pairs = [
+        m
+        for m, n in cv2.BFMatcher().knnMatch(da, db, k=2)
+        if m.distance < 0.75 * n.distance
+    ]
+    # Repeated roof tiles can map multiple points to the same destination.
+    unique = {m.trainIdx: m for m in sorted(pairs, key=lambda m: -m.distance)}
+    if len(unique) < 8:
+        return result
+    src = np.float32([a[m.queryIdx].pt for m in unique.values()])
+    dst = np.float32([b[m.trainIdx].pt for m in unique.values()])
+    transform, valid = cv2.estimateAffinePartial2D(src, dst, ransacReprojThreshold=3)
+    if transform is None:
+        return result
+    points = src[valid.ravel() == 1]
+    result.update(matches=len(src), inliers=len(points))
+    if (
+        len(points) < 8
+        or len(points) < 0.2 * len(src)
+        or np.any(np.ptp(points, axis=0) < np.array([width, height]) * 0.3)
+    ):
+        return result
+    center = np.array([x + width / 2, y + height / 2, 1])
+    dx, dy = transform @ center - center[:2]
+    return dict(
+        result,
+        status="measured",
+        x_pct=round(float(100 * dx / w), 2),
+        y_pct=round(float(100 * dy / h), 2),
+        zoom_pct=round(float(100 * (np.linalg.norm(transform[:, 0]) - 1)), 2),
+    )
+
+
+def measure(path, stride=3, *, anchor=None):
     if stride < 1:
         raise ValueError("stride must be positive")
     cap = cv2.VideoCapture(str(path))
+
+    endpoints = []
 
     def sampled():
         i = 0
@@ -65,6 +116,12 @@ def measure(path, stride=3):
             ok, frame = cap.read()
             if not ok:
                 return
+            if anchor is not None:
+                if i == 0:
+                    endpoints.append(frame)
+                    endpoints.append(frame)
+                else:
+                    endpoints[-1] = frame
             if i % stride == 0:
                 h, w = frame.shape[:2]
                 small = cv2.resize(
@@ -74,7 +131,11 @@ def measure(path, stride=3):
             i += 1
 
     try:
-        return motion(sampled())
+        result = motion(sampled())
+        if anchor is not None:
+            first, last = (cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in endpoints)
+            result["anchor"] = anchor_motion(first, last, anchor)
+        return result
     finally:
         cap.release()
 
@@ -95,8 +156,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("videos", type=Path, nargs="+")
     parser.add_argument("--stride", type=int, default=3)
+    parser.add_argument(
+        "--anchor",
+        nargs=4,
+        type=int,
+        metavar=("X", "Y", "W", "H"),
+        help="rigid landmark rectangle in first-frame pixels",
+    )
     args = parser.parse_args()
-    print(json.dumps({str(p): measure(p, args.stride) for p in args.videos}, indent=2))
+    print(
+        json.dumps(
+            {str(p): measure(p, args.stride, anchor=args.anchor) for p in args.videos},
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
