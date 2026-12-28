@@ -1623,11 +1623,19 @@ class FastH3Transformer(nn.Module):
             full_text_mask[text_indices] = True
             local_text_mask = full_text_mask[start:end]
 
+        actor_weights = kw.get("actor_weights")
+        if actor_weights is not None:
+            from h3_layers import add_actor, local_actor
+            actor_selection = local_actor(
+                video_indices[-len(actor_weights):], actor_weights, start, s_local
+            )
         rays = kw.get("layer_rays")
         if rays is not None:
             from h3_layers import add_camera
             target_rows = video_indices[-len(rays):]
         for lid, block in enumerate(self.transformer_blocks):
+            if actor_weights is not None and str(lid) in self.actor_layers:
+                h_local = add_actor(h_local, actor_selection, self.actor_layers[str(lid)])
             if rays is not None and str(lid) in self.camera_layers:
                 h_local = add_camera(h_local, target_rows, rays, self.camera_layers[str(lid)], start)
             mod = block.get_adaln(temb, cache_key)

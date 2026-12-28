@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from h3_camera import token_rays
-from h3_layers import Branches, face_weights
+from h3_layers import Branches, actor_mask, face_weights, local_actor
 from h3_objectives import (
     contrast_step,
     feature_loss,
@@ -53,8 +53,12 @@ def train(
         raise ValueError("validation clip reused")
     if kind == "camera" and any("camera" not in r for r in rows):
         raise ValueError("camera poses required")
+    memory = kind == "actor_memory"
+    if memory and (ff or not 1 < face_weight <= 32):
+        raise ValueError("actor memory requires --face-weight > 1 and no --ff")
     if face_weight != 1 and (
-        kind != "actor" or any("face_box" not in row for row in rows)
+        kind not in ("actor", "actor_memory")
+        or any("face_box" not in row for row in rows)
     ):
         raise ValueError("face weighting requires actor clips with face_box")
     if not 0 <= direction_weight <= 1 or (direction_weight and kind != "camera"):
@@ -75,13 +79,27 @@ def train(
     optimizer = torch.optim.AdamW(branches.parameters(), lr=lr)
     cache = []
     weights = []
+    masks = []
     reversed_rays = []
     mappings = []
     for row in rows:
         item = prepare(pipe, text, vae, model, row, size)
         if track_weight:
             mappings.append(track_grid(item[2][item[4]], row["tracks"]))
-        if face_weight != 1:
+        if memory:
+            mask = actor_mask(
+                item[2][item[4]],
+                {
+                    "box": row["face_box"],
+                    "end_box": row.get("end_face_box", row["face_box"]),
+                },
+            )
+            if not mask.any() or (mask > 0).all():
+                raise ValueError("actor box must cover part of the video grid")
+            masks.append(mask.cpu())
+            weight = 1 + (face_weight - 1) * mask
+            weights.append((weight / weight.mean()).cpu())
+        elif face_weight != 1:
             weights.append(
                 face_weights(item[2][item[4]], row["face_box"], face_weight).cpu()
             )
@@ -99,6 +117,8 @@ def train(
         clean, emb, pos, tags, vid, aud, txt, ray = (
             x.to(model.device) if x is not None else None for x in cache[index]
         )
+        if memory:
+            branches.actor = local_actor(vid, masks[index].to(vid.device), 0, len(tags))
         branches.camera = (
             vid,
             reversed_rays[index].to(model.device) if reverse else ray,
@@ -138,7 +158,9 @@ def train(
         if track_weight:
             base = base + track_weight * track_loss(estimate, clean, mappings[index])
         if feature_weight:
-            base = base + feature_weight * feature_loss(kind, estimate, clean, weight)
+            base = base + feature_weight * feature_loss(
+                "actor" if memory else kind, estimate, clean, weight
+            )
         return base
 
     @torch.no_grad()
@@ -196,7 +218,9 @@ def train(
             state,
             str(out),
             metadata={
-                "format_version": "realizer-layers-1",
+                "format_version": "realizer-actor-memory-1"
+                if memory
+                else "realizer-layers-1",
                 "kind": kind,
                 "partition": "transformer",
                 "alpha": str(rank),
@@ -218,7 +242,9 @@ def main():
     p.add_argument("manifest", type=Path)
     p.add_argument("--root", default="/models/MiniMax-H3")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--kind", required=True, choices=("actor", "cinema", "camera"))
+    p.add_argument(
+        "--kind", required=True, choices=("actor", "actor_memory", "cinema", "camera")
+    )
     p.add_argument("--rank", type=int, choices=(8, 16, 32, 64), default=16)
     p.add_argument("--layers", type=int, nargs="+", default=[8, 24, 40])
     p.add_argument("--steps", type=int, default=24)

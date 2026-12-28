@@ -50,6 +50,9 @@ CAMERA_PATH = os.environ.get("H3_CAMERA_ADAPTER")
 LAYER_PATHS = [p for p in os.environ.get("H3_LAYER_LORA", "").split(os.pathsep) if p]
 RAY_PATH = os.environ.get("H3_LAYER_CAMERA")
 PROFILE.validate_adapters(LAYER_PATHS, CAMERA_PATH, RAY_PATH)
+ACTOR_PATH = os.environ.get("H3_ACTOR_MEMORY")
+if ACTOR_PATH and PROFILE.reference:
+    raise ValueError("H3_ACTOR_MEMORY requires H3_PARTITION=fl2va")
 PORT = int(os.environ.get("H3_PORT", "8003"))
 USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
@@ -278,6 +281,7 @@ class DistributedDiTProxy(torch.nn.Module):
         self.device = local_model.device
         self.diffuse_time_s = 0.0
         self.control = DiffusionControlState()
+        self.actor_region = self.actor_weights = None
         self.camera_spec = self.camera_head = self.camera_tokens = None
         self.active_kv_spec: dict[str, Any] | None = None
         self.last_captured_kv: dict[int, dict[str, torch.Tensor]] = {}
@@ -360,6 +364,17 @@ class DistributedDiTProxy(torch.nn.Module):
         tl_meta, rg_meta, extra_tensors = self._build_spatiotemporal_payload()
 
         eff_attn_kwargs = dict(attention_kwargs or {})
+        actor_index = None
+        if self.actor_region is not None:
+            if self.actor_weights is None:
+                from h3_layers import actor_mask
+                target = video_indices[video_indices > audio_indices.max()]
+                self.actor_weights = actor_mask(position_ids[target], self.actor_region)
+                if not self.actor_weights.any():
+                    raise ValueError("actor region missed the target video grid")
+            actor_index = len(extra_tensors)
+            extra_tensors.append(self.actor_weights)
+            eff_attn_kwargs["actor_weights"] = self.actor_weights
         ray_index = None
         if self.camera_spec is not None:
             # The layout packs anchor video tokens before audio, then target video.
@@ -432,6 +447,7 @@ class DistributedDiTProxy(torch.nn.Module):
                 "kv_meta": kv_meta,
                 "extra_meta": extra_meta,
                 "ray_index": ray_index,
+                "actor_index": actor_index,
                 "canonical_plan": canon_plan,
                 "sp_plan_digest": sp_digest,
             }
@@ -549,6 +565,8 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
                 et = torch.empty(shape, dtype=dt, device=device)
                 dist.broadcast(et, src=0)
                 extra_tensors.append(et)
+            if step_ctrl.get("actor_index") is not None:
+                attn_kw["actor_weights"] = extra_tensors[step_ctrl["actor_index"]]
             if step_ctrl.get("ray_index") is not None:
                 attn_kw["layer_rays"] = extra_tensors[step_ctrl["ray_index"]]
             if step_ctrl.get("tl_meta"):
@@ -626,6 +644,9 @@ def main() -> None:
         layer_kinds.append(kind)
     sp_group = dist.group.WORLD
     fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
+    if ACTOR_PATH:
+        from h3_layers import load_actor
+        fast_tr.actor_layers = load_actor(ACTOR_PATH, fast_tr)
     if RAY_PATH:
         from h3_layers import load_camera
         fast_tr.camera_layers = load_camera(RAY_PATH, fast_tr)
@@ -720,6 +741,7 @@ def main() -> None:
             "camera_adapter": bool(CAMERA_PATH or RAY_PATH),
             "layer_adapters": layer_kinds,
             "layer_camera": bool(RAY_PATH),
+            "actor_memory": bool(ACTOR_PATH),
             "world_size": world_size,
             "num_transformer_layers": num_layers,
             "kv_cache_entries": len(server_kv_cache),
@@ -865,6 +887,17 @@ def main() -> None:
                 print(f"[FastH3] prompt encode fallback: {exc}", flush=True)
                 return None
 
+        actor = extra.get("actor_region")
+        if actor is not None:
+            from h3_layers import actor_spec
+            try:
+                _, _, strength = actor_spec(actor)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if strength == 0:
+                actor = None
+            elif not ACTOR_PATH:
+                raise HTTPException(status_code=422, detail="actor memory unavailable")
         camera = extra.get("camera_rays")
         if camera is not None:
             if not RAY_PATH and proxy.camera_head is None:
@@ -875,6 +908,8 @@ def main() -> None:
             except (TypeError, KeyError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=422, detail="invalid camera trajectory") from exc
         async with infer_lock:
+            proxy.actor_region = actor
+            proxy.actor_weights = None
             proxy.camera_spec = camera
             proxy.camera_tokens = None
             t_start = time.perf_counter()
@@ -1104,6 +1139,7 @@ def main() -> None:
             "X-H3-Quality": PROFILE.quality,
             "X-H3-Head-Adapter": adapter_kind,
             "X-H3-Layer-Adapters": ",".join(layer_kinds) or "none",
+            "X-H3-Actor-Memory": "on" if actor is not None else "off",
             "X-H3-Layer-Camera": "on" if RAY_PATH and camera is not None else "off",
             "X-H3-Camera": "rays" if camera is not None else "none",
             "X-Reference-Count": str(len(ref_pil_images)),

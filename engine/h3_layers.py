@@ -1,5 +1,8 @@
 """Trainable low-rank attention branches and token-aligned camera controls."""
 
+import math
+
+import torch
 from safetensors import safe_open
 from torch import nn
 
@@ -13,6 +16,102 @@ class LowRank(nn.Module):
 
     def forward(self, module, args, output):
         return output + self.b(self.a(args[0].float())).to(output.dtype)
+
+
+class ActorMemory(nn.Module):
+    """A per-actor dictionary shared by all frames at one DiT depth."""
+
+    def __init__(self, dim, rank):
+        super().__init__()
+        self.query = nn.Linear(dim, rank, bias=False)
+        self.keys = nn.Parameter(torch.randn(8, rank))
+        self.values = nn.Parameter(torch.randn(8, rank))
+        self.out = nn.Linear(rank, dim, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, x):
+        q = self.query(nn.functional.layer_norm(x.float(), (x.shape[-1],)))
+        weights = (q @ self.keys.T / math.sqrt(self.keys.shape[1])).softmax(-1)
+        return self.out(weights @ self.values)
+
+
+def actor_spec(spec):
+    if not isinstance(spec, dict) or set(spec) - {"box", "end_box", "strength"}:
+        raise ValueError("expected an actor region")
+    box = spec.get("box")
+    end = spec.get("end_box", box)
+    strength = spec.get("strength", 1.0)
+    for rect in (box, end):
+        if (
+            not isinstance(rect, (list, tuple))
+            or len(rect) != 4
+            or not all(type(v) in (int, float) for v in rect)
+            or not (0 <= rect[0] < rect[2] <= 1 and 0 <= rect[1] < rect[3] <= 1)
+        ):
+            raise ValueError("expected normalized face boxes")
+    if type(strength) not in (int, float) or not 0 <= strength <= 2:
+        raise ValueError("actor strength must be in [0,2]")
+    return box, end, strength
+
+
+def actor_mask(positions, spec):
+    """Feather inside an interpolated box on the target grid, independent of packing."""
+    box, end, strength = actor_spec(spec)
+    axes = []
+    for axis in positions.T:
+        values, index = axis.unique(sorted=True, return_inverse=True)
+        axes.append((index.float(), len(values)))
+    (t, frames), (y, height), (x, width) = axes
+    rect = torch.tensor([box, end], dtype=torch.float32, device=positions.device)
+    left, top, right, bottom = torch.lerp(
+        rect[0], rect[1], (t / max(1, frames - 1))[:, None]
+    ).unbind(-1)
+    x, y = (x + 0.5) / width, (y + 0.5) / height
+    dx = torch.minimum(x - left, right - x) / (right - left)
+    dy = torch.minimum(y - top, bottom - y) / (bottom - top)
+    return (torch.minimum(dx, dy) * 6).clamp(0, 1) * strength
+
+
+def local_actor(rows, mask, start, length):
+    keep = (mask > 0) & (rows >= start) & (rows < start + length)
+    return rows[keep] - start, mask[keep]
+
+
+def add_actor(x, selection, memory):
+    indices, weights = selection
+    if not indices.numel():
+        return x
+    delta = memory(x.index_select(1, indices)) * weights[None, :, None]
+    return x.index_add(1, indices, delta.to(x.dtype))
+
+
+def load_actor(path, model):
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        if (
+            meta.get("format_version") != "realizer-actor-memory-1"
+            or meta.get("kind") != "actor_memory"
+            or meta.get("partition") != "transformer"
+        ):
+            raise ValueError("expected FL2VA actor memory")
+        rank = int(meta.get("alpha", "0"))
+        if rank not in (8, 16, 32, 64):
+            raise ValueError("invalid actor memory rank")
+        heads = nn.ModuleDict()
+        for k in meta.get("layers", "").split(","):
+            if (
+                k in heads
+                or not k.isdecimal()
+                or str(int(k)) != k
+                or int(k) >= len(model.transformer_blocks)
+            ):
+                raise ValueError("invalid actor memory layer")
+            heads[k] = ActorMemory(model.proj_out.in_features, rank)
+        keys = f.keys()
+        heads.load_state_dict({k: f.get_tensor(k) for k in keys})
+        if not all(p.isfinite().all() for p in heads.parameters()):
+            raise ValueError("nonfinite actor memory")
+        return heads.eval().requires_grad_(False).to(model.proj_out.weight.device)
 
 
 def make_camera(dim, rank):
@@ -44,10 +143,13 @@ class Branches(nn.Module):
         self.branches = nn.ModuleDict()
         self.handles = []
         self.camera = None
+        self.actor = None
         self.names = {}
         for lid in layers:
             block = model.transformer_blocks[lid]
-            if kind == "camera":
+            if kind == "actor_memory":
+                self.branches[str(lid)] = ActorMemory(model.proj_out.in_features, rank)
+            elif kind == "camera":
                 head = make_camera(model.proj_out.in_features, rank)
                 nn.init.zeros_(head[-1].weight)
                 self.branches[str(lid)] = head
@@ -65,7 +167,21 @@ class Branches(nn.Module):
         if self.handles:
             raise RuntimeError("already attached")
         for key, branch in self.branches.items():
-            if self.kind == "camera":
+            if self.kind == "actor_memory":
+                block = model.transformer_blocks[int(key)]
+
+                def inject_actor(module, args, kwargs, head=branch):
+                    if args:
+                        return (add_actor(args[0], self.actor, head), *args[1:]), kwargs
+                    kwargs["hidden_states"] = add_actor(
+                        kwargs["hidden_states"], self.actor, head
+                    )
+                    return args, kwargs
+
+                self.handles.append(
+                    block.register_forward_pre_hook(inject_actor, with_kwargs=True)
+                )
+            elif self.kind == "camera":
                 block = model.transformer_blocks[int(key)]
 
                 def inject(module, args, head=branch):
@@ -84,7 +200,7 @@ class Branches(nn.Module):
         self.handles.clear()
 
     def export(self):
-        if self.kind == "camera":
+        if self.kind in ("camera", "actor_memory"):
             return self.branches.state_dict()
         return {
             f"{self.names[key]}.lora_{tag}.default.weight": module.weight.detach()

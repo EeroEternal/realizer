@@ -360,3 +360,46 @@ x_linear_max_error_pct 是画面中心的水平位移与起终点之间匀速插
 anchor 通过 SIFT 直接比较首尾帧，报告建筑中心位移占画幅的百分比和局部尺度变化。
 匹配点过少或分布过窄时返回 inconclusive。重复纹理可能误配，需核对内点和画面。
 局部尺度只描述选定区域，不能用来推断焦距或整段运动。
+
+## FastH3 局部角色记忆实验
+
+每个选定的 DiT 块在自注意力前增加一个独立的残差分支。目标视频区域内的
+隐藏向量经归一化和低维投影后，查询该层的八对可训练键值向量。所有时间步和
+帧共享这些键值。输出投影零初始化，训练时冻结主干。分支仅向框内目标视频
+位置直接写入，后续自注意力仍可能把影响传播到其他位置。每个检查点对应一位
+演员，暂不支持从一张照片直接生成检查点。
+
+先在安装了 PyTorch 和 safetensors 的单机上运行合成数据检查。该检查在
+第一个进程训练小分支，再广播权重，对比 BF16 分片结果和未分片结果。
+它不加载 H3 权重，也不衡量视频质量。
+
+```bash
+torchrun --standalone --nproc_per_node=8 engine/check_actor_memory.py
+```
+
+完整训练使用现有 H3 训练环境和 FL2VA 模型。清单每行包含 video、prompt、
+face_box，可选 offset 和 end_face_box。框为中心裁切后归一化的左、上、右、下
+坐标。每个样本读取连续 22 帧，起止框沿视频潜空间的时间轴线性插值，未提供
+末框时位置固定。选择同一演员的不同角度、光照和动作，留出独立的末条视频验证。
+训练只在留出集损失低于基线时导出文件。
+
+```bash
+python engine/train_h3_layers.py clips/manifest.json --kind actor_memory \
+  --layers 8 24 40 --rank 32 --face-weight 6 --feature-weight 0.05 \
+  --steps 40 --out actor-memory.safetensors
+H3_ACTOR_MEMORY="$PWD/actor-memory.safetensors" H3_PARTITION=fl2va H3_QUALITY=base \
+  torchrun --nproc_per_node=8 engine/server.py
+```
+
+直接向引擎的 `/v1/videos/sync` 发送请求，在 extra_params 中传入以下字段。
+
+```json
+{"actor_region":{"box":[0.32,0.10,0.55,0.48],"end_box":[0.42,0.12,0.65,0.50],"strength":1.0}}
+```
+
+强度范围 0 至 2，省略 actor_region 或设为 0 时关闭。服务健康检查中的
+actor_memory 表示权重已加载，响应头 X-H3-Actor-Memory 表示本次是否启用。
+此实验只接入独立引擎，尚未接入云端网关。它依赖手工框，转身和遮挡时
+需要分镜处理。测试时保持首帧、种子、步数和提示词一致，先分别比较基线、
+仅角色 LoRA、仅局部记忆，再评估叠加。检查相似度低分段、清晰度、口型及
+框外背景，多种子和未见镜头均通过后再考虑默认开启。
