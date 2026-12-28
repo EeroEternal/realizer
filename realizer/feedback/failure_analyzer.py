@@ -42,6 +42,8 @@ def analyze_take_failure(
     total_frames: int,
     eligible: bool,
     flow_check: dict | None = None,
+    shape_check: dict | None = None,
+    acting_check: dict | None = None,
     color_check: dict | None = None,
     wardrobe_results: dict | None = None,
     vision: VisionReview | None = None,
@@ -63,6 +65,12 @@ def analyze_take_failure(
             fi = item if isinstance(item, FrameIssue) else FrameIssue.model_validate(item)
             issues.append(fi)
             _add_cause(causes, fi.correction or fi.dimension)
+
+    for check in (shape_check, acting_check):
+        for item in (check or {}).get("frame_issues", []):
+            issue = FrameIssue.model_validate(item)
+            issues.append(issue)
+            _add_cause(causes, issue.correction)
 
     # 2. Opening-frame seam continuity check
     seam = report.seam_psnr_db
@@ -163,6 +171,9 @@ def analyze_take_failure(
 
     primary = explicit_correction if explicit_correction in DIRECTIONS else (causes[0] if causes else None)
     metrics: dict[str, float | None] = {
+        "face_ratio_error": (shape_check.get("worst_window") or {}).get("mean_error")
+        if shape_check and shape_check["status"] != "unverified"
+        else None,
         "score": float(graded["score"]) if graded.get("score") is not None else None,
         "seam_psnr_db": float(seam) if seam is not None else None,
         "max_luma_jump": luma_jump,

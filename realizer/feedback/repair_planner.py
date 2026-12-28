@@ -72,6 +72,26 @@ def build_repair_plan(
         else None
     )
 
+    if cause == "acting":
+        for issue in diagnosis.frame_issues:
+            if issue.dimension == "mouth_open":
+                target_frames = (issue.start_frame, issue.end_frame)
+                direction = (
+                    "Keep the lips gently closed throughout. Convey emotion through the eyes, "
+                    "cheeks and subtle head movement without speaking."
+                )
+                break
+
+    if cause == "identity":
+        for issue in diagnosis.frame_issues:
+            if issue.dimension == "face_shape":
+                target_frames = (issue.start_frame, issue.end_frame)
+                direction = (
+                    "Preserve the reference portrait's natural cheek width and forehead-to-chin height. "
+                    "Keep the facial proportions stable through expression changes and head turns."
+                )
+                break
+
     caps = BACKEND_CAPABILITIES.get(provider, {})
     supports_l3 = bool(caps.get("supports_prompt_schedule") and caps.get("supports_text_embed_scale"))
     # Only emit L3 inference parameter adjustments on real L3-capable engines (e.g., omni),
@@ -176,6 +196,7 @@ def summarize_before_after(before_take: dict, after_take: dict, *, cause: str | 
         "after_score": a_score,
         "score_delta": score_delta,
         "warp_error_delta": warp_delta,
+        "face_ratio_error_delta": _delta("face_ratio_error"),
         "luma_spike_delta": luma_spike_delta,
         "seam_psnr_delta": seam_delta,
         "improved": improved,

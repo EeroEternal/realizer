@@ -35,9 +35,50 @@ class ActorMemory(nn.Module):
         return self.out(weights @ self.values)
 
 
+class ReferenceMemory(nn.Module):
+    """Read face patches captured from clean training clips at this DiT depth."""
+
+    def __init__(self, dim, rank, count):
+        super().__init__()
+        if not 2 <= count <= 128:
+            raise ValueError("invalid reference count")
+        self.register_buffer("references", torch.zeros(count, dim))
+        self.query = nn.Linear(dim, rank, bias=False)
+        self.key = nn.Linear(dim, rank, bias=False)
+        self.value = nn.Linear(dim, rank, bias=False)
+        self.out = nn.Linear(rank, dim, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, x):
+        q = self.query(nn.functional.layer_norm(x.float(), (x.shape[-1],)))
+        bank = nn.functional.layer_norm(self.references, (x.shape[-1],))
+        scores = q @ self.key(bank).T / math.sqrt(q.size(-1))
+        return self.out(scores.softmax(-1) @ self.value(bank))
+
+
+def adaptive_actor_gain(features, references, timestep):
+    """Token-local confidence and denoising gate, identical on each SP shard."""
+    x = nn.functional.normalize(features.float(), dim=-1)
+    bank = nn.functional.normalize(references.float(), dim=-1)
+    similarity = (x @ bank.T).amax(-1, keepdim=True).clamp(0, 1)
+    # Avoid forcing unrelated patches or rewriting nearly matching ones.
+    relevance = 4 * similarity * (1 - similarity)
+    t = timestep.float().reshape(()).clamp(0, 1)
+    schedule = 0.25 + 0.75 * (4 * t * (1 - t))
+    return relevance * schedule
+
+
 def actor_spec(spec):
-    if not isinstance(spec, dict) or set(spec) - {"box", "end_box", "strength"}:
+    if not isinstance(spec, dict) or set(spec) - {
+        "box",
+        "end_box",
+        "strength",
+        "adaptive",
+    }:
         raise ValueError("expected an actor region")
+    adaptive = spec.get("adaptive", False)
+    if adaptive is not True and adaptive is not False:
+        raise ValueError("adaptive must be a boolean")
     box = spec.get("box")
     end = spec.get("end_box", box)
     strength = spec.get("strength", 1.0)
@@ -77,11 +118,21 @@ def local_actor(rows, mask, start, length):
     return rows[keep] - start, mask[keep]
 
 
-def add_actor(x, selection, memory):
+def add_actor(x, selection, memory, *, timestep=None):
     indices, weights = selection
     if not indices.numel():
         return x
-    delta = memory(x.index_select(1, indices)) * weights[None, :, None]
+    features = x.index_select(1, indices)
+    delta = memory(features) * weights[None, :, None]
+    if timestep is not None:
+        if not isinstance(memory, ReferenceMemory):
+            raise ValueError("adaptive injection requires reference memory")
+        delta = delta * adaptive_actor_gain(features, memory.references, timestep)
+        # Bound the perturbation even on a low-energy patch.
+        cap = 0.05 * features.float().norm(dim=-1, keepdim=True)
+        delta = delta * (
+            cap / delta.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        ).clamp_max(1)
     return x.index_add(1, indices, delta.to(x.dtype))
 
 
@@ -89,7 +140,8 @@ def load_actor(path, model):
     with safe_open(path, framework="pt", device="cpu") as f:
         meta = f.metadata() or {}
         if (
-            meta.get("format_version") != "realizer-actor-memory-1"
+            meta.get("format_version")
+            not in ("realizer-actor-memory-1", "realizer-actor-memory-2")
             or meta.get("kind") != "actor_memory"
             or meta.get("partition") != "transformer"
         ):
@@ -106,10 +158,15 @@ def load_actor(path, model):
                 or int(k) >= len(model.transformer_blocks)
             ):
                 raise ValueError("invalid actor memory layer")
-            heads[k] = ActorMemory(model.proj_out.in_features, rank)
+            if meta["format_version"] == "realizer-actor-memory-2":
+                heads[k] = ReferenceMemory(
+                    model.proj_out.in_features, rank, int(meta.get("references", 0))
+                )
+            else:
+                heads[k] = ActorMemory(model.proj_out.in_features, rank)
         keys = f.keys()
         heads.load_state_dict({k: f.get_tensor(k) for k in keys})
-        if not all(p.isfinite().all() for p in heads.parameters()):
+        if not all(p.isfinite().all() for p in heads.state_dict().values()):
             raise ValueError("nonfinite actor memory")
         return heads.eval().requires_grad_(False).to(model.proj_out.weight.device)
 
@@ -128,7 +185,7 @@ def add_camera(x, rows, rays, head, start=0):
 
 
 class Branches(nn.Module):
-    def __init__(self, model, layers, rank, kind, ff=False):
+    def __init__(self, model, layers, rank, kind, ff=False, *, references=0):
         super().__init__()
         if (
             not layers
@@ -148,7 +205,12 @@ class Branches(nn.Module):
         for lid in layers:
             block = model.transformer_blocks[lid]
             if kind == "actor_memory":
-                self.branches[str(lid)] = ActorMemory(model.proj_out.in_features, rank)
+                dim = model.proj_out.in_features
+                self.branches[str(lid)] = (
+                    ReferenceMemory(dim, rank, references)
+                    if references
+                    else ActorMemory(dim, rank)
+                )
             elif kind == "camera":
                 head = make_camera(model.proj_out.in_features, rank)
                 nn.init.zeros_(head[-1].weight)

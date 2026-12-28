@@ -209,14 +209,14 @@ def correct(frame, landmarks, control):
     return True
 
 
-def lip_geometry(points, width, height, *, for_patch=True):
+def lip_geometry(points, width, height, *, for_patch=True, min_width=42):
     if not points:
         return None
     left, right, upper, lower = np.asarray(points) * [width, height, width]
     axis = right[:2] - left[:2]
     size = np.linalg.norm(axis)
     if (
-        size < 42
+        size < min_width
         or axis[0] < 0.8 * size
         or (for_patch and abs(left[2] - right[2]) > 0.6 * size)
     ):

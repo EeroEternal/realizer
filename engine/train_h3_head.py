@@ -7,36 +7,20 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
+CLIP_FRAMES = 22
+
 
 @torch.no_grad()
-def prepare(pipe, text, vae, model, row, size=(320, 192)):
+def encode_clip(vae, row, size, pixel_mean, pixel_std):
     import cv2
-    from diffusers.modular_pipelines.minimax_h3.before_denoise import (
-        MiniMaxH3PrepareLayoutStep,
-        patchify_video_latents,
-    )
-    from diffusers.modular_pipelines.minimax_h3.encoders import (
-        encode_vae_condition,
-        get_qwen3vl_prompt_embeds,
-    )
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
 
     width, height = size
-    device = model.device
-    ids = pipe.tokenizer(row["prompt"], add_special_tokens=False)["input_ids"]
-    emb = get_qwen3vl_prompt_embeds(
-        text,
-        pipe.processor,
-        ids,
-        {},
-        text_encoder_layer=50,
-        device=text.device,
-        dtype=text.dtype,
-    ).to(device)
     cap = cv2.VideoCapture(row["video"])
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES, row.get("offset", 0))
         frames = []
-        for _ in range(22):
+        for _ in range(CLIP_FRAMES):
             ok, img = cap.read()
             if not ok:
                 raise ValueError("need 22 consecutive frames")
@@ -56,11 +40,35 @@ def prepare(pipe, text, vae, model, row, size=(320, 192)):
     finally:
         cap.release()
     pixels = torch.stack(frames).permute(3, 0, 1, 2)[None].to(vae.device)
-    clean = encode_vae_condition(vae, pixels, pipe.pixel_mean, pipe.pixel_std)
+    return encode_vae_condition(vae, pixels, pixel_mean, pixel_std)
+
+
+@torch.no_grad()
+def prepare(pipe, text, vae, model, row, size=(320, 192)):
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+        MiniMaxH3PrepareLayoutStep,
+        patchify_video_latents,
+    )
+    from diffusers.modular_pipelines.minimax_h3.encoders import (
+        get_qwen3vl_prompt_embeds,
+    )
+
+    device = model.device
+    ids = pipe.tokenizer(row["prompt"], add_special_tokens=False)["input_ids"]
+    emb = get_qwen3vl_prompt_embeds(
+        text,
+        pipe.processor,
+        ids,
+        {},
+        text_encoder_layer=50,
+        device=text.device,
+        dtype=text.dtype,
+    ).to(device)
+    clean = encode_clip(vae, row, size, pipe.pixel_mean, pipe.pixel_std)
     layout = MiniMaxH3PrepareLayoutStep.build_packed_sequence(
         torch.full((len(ids),), pipe.text_tag),
         *clean.shape[-3:],
-        round(len(frames) * 40 / 24),
+        round(CLIP_FRAMES * 40 / 24),
         pipe.patch_size,
         pipe.audio_channels,
         pipe.audio_tag,
@@ -72,7 +80,7 @@ def prepare(pipe, text, vae, model, row, size=(320, 192)):
 
 
 @torch.no_grad()
-def features(pipe, text, vae, model, row):
+def features(pipe, text, vae, model, row, *, return_grid=False):
     device = model.device
     clean, emb, pos, tags, vid, aud, txt = prepare(pipe, text, vae, model, row)
     cached = []
@@ -111,6 +119,12 @@ def features(pipe, text, vae, model, row):
             targets.append(clean - noise - velocity.float())
     finally:
         hook.remove()
+    if return_grid:
+        return {
+            "x": torch.stack(cached).bfloat16(),
+            "y": torch.stack(targets),
+            "pos": pos[vid],
+        }
     pair = torch.cat(cached), torch.cat(targets)
     if "camera" in row:
         from h3_camera import token_rays

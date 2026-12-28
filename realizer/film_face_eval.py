@@ -13,14 +13,25 @@ from .film_identity import detector, extract, images, sface_encoder
 
 
 def compare(reference, paths, stride=8, *, sface=False):
+    return compare_many([reference], paths, stride, sface=sface)[0]
+
+
+def compare_many(references, paths, stride=8, *, sface=False):
+    """Decode and detect once so every reference sees the same matched frames."""
+    if not references:
+        raise ValueError("at least one reference required")
     if len(paths) < 2 or stride < 1:
         raise ValueError("need at least two videos and a positive frame stride")
     with ExitStack() as stack:
         reader = stack.enter_context(detector())
         encoder = sface_encoder() if sface else None
-        ref = extract(next(images([reference])), reader, encoder)
-        if ref is None:
-            raise ValueError("reference needs one clear face")
+        refs = []
+        for reference in references:
+            ref = extract(next(images([reference])), reader, encoder)
+            if ref is None:
+                raise ValueError("reference needs one clear face")
+            refs.append(ref[0])
+        refs = np.stack(refs)
         caps = []
         for path in paths:
             cap = cv2.VideoCapture(str(path))
@@ -34,7 +45,7 @@ def compare(reference, paths, stride=8, *, sface=False):
                 raise ValueError("mismatched frame rates")
             caps.append(cap)
         valid = [0] * len(caps)
-        matched = []
+        matched = [[] for _ in refs]
         frame_ids = []
         index = sampled = 0
         while True:
@@ -55,24 +66,28 @@ def compare(reference, paths, stride=8, *, sface=False):
                 face = extract(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), reader, encoder)
                 if face is not None:
                     valid[i] += 1
-                    row.append([float(face[0] @ ref[0]), face[2]])
+                    row.append((refs @ face[0], face[2]))
             if len(row) == len(caps):
-                matched.append(row)
+                for j, samples in enumerate(matched):
+                    samples.append([[float(scores[j]), sharp] for scores, sharp in row])
                 frame_ids.append(index - 1)
-    return {
-        "encoder": "sface-2021dec" if sface else "texture",
-        "stride": stride,
-        "fps": fps,
-        **summarize(
-            paths,
-            sampled,
-            valid,
-            matched,
-            frame_ids=frame_ids,
-            stride=stride,
-            width=max(2, round(fps * 0.5 / stride)),
-        ),
-    }
+    return [
+        {
+            "encoder": "sface-2021dec" if sface else "texture",
+            "stride": stride,
+            "fps": fps,
+            **summarize(
+                paths,
+                sampled,
+                valid,
+                samples,
+                frame_ids=frame_ids,
+                stride=stride,
+                width=max(2, round(fps * 0.5 / stride)),
+            ),
+        }
+        for samples in matched
+    ]
 
 
 def weakest_run(scores, frame_ids, stride, width):

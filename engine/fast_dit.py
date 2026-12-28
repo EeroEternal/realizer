@@ -1626,6 +1626,10 @@ class FastH3Transformer(nn.Module):
         actor_weights = kw.get("actor_weights")
         if actor_weights is not None:
             from h3_layers import add_actor, local_actor
+            actor_time = None
+            if kw.get("actor_adaptive"):
+                # Conditioning rows and audio use separate schedules.
+                actor_time = timestep.index_select(0, timestep_indices[video_indices[-1:]].long())
             actor_selection = local_actor(
                 video_indices[-len(actor_weights):], actor_weights, start, s_local
             )
@@ -1635,7 +1639,10 @@ class FastH3Transformer(nn.Module):
             target_rows = video_indices[-len(rays):]
         for lid, block in enumerate(self.transformer_blocks):
             if actor_weights is not None and str(lid) in self.actor_layers:
-                h_local = add_actor(h_local, actor_selection, self.actor_layers[str(lid)])
+                h_local = add_actor(
+                    h_local, actor_selection, self.actor_layers[str(lid)],
+                    timestep=actor_time,
+                )
             if rays is not None and str(lid) in self.camera_layers:
                 h_local = add_camera(h_local, target_rows, rays, self.camera_layers[str(lid)], start)
             mod = block.get_adaln(temb, cache_key)
@@ -1681,6 +1688,9 @@ class FastH3Transformer(nn.Module):
                 features = out_norm.index_select(1, video_indices[rows]).float()
                 delta = head(features, rays[start:stop])
                 video_output[:, rows] += delta.to(video_output.dtype)
+        if kw.get("refiner") is not None:
+            from h3_refiner import refine_video
+            refine_video(video_output, out_norm, video_indices, *kw["refiner"])
         audio_output = self.audio_proj_out(out_norm).index_select(1, audio_indices)
 
         if not return_dict:

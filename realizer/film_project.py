@@ -275,6 +275,9 @@ class Shot(Spec):
     max_luma_jump: float | None = Field(default=None, ge=0, le=255)
     max_warp_error: float | None = Field(default=None, ge=0.5, le=100.0)
     check_color_continuity: bool = False
+    profile_walk_qa: bool = False
+    acting_qa: Literal["closed_mouth", "dialogue"] | None = None
+    max_face_ratio_error: float | None = Field(default=None, gt=0, le=1)
     min_local_identity: float | None = Field(default=None, ge=0, le=100)
     min_identity: float | None = Field(default=None, ge=0, le=100)
     prompt: str = Field(min_length=1)
@@ -379,6 +382,18 @@ class Project(Spec):
                     raise ValueError(f"unknown actor {name}")
                 if role.line is not None and role.line not in self.actors[name].lines:
                     raise ValueError(f"unknown line {name}/{role.line}")
+            if shot.profile_walk_qa and len(shot.cast) != 1:
+                raise ValueError("profile_walk_qa requires a solo shot")
+            if shot.acting_qa is not None:
+                if len(shot.cast) != 1:
+                    raise ValueError("acting_qa requires a solo shot")
+                if shot.dialogue or any(role.line for role in shot.cast.values()):
+                    raise ValueError("acting_qa runs before dubbing and requires an undubbed shot")
+                if shot.acting_qa == "closed_mouth" and shot.native_dialogue:
+                    raise ValueError("closed_mouth conflicts with native dialogue")
+            if shot.max_face_ratio_error is not None:
+                if len(shot.cast) != 1 or not self.actors[next(iter(shot.cast))].portraits:
+                    raise ValueError("max_face_ratio_error requires a solo shot with a frontal portrait")
             if shot.min_identity is not None:
                 if len(shot.cast) != 1:
                     raise ValueError("min_identity requires a solo shot")

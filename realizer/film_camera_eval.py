@@ -8,6 +8,22 @@ import cv2
 import numpy as np
 
 
+def estimate_step(previous, image, mask=None):
+    p = cv2.goodFeaturesToTrack(previous, 500, 0.01, 10, mask=mask)
+    if p is None or len(p) < 8:
+        raise ValueError("insufficient features")
+    q, valid, _ = cv2.calcOpticalFlowPyrLK(previous, image, p, None)
+    mask = valid.ravel() == 1
+    if mask.sum() < 8:
+        raise ValueError("too few tracked points")
+    transform, inliers = cv2.estimateAffinePartial2D(
+        p[mask], q[mask], ransacReprojThreshold=1.5
+    )
+    if transform is None or inliers.sum() < 6:
+        raise ValueError("no reliable transform")
+    return transform, float(inliers.mean())
+
+
 def motion(frames):
     """Accumulate robust similarity transforms. Camera-right should shift scenery left."""
     total = np.eye(3)
@@ -19,20 +35,9 @@ def motion(frames):
         if previous is not None:
             if image.shape != previous.shape:
                 raise ValueError("frame dimensions changed")
-            p = cv2.goodFeaturesToTrack(previous, 500, 0.01, 10)
-            if p is None or len(p) < 8:
-                raise ValueError("insufficient features")
-            q, valid, _ = cv2.calcOpticalFlowPyrLK(previous, image, p, None)
-            mask = valid.ravel() == 1
-            if mask.sum() < 8:
-                raise ValueError("too few tracked points")
-            transform, inliers = cv2.estimateAffinePartial2D(
-                p[mask], q[mask], ransacReprojThreshold=1.5
-            )
-            if transform is None or inliers.sum() < 6:
-                raise ValueError("no reliable transform")
+            transform, fraction = estimate_step(previous, image)
             total = np.vstack([transform, [0, 0, 1]]) @ total
-            fractions.append(float(inliers.mean()))
+            fractions.append(fraction)
             center = np.array([w / 2, h / 2, 1])
             horizontal.append(100 * ((total @ center)[0] - center[0]) / w)
         previous = image

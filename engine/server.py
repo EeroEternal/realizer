@@ -50,6 +50,9 @@ CAMERA_PATH = os.environ.get("H3_CAMERA_ADAPTER")
 LAYER_PATHS = [p for p in os.environ.get("H3_LAYER_LORA", "").split(os.pathsep) if p]
 RAY_PATH = os.environ.get("H3_LAYER_CAMERA")
 PROFILE.validate_adapters(LAYER_PATHS, CAMERA_PATH, RAY_PATH)
+REFINER_PATH = os.environ.get("H3_REFINER")
+if REFINER_PATH and PROFILE.reference:
+    raise ValueError("H3_REFINER requires H3_PARTITION=fl2va")
 ACTOR_PATH = os.environ.get("H3_ACTOR_MEMORY")
 if ACTOR_PATH and PROFILE.reference:
     raise ValueError("H3_ACTOR_MEMORY requires H3_PARTITION=fl2va")
@@ -281,6 +284,9 @@ class DistributedDiTProxy(torch.nn.Module):
         self.device = local_model.device
         self.diffuse_time_s = 0.0
         self.control = DiffusionControlState()
+        self.refiner_skip = 0
+        self.refiner_kind = self.refiner_head = None
+        self.refiner_spec = self.refiner_field = None
         self.actor_region = self.actor_weights = None
         self.camera_spec = self.camera_head = self.camera_tokens = None
         self.active_kv_spec: dict[str, Any] | None = None
@@ -364,6 +370,15 @@ class DistributedDiTProxy(torch.nn.Module):
         tl_meta, rg_meta, extra_tensors = self._build_spatiotemporal_payload()
 
         eff_attn_kwargs = dict(attention_kwargs or {})
+        # All ranks gather the hidden states. Only rank zero consumes the output.
+        if self.refiner_spec is not None and call_idx_before >= self.refiner_skip:
+            if self.refiner_field is None:
+                from h3_refiner import prepare_condition
+                target = video_indices[video_indices > audio_indices.max()]
+                self.refiner_field = prepare_condition(
+                    self.refiner_kind, self.refiner_spec, position_ids[target]
+                )
+            eff_attn_kwargs["refiner"] = (self.refiner_head, *self.refiner_field)
         actor_index = None
         if self.actor_region is not None:
             if self.actor_weights is None:
@@ -375,6 +390,7 @@ class DistributedDiTProxy(torch.nn.Module):
             actor_index = len(extra_tensors)
             extra_tensors.append(self.actor_weights)
             eff_attn_kwargs["actor_weights"] = self.actor_weights
+            eff_attn_kwargs["actor_adaptive"] = self.actor_region.get("adaptive", False)
         ray_index = None
         if self.camera_spec is not None:
             # The layout packs anchor video tokens before audio, then target video.
@@ -448,6 +464,7 @@ class DistributedDiTProxy(torch.nn.Module):
                 "extra_meta": extra_meta,
                 "ray_index": ray_index,
                 "actor_index": actor_index,
+                "actor_adaptive": eff_attn_kwargs.get("actor_adaptive", False),
                 "canonical_plan": canon_plan,
                 "sp_plan_digest": sp_digest,
             }
@@ -567,6 +584,7 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
                 extra_tensors.append(et)
             if step_ctrl.get("actor_index") is not None:
                 attn_kw["actor_weights"] = extra_tensors[step_ctrl["actor_index"]]
+                attn_kw["actor_adaptive"] = step_ctrl.get("actor_adaptive", False)
             if step_ctrl.get("ray_index") is not None:
                 attn_kw["layer_rays"] = extra_tensors[step_ctrl["ray_index"]]
             if step_ctrl.get("tl_meta"):
@@ -644,9 +662,13 @@ def main() -> None:
         layer_kinds.append(kind)
     sp_group = dist.group.WORLD
     fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
+    adaptive_available = False
     if ACTOR_PATH:
-        from h3_layers import load_actor
+        from h3_layers import ReferenceMemory, load_actor
         fast_tr.actor_layers = load_actor(ACTOR_PATH, fast_tr)
+        adaptive_available = bool(fast_tr.actor_layers) and all(
+            isinstance(head, ReferenceMemory) for head in fast_tr.actor_layers.values()
+        )
     if RAY_PATH:
         from h3_layers import load_camera
         fast_tr.camera_layers = load_camera(RAY_PATH, fast_tr)
@@ -683,6 +705,9 @@ def main() -> None:
             raise ValueError("camera adapter requires the FL2VA partition")
         from h3_camera import load_head
         proxy.camera_head = load_head(CAMERA_PATH, fast_tr.proj_out)
+    if REFINER_PATH:
+        from h3_refiner import load_refiner
+        proxy.refiner_kind, proxy.refiner_head = load_refiner(REFINER_PATH, fast_tr.proj_out)
     default_shift = PROFILE.shift
     pipe.update_components(
         text_encoder=text_encoder,
@@ -742,6 +767,8 @@ def main() -> None:
             "layer_adapters": layer_kinds,
             "layer_camera": bool(RAY_PATH),
             "actor_memory": bool(ACTOR_PATH),
+            "actor_adaptive": adaptive_available,
+            "refiner": proxy.refiner_kind,
             "world_size": world_size,
             "num_transformer_layers": num_layers,
             "kv_cache_entries": len(server_kv_cache),
@@ -887,6 +914,18 @@ def main() -> None:
                 print(f"[FastH3] prompt encode fallback: {exc}", flush=True)
                 return None
 
+        refiner_skip = extra.get("refiner_skip", 0)
+        if type(refiner_skip) is not int or refiner_skip < 0:
+            raise HTTPException(status_code=422, detail="refiner_skip must be a nonnegative integer")
+        refiner = extra.get("refiner")
+        if refiner is not None:
+            if proxy.refiner_head is None:
+                raise HTTPException(status_code=422, detail="refiner unavailable")
+            from h3_refiner import parse_condition
+            try:
+                refiner = parse_condition(proxy.refiner_kind, refiner)
+            except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+                raise HTTPException(status_code=422, detail="invalid refiner condition") from exc
         actor = extra.get("actor_region")
         if actor is not None:
             from h3_layers import actor_spec
@@ -898,6 +937,8 @@ def main() -> None:
                 actor = None
             elif not ACTOR_PATH:
                 raise HTTPException(status_code=422, detail="actor memory unavailable")
+            elif actor.get("adaptive") and not adaptive_available:
+                raise HTTPException(status_code=422, detail="adaptive injection requires reference memory")
         camera = extra.get("camera_rays")
         if camera is not None:
             if not RAY_PATH and proxy.camera_head is None:
@@ -908,6 +949,9 @@ def main() -> None:
             except (TypeError, KeyError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=422, detail="invalid camera trajectory") from exc
         async with infer_lock:
+            proxy.refiner_skip = refiner_skip
+            proxy.refiner_spec = refiner
+            proxy.refiner_field = None
             proxy.actor_region = actor
             proxy.actor_weights = None
             proxy.camera_spec = camera

@@ -306,6 +306,8 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
     return {
         "fps": fps,
         "frames": len(samples),
+        "width": int(dimensions[0]),
+        "height": int(dimensions[1]),
         "single_face_frames": sum(bool(s) for s in samples),
         "motion": summarize(samples, fps),
         "lip_timing": sync,

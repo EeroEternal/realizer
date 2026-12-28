@@ -11,6 +11,10 @@ from .film_performance import analyze
 from .media import ffmpeg_path
 
 
+class MissingDialogue(ValueError):
+    """No usable audio stream for SyncNet."""
+
+
 def measure(visual, audio, valid, start=0, end=np.inf, radius=8):
     """Use identical visual windows at every lag. Positive means audio is late."""
     indices = np.arange(len(visual))
@@ -136,7 +140,7 @@ def control_check(original, earlier, later):
     return "consistent"
 
 
-def score(video, report, model, phones=(), controls=False):
+def score(video, report, model, phones=(), controls=False, *, radius=8):
     frames, valid = crops(video, report)
     raw = subprocess.run(
         [
@@ -158,7 +162,7 @@ def score(video, report, model, phones=(), controls=False):
         capture_output=True,
     )
     if raw.returncode or len(raw.stdout) < 8000:
-        raise ValueError("missing or short audio")
+        raise MissingDialogue("missing or short audio")
     pcm = np.frombuffer(raw.stdout, dtype="<i2")
     if not pcm.any():
         return {"status": "silent"}
@@ -172,9 +176,9 @@ def score(video, report, model, phones=(), controls=False):
 
     def evaluate(audio):
         return {
-            "full": measure(visual, audio, valid),
+            "full": measure(visual, audio, valid, radius=radius),
             "phrases": [
-                dict(start=a, end=b, **measure(visual, audio, valid, a, b))
+                dict(start=a, end=b, **measure(visual, audio, valid, a, b, radius=radius))
                 for a, b in spans
             ],
         }

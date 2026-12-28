@@ -94,6 +94,7 @@ class Settings(BaseModel):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
+    gemini_movie_model: str | None = None
     llm_timeout: float = 60.0
     # MiniMax M-series thinking depth (low/medium/high/xhigh/max). Empty means
     # do not send the field.

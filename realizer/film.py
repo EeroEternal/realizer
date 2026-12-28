@@ -201,6 +201,53 @@ async def _evaluate_take(
             take["color_continuity"] = color_res
             take.setdefault("correction", "color_match")
             failures.append(f"color continuity unverified: clip unavailable ({clip})")
+    if shot.max_face_ratio_error is not None and report.passed:
+        from .film_face_shape import check_shape
+
+        portrait = project.actors[next(iter(shot.cast))].portraits[0]
+        shape = await asyncio.to_thread(check_shape, portrait, clip, shot.max_face_ratio_error)
+        take["face_shape"] = shape
+        if shape["status"] == "fail":
+            failures.append(shape["frame_issues"][0]["evidence"])
+            take.setdefault("correction", "identity")
+        elif shape["status"] == "unverified":
+            # A profile shot supplies no evidence of a distorted face.
+            take.setdefault("warnings", []).append("insufficient frontal coverage for face shape QA")
+    if settings.gemini_movie_model and report.passed:
+        from .film_gemini import review_take
+
+        verdict = await asyncio.to_thread(
+            review_take, clip, shot.prompt, settings.gemini_movie_model
+        )
+        take["gemini_movie"] = verdict
+        if verdict["status"] != "no_findings":
+            take.setdefault("warnings", []).append(f"Gemini movie QA: {verdict['status']}")
+    if shot.profile_walk_qa and report.passed:
+        from .film_motion_qa import inspect_walk
+
+        expected = "manual"
+        if shot.camera.path == "track":
+            expected = "right" if shot.camera.travel_m > 0 else "left"
+        walk = await asyncio.to_thread(inspect_walk, clip, expected)
+        take["profile_walk_qa"] = walk
+        if walk["status"] != "clear":
+            take.setdefault("warnings", []).append(f"profile walk QA: {walk['status']}")
+    if shot.acting_qa and report.passed:
+        from .film_acting_qa import inspect_acting
+
+        acting = await asyncio.to_thread(
+            inspect_acting, clip, shot.acting_qa, has_audio=report.audio_duration_s > 0
+        )
+        take["acting_qa"] = acting
+        if acting["status"] == "fail":
+            failures.append(acting["frame_issues"][0]["evidence"])
+            take.setdefault("correction", "acting")
+        elif acting["status"] == "review":
+            take.setdefault("warnings", []).append(
+                f"review estimated audio lag of {acting['audio_lag_ms']} ms"
+            )
+        elif acting["status"] == "unverified":
+            take.setdefault("warnings", []).append("insufficient evidence for acting QA")
     if local_model and samples and report.passed:
         from .film_identity import check_identity
 
@@ -285,6 +332,8 @@ async def _evaluate_take(
         total_frames=total_frames,
         eligible=bool(take["eligible"]),
         flow_check=flow_res,
+        shape_check=take.get("face_shape"),
+        acting_check=take.get("acting_qa"),
         color_check=color_res,
         wardrobe_results=take.get("wardrobe"),
         vision=review,
@@ -1652,6 +1701,10 @@ def main() -> int:
     cli.add_argument("--policy", choices=["default", "rule", "llm"], default="rule", help="diffusion strategy policy: default (Group A), rule (Group B), or llm (Group C)")
     cli.add_argument("--dry-run", action="store_true", help="output validated strategy plans & budget without submitting generations")
     cli.add_argument("--max-gpu-seconds", type=float, default=None, help="hard ceiling on cumulative GPU seconds")
+    cli.add_argument(
+        "--gemini-movie-check", action="store_true",
+        help="send silent visual previews and shot prompts to Gemini for advisory review",
+    )
     reviewers = cli.add_mutually_exclusive_group()
     reviewers.add_argument(
         "--local-vision", action="store_true", help="review via realizer-vision on loopback port 18084"
@@ -1752,6 +1805,10 @@ def main() -> int:
             )
         settings.h3_provider = "auto" if args.route else args.provider
         settings.film_backends = tuple(args.route or ())
+        if args.gemini_movie_check:
+            from .film_gemini import configured_model
+
+            settings.gemini_movie_model = configured_model()
         print(
             asyncio.run(
                 produce(

@@ -80,7 +80,7 @@ def cadence(values, fps):
     }
 
 
-def analyze(video, model):
+def analyze(video, model, *, observe=None):
     import mediapipe as mp
 
     vision = mp.tasks.vision
@@ -105,6 +105,8 @@ def analyze(video, model):
                 poses = landmarker.detect_for_video(
                     image, round(len(values) * 1000 / fps)
                 ).pose_landmarks
+                if observe is not None:
+                    observe(frame, poses)
                 values.append(ankle_offset(poses, rgb.shape[1], rgb.shape[0]))
         if len(values) != int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
             raise ValueError("incomplete video decode")

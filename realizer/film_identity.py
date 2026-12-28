@@ -40,7 +40,7 @@ def sface_encoder():
     return cv2.FaceRecognizerSF.create(str(path), "")
 
 
-def sface_vector(encoder, rgb, face):
+def sface_detection(face):
     # FaceRecognizerSF.alignCrop takes the five YuNet landmarks after the box.
     points = np.float32(
         [
@@ -51,7 +51,11 @@ def sface_vector(encoder, rgb, face):
             face[291],
         ]
     )
-    detection = np.r_[np.zeros(4), points.flatten(), 1.0].astype(np.float32)
+    return np.r_[np.zeros(4), points.flatten(), 1.0].astype(np.float32)
+
+
+def sface_vector(encoder, rgb, face):
+    detection = sface_detection(face)
     crop = encoder.alignCrop(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), detection)
     feature = encoder.feature(crop).reshape(-1)
     norm = np.linalg.norm(feature)
@@ -60,8 +64,8 @@ def sface_vector(encoder, rgb, face):
     return feature / norm
 
 
-def extract(frame, reader, encoder=None):
-    """Align on eyes and nose. Exclude multiple faces and heavily occluded profiles."""
+def solo_landmarks(frame, reader):
+    """Return pixel coordinates only for a single detected face."""
     import mediapipe as mp
 
     rgb = np.ascontiguousarray(frame, dtype=np.uint8)
@@ -71,7 +75,16 @@ def extract(frame, reader, encoder=None):
     if len(faces) != 1:
         return None
     h, w = rgb.shape[:2]
-    face = np.float32([(p.x * w, p.y * h) for p in faces[0]])
+    return np.float32([(p.x * w, p.y * h) for p in faces[0]])
+
+
+def extract(frame, reader, encoder=None):
+    """Align on eyes and nose. Exclude multiple faces and heavily occluded profiles."""
+    rgb = np.ascontiguousarray(frame, dtype=np.uint8)
+    face = solo_landmarks(rgb, reader)
+    if face is None:
+        return None
+    h, w = rgb.shape[:2]
     left, right, nose = face[[33, 263, 1]]
     axis = right - left
     scale = np.linalg.norm(axis)
