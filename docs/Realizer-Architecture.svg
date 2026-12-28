@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" lang="zh-CN"><title>Realizer 下一代 AI 电影创作架构</title><desc>导演规划、视觉预演、生成与审片。未通过的镜头回到 Context IR 修改条件。</desc><defs>
+<marker id="a435F71" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="12" refX="12" refY="6" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#435F71"/></marker>
+<marker id="aB43F21" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="12" refX="12" refY="6" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#B43F21"/></marker>
+<marker id="a007469" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="12" refX="12" refY="6" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#007469"/></marker>
+<marker id="a2058AC" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="12" refX="12" refY="6" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#2058AC"/></marker>
+</defs>
+<rect x="0" y="0" width="1600" height="900" rx="0" fill="#F5F8FA" stroke="none" stroke-width="1.6"/>
+<rect x="0" y="0" width="1600" height="102" rx="0" fill="#10293D" stroke="none" stroke-width="1.6"/>
+<text x="46" y="63" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="40" fill="#FFFFFF" font-weight="700" text-anchor="start">Realizer 下一代 AI 电影创作架构</text>
+<text x="1542" y="61" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" fill="#AFE8E1" font-weight="500" text-anchor="end">导演规划    /    可控生成    /    审片与修正</text>
+<g id="film-pipeline">
+<g id="node-A">
+<rect x="52.0" y="146.0" width="212" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="158" y="180" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#10293D" font-weight="700" text-anchor="middle">用户创意</text>
+<text x="158" y="207" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">故事、人物与情绪</text>
+</g>
+<g id="node-B">
+<rect x="311.0" y="146.0" width="260" height="72" rx="10" fill="#2058AC" stroke="#2058AC" stroke-width="1.6"/>
+<text x="441" y="180" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#FFFFFF" font-weight="700" text-anchor="middle">LLM Film Director</text>
+<text x="441" y="207" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#E2F2FF" font-weight="400" text-anchor="middle">导演设计镜头</text>
+</g>
+<g id="node-C">
+<rect x="604.0" y="146.0" width="300" height="72" rx="10" fill="#2058AC" stroke="#2058AC" stroke-width="1.6"/>
+<text x="754" y="180" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#FFFFFF" font-weight="700" text-anchor="middle">Realizer Context IR</text>
+<text x="754" y="207" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#E2F2FF" font-weight="400" text-anchor="middle">结构化镜头计划</text>
+</g>
+<g id="edge-A-B">
+<path d="M264 182H309" stroke="#435F71" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a435F71)"/>
+</g>
+<g id="edge-B-C">
+<path d="M571 182H602" stroke="#435F71" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a435F71)"/>
+</g>
+<g id="node-D">
+<rect x="30.0" y="278.0" width="256" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="158" y="312" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#2058AC" font-weight="700" text-anchor="middle">世界与角色记忆</text>
+<text x="158" y="339" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">身份、服装、场景</text>
+</g>
+<g id="edge-C-D">
+<path d="M754 218V248H158V276" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="edge-D-I">
+<path d="M158 350V380H754V405" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="node-E">
+<rect x="328.0" y="278.0" width="256" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="456" y="312" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#2058AC" font-weight="700" text-anchor="middle">摄影机规划</text>
+<text x="456" y="339" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">焦距、轨迹、对焦</text>
+</g>
+<g id="edge-C-E">
+<path d="M754 218V248H456V276" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="edge-E-I">
+<path d="M456 350V380H754V405" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="node-F">
+<rect x="626.0" y="278.0" width="256" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="754" y="312" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#2058AC" font-weight="700" text-anchor="middle">动作与表演规划</text>
+<text x="754" y="339" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">走位、姿态、表情</text>
+</g>
+<g id="edge-C-F">
+<path d="M754 218V248H754V276" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="edge-F-I">
+<path d="M754 350V380H754V405" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="node-G">
+<rect x="924.0" y="278.0" width="256" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="1052" y="312" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#2058AC" font-weight="700" text-anchor="middle">光照规划</text>
+<text x="1052" y="339" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">光源、色温、强度</text>
+</g>
+<g id="edge-C-G">
+<path d="M754 218V248H1052V276" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="edge-G-I">
+<path d="M1052 350V380H754V405" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="node-H">
+<rect x="1222.0" y="278.0" width="256" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="1350" y="312" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#2058AC" font-weight="700" text-anchor="middle">对白与声音规划</text>
+<text x="1350" y="339" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">台词、音素、节奏</text>
+</g>
+<g id="edge-C-H">
+<path d="M754 218V248H1350V276" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="edge-H-I">
+<path d="M1350 350V380H754V405" stroke="#2058AC" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a2058AC)"/>
+</g>
+<g id="node-I">
+<rect x="602.0" y="407.0" width="304" height="70" rx="10" fill="#10293D" stroke="#10293D" stroke-width="1.6"/>
+<text x="754" y="440" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#FFFFFF" font-weight="700" text-anchor="middle">Condition Compiler</text>
+<text x="754" y="467" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#E2F2FF" font-weight="400" text-anchor="middle">核对接口并转换生成条件</text>
+</g>
+<g id="node-J">
+<rect x="191.0" y="499.0" width="270" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="326" y="533" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#007469" font-weight="700" text-anchor="middle">Blender</text>
+<text x="326" y="560" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">机位、动作和灯光预演</text>
+</g>
+<g id="node-K">
+<rect x="1047.0" y="499.0" width="270" height="72" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="1182" y="533" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#007469" font-weight="700" text-anchor="middle">Image Models</text>
+<text x="1182" y="560" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">关键帧与角色参考图</text>
+</g>
+<g id="node-L">
+<rect x="589.0" y="562.0" width="330" height="76" rx="10" fill="#007469" stroke="#007469" stroke-width="1.6"/>
+<text x="754" y="598" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#FFFFFF" font-weight="700" text-anchor="middle">FastH3 / H3 / Wan</text>
+<text x="754" y="625" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#E2F2FF" font-weight="400" text-anchor="middle">按后端能力生成候选视频</text>
+</g>
+<g id="edge-I-J">
+<path d="M602 442H326V497" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<g id="edge-I-K">
+<path d="M906 442H1182V497" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<g id="edge-I-L">
+<path d="M754 477V560" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<g id="edge-J-L">
+<path d="M326 571V600H587" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<g id="edge-K-L">
+<path d="M1182 571V600H921" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<text x="774" y="527" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" fill="#007469" font-weight="400" text-anchor="start">文本与参数</text>
+<g id="node-M">
+<rect x="142.0" y="687.0" width="318" height="74" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="301" y="722" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#10293D" font-weight="700" text-anchor="middle">Video Quality Engine</text>
+<text x="301" y="749" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">检测运动、身份与音画同步</text>
+</g>
+<g id="node-N">
+<rect x="605.0" y="687.0" width="298" height="74" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="754" y="722" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#10293D" font-weight="700" text-anchor="middle">LLM Film Critic</text>
+<text x="754" y="749" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">核对剧情、光影和表演</text>
+</g>
+<g id="edge-L-M">
+<path d="M754 638V662H301V685" stroke="#435F71" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a435F71)"/>
+</g>
+<g id="edge-M-N">
+<path d="M460 724H603" stroke="#435F71" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a435F71)"/>
+</g>
+<path id="node-O" d="M1180 665L1324 724L1180 783L1036 724Z" fill="#FFF0E7" stroke="#C76842" stroke-width="2"/>
+<text x="1180" y="732" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#B43F21" font-weight="700" text-anchor="middle">质量通过？</text>
+<g id="edge-N-O">
+<path d="M903 724H1034" stroke="#435F71" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a435F71)"/>
+</g>
+<g id="edge-O-C">
+<path d="M1324 724H1536V182H906" stroke="#B43F21" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#aB43F21)"/>
+</g>
+<text x="1390" y="708" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" fill="#B43F21" font-weight="700" text-anchor="start">否</text>
+<text x="1210" y="163" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" fill="#B43F21" font-weight="700" text-anchor="middle">定位问题帧，修改镜头计划后重试</text>
+<g id="node-P">
+<rect x="1009.0" y="810.0" width="342" height="70" rx="10" fill="#FFFFFF" stroke="#B4C8D3" stroke-width="1.6"/>
+<text x="1180" y="843" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#007469" font-weight="700" text-anchor="middle">FFmpeg / Color / Audio</text>
+<text x="1180" y="870" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#435F71" font-weight="400" text-anchor="middle">合成、调色与音画同步</text>
+</g>
+<g id="node-Q">
+<rect x="608.0" y="810.0" width="292" height="70" rx="10" fill="#007469" stroke="#007469" stroke-width="1.6"/>
+<text x="754" y="843" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" fill="#FFFFFF" font-weight="700" text-anchor="middle">Realizer.cloud</text>
+<text x="754" y="870" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" fill="#E2F2FF" font-weight="400" text-anchor="middle">交付成片</text>
+</g>
+<g id="edge-O-P">
+<path d="M1180 783V808" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<text x="1200" y="803" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" fill="#007469" font-weight="700" text-anchor="start">是</text>
+<g id="edge-P-Q">
+<path d="M1009 845H902" stroke="#007469" stroke-width="3" fill="none" stroke-linejoin="round" marker-end="url(#a007469)"/>
+</g>
+<text x="52" y="851" font-family="Arial, MiSans, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" fill="#435F71" font-weight="400" text-anchor="start">审片通过后交付，未通过则回到镜头计划。</text>
+</g>
+</svg>

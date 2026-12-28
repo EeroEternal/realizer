@@ -12,6 +12,8 @@ H3 把这个镜头渲染成 4–15 秒的片段，片段末帧回写进世界状
 
 ## 架构
 
+[Android 客户端构建说明](android/README.md) · [下一代架构概览](docs/Realizer-Architecture.svg) · [完整架构图](docs/Realizer-Architecture-Full.svg) · [海报版](docs/Realizer-Architecture-Poster.svg)
+
 ```
 用户意图（文字 / 快捷方向）
         ↓

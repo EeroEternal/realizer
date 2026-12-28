@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+*.apk
+*.aab
+
+# Kotlin source package, distinct from the generated media directory.
+!app/src/main/java/cloud/realizer/android/data/
