@@ -41,7 +41,7 @@ async function loadHealth() {
 }
 const healthReady = loadHealth();
 
-for (const dialog of [panel, player, $("#library"), $("#guide")]) {
+for (const dialog of [panel, player, $("#library"), $("#guide"), $("#collectDialog")]) {
   dialog.querySelector(".close").onclick = () => dialog.close();
   dialog.onclick = e => {
     if (e.target !== dialog) return;
@@ -81,8 +81,460 @@ function playbackSources(film) {
   return [...new Set([...paths,film.url])];
 }
 
+const PINS_KEY = "realizer-gallery-pins-v1";
+const DELETED_KEY = "realizer-gallery-deleted-v1";
+const COLLECTIONS_KEY = "realizer-gallery-collections-v1";
+function loadKeyList(storageKey) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    return Array.isArray(raw) ? raw.filter(x => typeof x === "string" && x) : [];
+  } catch {
+    return [];
+  }
+}
+function saveKeyList(storageKey, list) {
+  try { localStorage.setItem(storageKey, JSON.stringify(list)); } catch {}
+}
+function loadCollections() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLECTIONS_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(c => c && typeof c.id === "string" && typeof c.name === "string" && c.name.trim())
+      .map(c => ({
+        id: c.id,
+        name: c.name.trim().slice(0, 40),
+        items: Array.isArray(c.items) ? [...new Set(c.items.filter(x => typeof x === "string" && x))] : [],
+      }));
+  } catch {
+    return [];
+  }
+}
+function saveCollections() {
+  try { localStorage.setItem(COLLECTIONS_KEY, JSON.stringify(collections)); } catch {}
+}
+let pinnedKeys = loadKeyList(PINS_KEY);
+let deletedKeys = loadKeyList(DELETED_KEY);
+let collections = loadCollections();
+let filmFilter = "all";
+let currentFilm = null;
+let collectTargetFilm = null;
+let batchMode = false;
+let batchAddOnlyColId = "";
+let batchTargetColId = "";
+const selectedKeys = new Set();
+let toastTimer = null;
+
+function targetCollectionForBatch() {
+  if (!batchMode || activeCollection() || filmFilter === "trash") return null;
+  const id = batchAddOnlyColId || batchTargetColId;
+  return id ? (collections.find(c => c.id === id) || null) : null;
+}
+
+function isAlreadyInBatchTarget(key) {
+  const col = targetCollectionForBatch();
+  return Boolean(col && key && col.items.includes(key));
+}
+
+function showToast(msg) {
+  const el = $("#toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2400);
+}
+
+function addKeysToCollection(colId, keys) {
+  const col = collections.find(c => c.id === colId);
+  if (!col) return 0;
+  let added = 0;
+  for (const k of keys) {
+    if (k && !col.items.includes(k)) {
+      col.items.unshift(k);
+      added += 1;
+    }
+  }
+  if (added) saveCollections();
+  return added;
+}
+
+function updateBatchBar() {
+  document.body.classList.toggle("batch-mode", batchMode);
+  const toggle = $("#batchToggle");
+  if (toggle) {
+    toggle.setAttribute("aria-pressed", String(batchMode));
+    toggle.textContent = batchMode ? "✓ 退出批量" : "☑ 批量整理";
+  }
+  const bar = $("#batchBar");
+  if (!bar) return;
+  bar.hidden = !batchMode;
+  if (!batchMode) return;
+  const count = selectedKeys.size;
+  $("#batchCount").textContent = `已选 ${count} 个`;
+  const sel = $("#batchColSelect");
+  const prevVal = batchTargetColId || sel.value;
+  sel.replaceChildren();
+  for (const col of collections) {
+    sel.add(new Option(`📁 ${col.name}`, col.id));
+  }
+  sel.add(new Option("＋ 新建合集…", "__new__"));
+  if (prevVal && collections.some(c => c.id === prevVal)) {
+    sel.value = prevVal;
+    batchTargetColId = prevVal;
+  } else if (collections.length) {
+    sel.value = collections[0].id;
+    batchTargetColId = collections[0].id;
+  } else {
+    sel.value = "__new__";
+    batchTargetColId = "";
+  }
+  const curCol = activeCollection();
+  const targetCol = targetCollectionForBatch();
+  if (targetCol) {
+    for (const k of [...selectedKeys]) {
+      if (targetCol.items.includes(k)) selectedKeys.delete(k);
+    }
+  }
+  const effCount = selectedKeys.size;
+  $("#batchCount").textContent = batchAddOnlyColId && targetCol
+    ? `加入「${targetCol.name}」· 已选 ${effCount} 个`
+    : `已选 ${effCount} 个`;
+  const remBtn = $("#batchRemoveCol");
+  if (remBtn) {
+    remBtn.hidden = !curCol;
+    remBtn.disabled = effCount === 0;
+  }
+  const addBtn = $("#batchAddCol");
+  addBtn.hidden = Boolean(curCol && !batchAddOnlyColId);
+  addBtn.disabled = effCount === 0;
+  addBtn.textContent = targetCol ? `加入「${targetCol.name}」` : "加入合集";
+  $("#batchPin").hidden = Boolean(batchAddOnlyColId);
+  $("#batchDelete").hidden = Boolean(batchAddOnlyColId);
+  $("#batchPin").disabled = effCount === 0;
+  $("#batchDelete").disabled = effCount === 0;
+  $("#batchClear").disabled = effCount === 0;
+}
+
+function setBatchMode(enabled, targetColId = "", addOnly = false) {
+  batchMode = Boolean(enabled);
+  if (!batchMode) {
+    selectedKeys.clear();
+    batchTargetColId = "";
+    batchAddOnlyColId = "";
+  } else {
+    batchAddOnlyColId = addOnly && targetColId ? targetColId : "";
+    if (targetColId) batchTargetColId = targetColId;
+  }
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+}
+
+$("#batchToggle")?.addEventListener("click", () => setBatchMode(!batchMode));
+$("#batchDone")?.addEventListener("click", () => {
+  const returnColId = batchAddOnlyColId;
+  setBatchMode(false);
+  if (returnColId && collections.some(c => c.id === returnColId)) {
+    filmFilter = `col:${returnColId}`;
+    currentPage = 1;
+    renderFilms(false);
+  }
+});
+$("#batchClear")?.addEventListener("click", () => {
+  selectedKeys.clear();
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+$("#batchSelectPage")?.addEventListener("click", () => {
+  const list = filteredFilms();
+  const start = (currentPage - 1) * pageSize;
+  for (const film of list.slice(start, start + pageSize)) {
+    const k = filmKey(film);
+    if (k && !isAlreadyInBatchTarget(k)) selectedKeys.add(k);
+  }
+  updateBatchBar();
+  renderFilms(false);
+});
+$("#batchColSelect")?.addEventListener("change", (e) => {
+  batchTargetColId = e.target.value === "__new__" ? "" : e.target.value;
+  if (batchAddOnlyColId && batchTargetColId) batchAddOnlyColId = batchTargetColId;
+  else if (e.target.value === "__new__") batchAddOnlyColId = "";
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+$("#batchAddCol")?.addEventListener("click", () => {
+  if (!selectedKeys.size) return;
+  const sel = $("#batchColSelect");
+  let colId = sel.value;
+  if (colId === "__new__" || !collections.some(c => c.id === colId)) {
+    const name = prompt("输入新合集名称：", "");
+    if (!name || !name.trim()) return;
+    const clean = name.trim().slice(0, 40);
+    const existing = collections.find(c => c.name === clean);
+    const col = existing || { id: "col_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name: clean, items: [] };
+    if (!existing) collections.push(col);
+    saveCollections();
+    colId = col.id;
+    batchTargetColId = col.id;
+  }
+  const col = collections.find(c => c.id === colId);
+  const keys = [...selectedKeys];
+  const added = addKeysToCollection(colId, keys);
+  showToast(added ? `已将 ${added} 个视频加入「${col.name}」` : `所选视频已在「${col.name}」中`);
+  selectedKeys.clear();
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+$("#batchRemoveCol")?.addEventListener("click", () => {
+  const curCol = activeCollection();
+  if (!curCol || !selectedKeys.size) return;
+  const before = curCol.items.length;
+  curCol.items = curCol.items.filter(k => !selectedKeys.has(k));
+  saveCollections();
+  showToast(`已从「${curCol.name}」移出 ${before - curCol.items.length} 个视频`);
+  selectedKeys.clear();
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+$("#batchPin")?.addEventListener("click", () => {
+  if (!selectedKeys.size) return;
+  let count = 0;
+  for (const k of [...selectedKeys].reverse()) {
+    if (!pinnedKeys.includes(k)) {
+      pinnedKeys.unshift(k);
+      count += 1;
+    }
+  }
+  saveKeyList(PINS_KEY, pinnedKeys);
+  showToast(count ? `已置顶 ${count} 个视频` : "所选视频均已置顶");
+  selectedKeys.clear();
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+$("#batchDelete")?.addEventListener("click", () => {
+  if (!selectedKeys.size) return;
+  if (!confirm(`确定删除选中的 ${selectedKeys.size} 个视频吗？展示视频可在「已删除」中恢复。`)) return;
+  const jobSet = new Set(jobs.map(filmKey));
+  let jobsChanged = false;
+  for (const k of selectedKeys) {
+    if (jobSet.has(k)) {
+      jobs = jobs.filter(j => filmKey(j) !== k);
+      jobsChanged = true;
+    } else if (!deletedKeys.includes(k)) {
+      deletedKeys.unshift(k);
+    }
+    pinnedKeys = pinnedKeys.filter(x => x !== k);
+    for (const col of collections) col.items = col.items.filter(x => x !== k);
+  }
+  if (jobsChanged) saveJobs();
+  saveKeyList(DELETED_KEY, deletedKeys);
+  saveKeyList(PINS_KEY, pinnedKeys);
+  saveCollections();
+  showToast(`已删除 ${selectedKeys.size} 个视频`);
+  selectedKeys.clear();
+  updateBatchBar();
+  renderFilms(false);
+  renderJobs();
+});
+
+function filmKey(film) {
+  return String(film?.id || film?.url || "");
+}
+const isPinned = film => pinnedKeys.includes(filmKey(film));
+const isDeleted = film => deletedKeys.includes(filmKey(film));
+function filmCollections(film) {
+  const k = filmKey(film);
+  return k ? collections.filter(c => c.items.includes(k)) : [];
+}
+function allKnownVideos() {
+  const seen = new Set();
+  const out = [];
+  for (const list of [jobs.filter(j => j.status === "succeeded" && j.url), films]) {
+    for (const item of list) {
+      const k = filmKey(item);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function syncPlayerMarks() {
+  const pinBtn = $("#pinFilm");
+  const colBtn = $("#collectFilm");
+  if (!pinBtn || !currentFilm) return;
+  const pinned = isPinned(currentFilm);
+  pinBtn.textContent = pinned ? "📌 已置顶" : "📌 置顶";
+  pinBtn.classList.toggle("pin-on", pinned);
+  pinBtn.setAttribute("aria-pressed", String(pinned));
+  if (colBtn) {
+    const cols = filmCollections(currentFilm);
+    colBtn.textContent = cols.length ? `📁 合集 (${cols.length})` : "📁 合集";
+    colBtn.classList.toggle("col-on", cols.length > 0);
+  }
+}
+
+function togglePin(film) {
+  const k = filmKey(film);
+  if (!k) return;
+  if (pinnedKeys.includes(k)) pinnedKeys = pinnedKeys.filter(x => x !== k);
+  else pinnedKeys = [k, ...pinnedKeys];
+  saveKeyList(PINS_KEY, pinnedKeys);
+  syncPlayerMarks();
+  renderFilms(false);
+  renderJobs();
+}
+
+function deleteVideo(film) {
+  const k = filmKey(film);
+  if (!k) return;
+  const isJob = jobs.some(j => filmKey(j) === k);
+  const label = (film.title || "此视频").slice(0, 32);
+  const msg = isJob
+    ? `确定删除「${label}」吗？删除后将从「我的创作」中移除。`
+    : `确定隐藏/删除「${label}」吗？之后可在「已删除」中随时恢复。`;
+  if (!confirm(msg)) return;
+  if (isJob) {
+    jobs = jobs.filter(j => filmKey(j) !== k);
+    saveJobs();
+  } else if (!deletedKeys.includes(k)) {
+    deletedKeys = [k, ...deletedKeys];
+    saveKeyList(DELETED_KEY, deletedKeys);
+  }
+  if (pinnedKeys.includes(k)) {
+    pinnedKeys = pinnedKeys.filter(x => x !== k);
+    saveKeyList(PINS_KEY, pinnedKeys);
+  }
+  for (const col of collections) {
+    col.items = col.items.filter(x => x !== k);
+  }
+  saveCollections();
+  if (currentFilm && filmKey(currentFilm) === k && player.open) player.close();
+  renderFilms(false);
+  renderJobs();
+}
+
+function restoreVideo(film) {
+  const k = filmKey(film);
+  if (!k) return;
+  deletedKeys = deletedKeys.filter(x => x !== k);
+  saveKeyList(DELETED_KEY, deletedKeys);
+  if (filmFilter === "trash" && !deletedKeys.length) filmFilter = "all";
+  renderFilms(false);
+}
+
+function toggleFilmInCollection(colId, film) {
+  const k = filmKey(film);
+  const col = collections.find(c => c.id === colId);
+  if (!k || !col) return;
+  if (col.items.includes(k)) {
+    col.items = col.items.filter(x => x !== k);
+    showToast(`已从「${col.name}」移出`);
+  } else {
+    col.items.unshift(k);
+    showToast(`已加入「${col.name}」`);
+  }
+  saveCollections();
+  syncPlayerMarks();
+  renderFilms(false);
+  renderJobs();
+}
+
+function renderCollectDialog() {
+  const listEl = $("#collectList");
+  const film = collectTargetFilm;
+  $("#collectTitle").textContent = film ? "加入合集" : "管理合集";
+  $("#collectSub").textContent = film ? (film.title || "") : "创建文件夹分类管理喜欢的视频";
+  $("#newCollectionForm button").textContent = film ? "新建并加入" : "新建合集";
+  if (!collections.length) {
+    const empty = document.createElement("p");
+    empty.className = "collect-empty";
+    empty.textContent = "还没有合集，请在下方输入名称新建一个文件夹。";
+    listEl.replaceChildren(empty);
+    return;
+  }
+  const k = film ? filmKey(film) : "";
+  listEl.replaceChildren(...collections.map(col => {
+    const label = document.createElement("label");
+    label.className = "collect-row";
+    if (film) {
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = col.items.includes(k);
+      cb.onchange = () => {
+        toggleFilmInCollection(col.id, film);
+        renderCollectDialog();
+      };
+      label.append(cb);
+    }
+    const name = document.createElement("span");
+    name.textContent = `📁 ${col.name}`;
+    const count = document.createElement("small");
+    const validCount = col.items.filter(id => !deletedKeys.includes(id)).length;
+    count.textContent = `${validCount} 条`;
+    label.append(name, count);
+    if (!film) {
+      label.onclick = () => {
+        filmFilter = `col:${col.id}`;
+        currentPage = 1;
+        $("#collectDialog").close();
+        renderFilms(false);
+      };
+    }
+    return label;
+  }));
+}
+
+function openCollectDialog(film = null) {
+  collectTargetFilm = film;
+  $("#newCollectionName").value = "";
+  renderCollectDialog();
+  $("#collectDialog").showModal();
+  if (!collections.length) $("#newCollectionName").focus();
+}
+
+$("#newCollectionForm").onsubmit = (e) => {
+  e.preventDefault();
+  const name = $("#newCollectionName").value.trim().slice(0, 40);
+  if (!name) return $("#newCollectionName").focus();
+  const existing = collections.find(c => c.name === name);
+  const col = existing || { id: "col_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name, items: [] };
+  if (!existing) collections.push(col);
+  if (collectTargetFilm) {
+    const k = filmKey(collectTargetFilm);
+    if (k && !col.items.includes(k)) col.items.unshift(k);
+  }
+  saveCollections();
+  $("#newCollectionName").value = "";
+  syncPlayerMarks();
+  renderCollectDialog();
+  renderFilms(false);
+  renderJobs();
+};
+
+function sortByPinned(list) {
+  if (!pinnedKeys.length) return list;
+  const rank = new Map(pinnedKeys.map((k, i) => [k, i]));
+  return list
+    .map((item, idx) => ({ item, idx, r: rank.has(filmKey(item)) ? rank.get(filmKey(item)) : Infinity }))
+    .sort((a, b) => (a.r - b.r) || (a.idx - b.idx))
+    .map(x => x.item);
+}
+
 function play(film) {
+  currentFilm = film;
   prepareContinuation(film);
+  syncPlayerMarks();
+  $("#pinFilm").onclick = () => togglePin(film);
+  $("#collectFilm").onclick = () => openCollectDialog(film);
+  $("#deleteFilm").onclick = () => deleteVideo(film);
   $("#title").textContent = film.title;
   $("#description").textContent = film.description || "";
   $("#source").href = film.url;
@@ -119,9 +571,11 @@ function play(film) {
   });
 }
 player.onclose = () => {
+  currentFilm = null;
   capture?.abort();
   $("#samples img").removeAttribute("src");
   $("#review").onclick = null;
+  $("#pinFilm").onclick = $("#collectFilm").onclick = $("#deleteFilm").onclick = null;
   video.onerror = video.onloadedmetadata = $("#quality").onclick = null;
   video.pause();
   video.removeAttribute("src");
@@ -144,6 +598,57 @@ function feature(index) {
 $("#prev").onclick = () => feature(featured - 1);
 $("#next").onclick = () => feature(featured + 1);
 $("#play").onclick = () => play(films[featured]);
+
+let openCardMenuWrap = null;
+function closeCardMenu() {
+  if (!openCardMenuWrap) return;
+  openCardMenuWrap.classList.remove("menu-open");
+  openCardMenuWrap.querySelector(".card-menu")?.remove();
+  openCardMenuWrap.querySelector(".card-more")?.setAttribute("aria-expanded", "false");
+  openCardMenuWrap = null;
+}
+document.addEventListener("click", (e) => {
+  if (openCardMenuWrap && !openCardMenuWrap.contains(e.target)) closeCardMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeCardMenu();
+});
+
+function openCardMenu(wrap, film, trigger) {
+  const wasSame = openCardMenuWrap === wrap;
+  closeCardMenu();
+  if (wasSame) return;
+  const pinned = isPinned(film);
+  const cols = filmCollections(film);
+  const menu = document.createElement("div");
+  menu.className = "card-menu";
+  menu.setAttribute("role", "menu");
+
+  const pinItem = document.createElement("button");
+  pinItem.type = "button";
+  pinItem.setAttribute("role", "menuitem");
+  pinItem.textContent = pinned ? "📌 取消置顶" : "📌 置顶";
+  pinItem.onclick = (e) => { e.stopPropagation(); closeCardMenu(); togglePin(film); };
+
+  const colItem = document.createElement("button");
+  colItem.type = "button";
+  colItem.setAttribute("role", "menuitem");
+  colItem.textContent = cols.length ? `📁 合集 (${cols.length})` : "📁 加入合集";
+  colItem.onclick = (e) => { e.stopPropagation(); closeCardMenu(); openCollectDialog(film); };
+
+  const delItem = document.createElement("button");
+  delItem.type = "button";
+  delItem.className = "danger";
+  delItem.setAttribute("role", "menuitem");
+  delItem.textContent = "🗑 删除";
+  delItem.onclick = (e) => { e.stopPropagation(); closeCardMenu(); deleteVideo(film); };
+
+  menu.append(pinItem, colItem, delItem);
+  wrap.append(menu);
+  wrap.classList.add("menu-open");
+  trigger.setAttribute("aria-expanded", "true");
+  openCardMenuWrap = wrap;
+}
 
 function card(film, status) {
   const button = document.createElement("button");
@@ -184,8 +689,393 @@ function card(film, status) {
     badge.textContent = time(film.duration_s);
     thumb.append(badge);
   }
+  const k = filmKey(film);
+  const wrap = document.createElement("div");
+  const pinned = isPinned(film);
+  const cols = filmCollections(film);
+  const inTrash = filmFilter === "trash" && isDeleted(film);
+  const selected = batchMode && !inTrash && selectedKeys.has(k);
+  const alreadyInTarget = batchMode && !inTrash && isAlreadyInBatchTarget(k);
+  wrap.className = "card-wrap" + (pinned || cols.length || inTrash ? " has-mark" : "") + (selected ? " selected" : "") + (alreadyInTarget ? " in-target" : "");
+  if (batchMode && !inTrash) {
+    if (alreadyInTarget) {
+      button.disabled = true;
+      button.title = "已在目标合集中";
+      const badge = document.createElement("span");
+      badge.className = "in-col-badge";
+      badge.textContent = "已在合集";
+      wrap.append(button, badge);
+      return wrap;
+    }
+    button.onclick = () => {
+      if (selectedKeys.has(k)) selectedKeys.delete(k);
+      else selectedKeys.add(k);
+      updateBatchBar();
+      renderFilms(false);
+      renderJobs();
+    };
+    const check = document.createElement("span");
+    check.className = "select-check";
+    check.textContent = "✓";
+    wrap.append(button, check);
+    return wrap;
+  }
   button.onclick = () => play(film);
-  return button;
+  if (!inTrash && k) {
+    wrap.draggable = true;
+    wrap.ondragstart = (e) => {
+      wrap.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData("text/plain", k);
+    };
+    wrap.ondragend = () => wrap.classList.remove("dragging");
+  }
+  if (inTrash) {
+    const restoreBtn = document.createElement("button");
+    restoreBtn.type = "button";
+    restoreBtn.className = "card-restore";
+    restoreBtn.textContent = "↩ 恢复";
+    restoreBtn.title = "恢复视频";
+    restoreBtn.onclick = (e) => { e.stopPropagation(); restoreVideo(film); };
+    wrap.append(button, restoreBtn);
+    return wrap;
+  }
+  if (pinned) {
+    const mark = document.createElement("span");
+    mark.className = "card-pin-mark";
+    mark.textContent = "📌 置顶";
+    wrap.append(mark);
+  }
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "card-more";
+  more.textContent = "⋯";
+  more.title = "更多操作";
+  more.setAttribute("aria-label", "更多操作");
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  more.onclick = (e) => { e.stopPropagation(); openCardMenu(wrap, film, more); };
+  wrap.append(button, more);
+  return wrap;
+}
+
+const PAGE_SIZE_KEY = "realizer-gallery-page-size";
+let currentPage = Math.max(1, parseInt(new URLSearchParams(location.search).get("page") || "1", 10) || 1);
+let pageSize = 24;
+try {
+  const savedSize = Number(localStorage.getItem(PAGE_SIZE_KEY));
+  if ([16, 24, 48].includes(savedSize)) pageSize = savedSize;
+} catch {}
+if ($("#pageSize")) $("#pageSize").value = String(pageSize);
+let searchQuery = "";
+let minePage = 1;
+const MINE_PAGE_SIZE = 8;
+
+function pageItems(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const out = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) out.push("…");
+  for (let p = start; p <= end; p += 1) out.push(p);
+  if (end < total - 1) out.push("…");
+  out.push(total);
+  return out;
+}
+
+function renderPager(nav, page, totalPages, onChange) {
+  if (!nav) return;
+  if (totalPages <= 1) {
+    nav.hidden = true;
+    nav.replaceChildren();
+    return;
+  }
+  nav.hidden = false;
+  const nodes = [];
+  const prev = document.createElement("button");
+  prev.type = "button";
+  prev.textContent = "‹ 上一页";
+  prev.disabled = page <= 1;
+  prev.onclick = () => onChange(page - 1);
+  nodes.push(prev);
+
+  for (const item of pageItems(page, totalPages)) {
+    if (item === "…") {
+      const gap = document.createElement("span");
+      gap.className = "pager-gap";
+      gap.textContent = "…";
+      nodes.push(gap);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = String(item);
+    if (item === page) btn.setAttribute("aria-current", "page");
+    btn.onclick = () => { if (item !== page) onChange(item); };
+    nodes.push(btn);
+  }
+
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "下一页 ›";
+  next.disabled = page >= totalPages;
+  next.onclick = () => onChange(page + 1);
+  nodes.push(next);
+
+  const info = document.createElement("span");
+  info.className = "pager-info";
+  info.textContent = `第 ${page} / ${totalPages} 页`;
+  nodes.push(info);
+
+  nav.replaceChildren(...nodes);
+}
+
+function syncPageUrl(page) {
+  try {
+    const url = new URL(location.href);
+    if (page <= 1) url.searchParams.delete("page");
+    else url.searchParams.set("page", String(page));
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  } catch {}
+}
+
+function activeCollection() {
+  if (!filmFilter.startsWith("col:")) return null;
+  const id = filmFilter.slice(4);
+  return collections.find(c => c.id === id) || null;
+}
+
+function updateFilterBar() {
+  const nav = $("#filmFilter");
+  const actionsEl = $("#collectionActions");
+  if (!nav) return;
+  const visibleFilms = films.filter(f => !isDeleted(f));
+  const pinCount = visibleFilms.filter(isPinned).length;
+  const trashCount = films.filter(isDeleted).length;
+  const knownKeys = new Set(allKnownVideos().filter(v => !isDeleted(v)).map(filmKey));
+
+  if (filmFilter.startsWith("col:") && !activeCollection()) filmFilter = "all";
+  if (filmFilter === "trash" && !trashCount) filmFilter = "all";
+
+  const makeTab = (key, label, extraClass = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.filter = key;
+    if (extraClass) btn.className = extraClass;
+    btn.textContent = label;
+    btn.setAttribute("aria-pressed", String(filmFilter === key));
+    btn.onclick = () => {
+      filmFilter = key;
+      currentPage = 1;
+      renderFilms(false);
+    };
+    return btn;
+  };
+
+  const tabs = [
+    makeTab("all", "全部"),
+    makeTab("pins", pinCount ? `📌 置顶 (${pinCount})` : "📌 置顶"),
+  ];
+  for (const col of collections) {
+    const cnt = col.items.filter(k => knownKeys.has(k)).length;
+    const tab = makeTab(`col:${col.id}`, cnt ? `📁 ${col.name} (${cnt})` : `📁 ${col.name}`);
+    tab.ondragover = (e) => { e.preventDefault(); tab.classList.add("drop-over"); };
+    tab.ondragleave = () => tab.classList.remove("drop-over");
+    tab.ondrop = (e) => {
+      e.preventDefault();
+      tab.classList.remove("drop-over");
+      const droppedKey = e.dataTransfer?.getData("text/plain");
+      if (!droppedKey) return;
+      const added = addKeysToCollection(col.id, [droppedKey]);
+      showToast(added ? `已拖入合集「${col.name}」` : `该视频已在「${col.name}」中`);
+      renderFilms(false);
+      renderJobs();
+    };
+    tabs.push(tab);
+  }
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "new-col";
+  addBtn.id = "newCollectionBtn";
+  addBtn.textContent = "＋ 新建合集";
+  addBtn.onclick = () => openCollectDialog(null);
+  addBtn.ondragover = (e) => { e.preventDefault(); addBtn.classList.add("drop-over"); };
+  addBtn.ondragleave = () => addBtn.classList.remove("drop-over");
+  addBtn.ondrop = (e) => {
+    e.preventDefault();
+    addBtn.classList.remove("drop-over");
+    const droppedKey = e.dataTransfer?.getData("text/plain");
+    const target = allKnownVideos().find(v => filmKey(v) === droppedKey);
+    if (target) openCollectDialog(target);
+  };
+  tabs.push(addBtn);
+
+  if (trashCount) {
+    tabs.push(makeTab("trash", `🗑 已删除 (${trashCount})`, "trash-tab"));
+  }
+  nav.replaceChildren(...tabs);
+
+  const curCol = activeCollection();
+  if (curCol) {
+    actionsEl.hidden = false;
+    const batchAddBtn = document.createElement("button");
+    batchAddBtn.type = "button";
+    batchAddBtn.textContent = "＋ 批量添加视频";
+    batchAddBtn.onclick = () => {
+      filmFilter = "all";
+      currentPage = 1;
+      setBatchMode(true, curCol.id, true);
+      showToast(`已自动隐藏已在「${curCol.name}」中的视频，点选剩余视频即可加入`);
+    };
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.textContent = "重命名合集";
+    renameBtn.onclick = () => {
+      const next = prompt("输入新的合集名称：", curCol.name);
+      if (!next || !next.trim()) return;
+      curCol.name = next.trim().slice(0, 40);
+      saveCollections();
+      renderFilms(false);
+    };
+    const delColBtn = document.createElement("button");
+    delColBtn.type = "button";
+    delColBtn.className = "danger";
+    delColBtn.textContent = "删除合集";
+    delColBtn.onclick = () => {
+      if (!confirm(`确定删除合集「${curCol.name}」吗？（不会删除里面的视频）`)) return;
+      collections = collections.filter(c => c.id !== curCol.id);
+      saveCollections();
+      filmFilter = "all";
+      currentPage = 1;
+      renderFilms(false);
+      renderJobs();
+    };
+    actionsEl.replaceChildren(batchAddBtn, renameBtn, delColBtn);
+  } else if (filmFilter === "trash" && trashCount) {
+    actionsEl.hidden = false;
+    const restoreAllBtn = document.createElement("button");
+    restoreAllBtn.type = "button";
+    restoreAllBtn.textContent = "全部恢复";
+    restoreAllBtn.onclick = () => {
+      deletedKeys = [];
+      saveKeyList(DELETED_KEY, deletedKeys);
+      filmFilter = "all";
+      currentPage = 1;
+      renderFilms(false);
+    };
+    actionsEl.replaceChildren(restoreAllBtn);
+  } else {
+    actionsEl.hidden = true;
+    actionsEl.replaceChildren();
+  }
+  if (batchMode) updateBatchBar();
+}
+
+function filteredFilms() {
+  const curCol = activeCollection();
+  let list;
+  if (filmFilter === "trash") {
+    list = films.filter(isDeleted);
+  } else if (curCol) {
+    const byKey = new Map(allKnownVideos().filter(v => !isDeleted(v)).map(v => [filmKey(v), v]));
+    list = curCol.items.map(k => byKey.get(k)).filter(Boolean);
+  } else {
+    list = films.filter(f => !isDeleted(f));
+    if (filmFilter === "pins") list = list.filter(isPinned);
+  }
+  if (batchAddOnlyColId) {
+    const targetCol = collections.find(c => c.id === batchAddOnlyColId);
+    if (targetCol) {
+      list = list.filter(f => !targetCol.items.includes(filmKey(f)));
+    }
+  }
+  const q = searchQuery.trim().toLowerCase();
+  if (q) {
+    list = list.filter(f =>
+      String(f.title || "").toLowerCase().includes(q) ||
+      String(f.description || "").toLowerCase().includes(q)
+    );
+  }
+  return filmFilter === "trash" ? list : sortByPinned(list);
+}
+
+function renderFilms(scrollTop = false) {
+  updateFilterBar();
+  const visibleTotal = films.filter(f => !isDeleted(f)).length;
+  const list = filteredFilms();
+  const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+  if (currentPage > totalPages) currentPage = totalPages;
+  if (currentPage < 1) currentPage = 1;
+  const start = (currentPage - 1) * pageSize;
+  const slice = list.slice(start, start + pageSize);
+  $("#films").replaceChildren(...slice.map(film => card(film)));
+  $("#total").textContent = (searchQuery.trim() || filmFilter !== "all" || batchAddOnlyColId)
+    ? `${list.length} / ${visibleTotal}`
+    : String(visibleTotal);
+  const curCol = activeCollection();
+  if (!films.length) {
+    $("#loading").textContent = "暂无视频";
+  } else if (!list.length) {
+    if (searchQuery.trim()) $("#loading").textContent = `未找到包含「${searchQuery.trim()}」的视频`;
+    else if (batchAddOnlyColId) $("#loading").textContent = "全部视频都已在该合集中了。";
+    else if (filmFilter === "pins") $("#loading").textContent = "还没有置顶视频，点击视频卡片或播放器中的 📌 即可置顶到最前。";
+    else if (curCol) $("#loading").textContent = `合集「${curCol.name}」里还没有视频，点任意视频卡片上的 📁 即可加入。`;
+    else if (filmFilter === "trash") $("#loading").textContent = "回收站为空。";
+    else $("#loading").textContent = "暂无视频";
+  } else {
+    $("#loading").textContent = "";
+  }
+  syncPageUrl(currentPage);
+  renderPager($("#pager"), currentPage, totalPages, (nextPage) => {
+    currentPage = nextPage;
+    renderFilms(true);
+  });
+  if (scrollTop) {
+    $("#allVideosHead")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+$("#filmSearch")?.addEventListener("input", (e) => {
+  searchQuery = e.target.value;
+  currentPage = 1;
+  renderFilms(false);
+});
+$("#pageSize")?.addEventListener("change", (e) => {
+  const next = Number(e.target.value);
+  if (![16, 24, 48].includes(next)) return;
+  pageSize = next;
+  try { localStorage.setItem(PAGE_SIZE_KEY, String(pageSize)); } catch {}
+  currentPage = 1;
+  renderFilms(false);
+});
+
+// Seed each published membership once. Later removals and renames stay local.
+function importPublishedCollections() {
+  const key = "realizer-gallery-imported-v1";
+  const seen = new Set(loadKeyList(key));
+  const initial = seen.size;
+  for (const film of films) {
+    const name = typeof film.collection === "string" ? film.collection.trim().slice(0, 40) : "";
+    const id = filmKey(film);
+    if (!name || !id) continue;
+    const pair = JSON.stringify([name, id]);
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    if (isDeleted(film)) continue;
+    let group = collections.find(c => c.name === name);
+    if (!group) {
+      group = {id: "col_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), name, items: []};
+      collections.push(group);
+    }
+    if (!group.items.includes(id)) group.items.push(id);
+  }
+  if (seen.size !== initial) {
+    saveCollections();
+    saveKeyList(key, [...seen]);
+  }
+  const requested = new URLSearchParams(location.search).get("collection");
+  const group = collections.find(c => c.name === requested);
+  if (group) filmFilter = "col:" + group.id;
 }
 
 async function loadFilms() {
@@ -193,11 +1083,10 @@ async function loadFilms() {
     const response = await fetch("/api/showcase");
     if (!response.ok) throw Error();
     films = (await response.json()).videos;
-    $("#loading").textContent = films.length ? "" : "暂无视频";
+    importPublishedCollections();
     if (films.length) feature(0);
     measurePlayback(films[0]);
-    $("#films").replaceChildren(...films.map(film => card(film)));
-    $("#total").textContent = films.length;
+    renderFilms(false);
   } catch {
     const retry = document.createElement("button");
     retry.textContent = "加载失败，点击重试";
@@ -221,7 +1110,14 @@ const polling = new Set();
 
 function renderJobs() {
   $("#mine").hidden = !jobs.length;
-  $("#tasks").replaceChildren(...jobs.map(job => {
+  if ($("#mineTotal")) $("#mineTotal").textContent = jobs.length ? String(jobs.length) : "";
+  const totalPages = Math.max(1, Math.ceil(jobs.length / MINE_PAGE_SIZE));
+  if (minePage > totalPages) minePage = totalPages;
+  if (minePage < 1) minePage = 1;
+  const ordered = sortByPinned(jobs);
+  const start = (minePage - 1) * MINE_PAGE_SIZE;
+  const slice = ordered.slice(start, start + MINE_PAGE_SIZE);
+  $("#tasks").replaceChildren(...slice.map(job => {
     const waiting = pending(job);
     const label = waiting && !polling.has(job.id) ? "继续查询" : states[job.status];
     const item = card(job, label);
@@ -238,6 +1134,11 @@ function renderJobs() {
     }
     return item;
   }));
+  renderPager($("#minePager"), minePage, totalPages, (nextPage) => {
+    minePage = nextPage;
+    renderJobs();
+    $("#mine")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
 }
 function saveJobs() {
   try { localStorage.setItem(storage, JSON.stringify(jobs)); }
@@ -361,6 +1262,7 @@ $("form").onsubmit = async event => {
       activePlan = -1;
       for (const item of $("#story").children) item.setAttribute("aria-pressed","false");
     }
+    minePage = 1;
     jobs.unshift({id, region, title:prompt.slice(0, 60), status:"queued"});
     saveJobs();
     panel.close();
