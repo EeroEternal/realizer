@@ -1,0 +1,93 @@
+# 本地 MAGI-2 (NVFP4) Sand Ark 接入与冻结 I2V 基准实测
+
+关联 Issue #20。本文记录 `engine/magi2_server.py` 的本地 Sand Ark 兼容服务用法，以及在冻结的 4 条 I2V 基准（Case A 英文近景对白、Case B 雨夜霓虹街长镜头，各 seed `1951 / 1952`）上对开源量化权重 `mesmertech/MAGI-2-NVFP4` 的端到端客观指标与冷/热启动耗时实测。
+
+> **对比口径声明**：本基准为新冻结的「单首帧 I2V」协议，**不混入**历史上 `384×224` 无对白身份实验（`docs/experiments/issue20_sol_engine.md`）或双参考 Ref2VA 历史数据；对应 **FastH3 新基准列均标记为「待测」**，待同条件下补齐。
+
+---
+
+## 1. 冻结基准协议
+
+- **共同分辨率**：`848×480`（16:9，宽高均为 16 的倍数）
+- **目标时长与帧率对齐**：目标约 `5.20s`
+  - **MAGI-2**：`5.0s` 请求 → `65 帧 @ 12.5 fps = 5.20s`（16 步 Euler，无 CFG，原生 44.1 kHz 立体声）
+  - **FastH3（待测）**：`124 帧 @ 24 fps = 5.17s`（按时间戳对齐，显式标注帧率与帧数差异）
+- **条件输入**：仅使用首帧图像（纯 I2V，不传 R2V 参考图/视频/音频）；Case A 的角色参考照 `data/h3lab/actor.jpg` **仅用于 SFace 离线评分**。
+- **随机种子**：`1951`、`1952`（每组 2 个 seed，共 4 条片段）
+- **实测推理配置**：
+  - 模型：`mesmertech/MAGI-2-NVFP4`（41 shards, `253.55 GiB`）+ `unsloth/Qwen3.5-27B-GGUF`（`Q4_K_M`, `15.6 GiB`）+ `Wan2.2_VAE.pth` + `sand-ai/MAGI-2-TurboVAED` + `ear_vae_44k.pyt`
+  - 后端：`ComfyUI-MAGI2Wrapper` 无头后端 + `WeightSession` 持久化缓存（`ram_cache_gb=260`, `vram_cache_gb=auto`）
+  - 硬件：单张 NVIDIA GeForce RTX 5090（`32 GiB` VRAM，`sm_120`）+ `1 TiB` 主机内存
+
+### 冻结原始 Prompt 与素材
+
+| Case | 首帧素材 | 评分参考图（不输入模型） | 原始 Prompt（逐字冻结） |
+| --- | --- | --- | --- |
+| **A（英文近景对白）** | `data/h3lab/memory/first.png` | `data/h3lab/actor.jpg`、`data/h3lab/memory/first.png` | `Medium close-up. The young American soldier in an olive drab uniform leans out of the stationary train window. He turns towards his friend, smiles briefly and says in English, "See you around, old friend." His lips relax as he looks down. Gentle handheld push in. Soft daylight, clearly resolved eyes, period color film. Single continuous shot. No music or captions.` |
+| **B（雨夜街景长镜头）** | `data/frames/a6e421b87892.jpg` | — | `A single continuous slow forward dolly down the rainy neon street. Keep storefronts and signs fixed in the scene. An approaching car passes the camera. Natural stereo rain and tire sounds. No dialogue, music or captions.` |
+
+---
+
+## 2. 实测结果总表
+
+### 2.1 Case A：英文近景对白（身份保持 + 唇音同步）
+
+使用仓库既有评估函数 `realizer.film_face_eval.compare_many(..., stride=1, sface=True)`（`sface-2021dec`）、`realizer.film_identity_loss.identity_loss` 与 `realizer.film_performance.analyze(..., vad_model=silero_vad.onnx, lips=True)`：
+
+| 后端 | Seed | 帧数 / FPS | 检出/匹配帧 | 对照 `actor.jpg` (Med / P10 / Weak / Loss) | 对照 `first.png` (Med / P10 / Weak / Loss) | 清晰度中位数 | 唇音同步 (`lip_timing`) |
+| --- | ---: | --- | ---: | --- | --- | ---: | --- |
+| **MAGI-2 (NVFP4)** | `1951` | 65 / 12.5 | `65 / 65` | `0.6180 / 0.5927 / 0.5853 / 0.396500` | `0.9011 / 0.8485 / 0.8397 / 0.127400` | `420.63` | `corr=0.302` (`inconclusive`, 短句 1.2s) |
+| **MAGI-2 (NVFP4)** | `1952` | 65 / 12.5 | `65 / 65` | `0.6322 / 0.5811 / 0.5786 / 0.393975` | `0.9095 / 0.8624 / 0.8327 / 0.121475` | `518.86` | `corr=0.489` (**`near_zero`, `lag=0ms`**) |
+| **FastH3 (I2V 基线)** | `1951` | 124 / 24 | 待测 | 待测 | 待测 | 待测 | 待测 |
+| **FastH3 (I2V 基线)** | `1952` | 124 / 24 | 待测 | 待测 | 待测 | 待测 | 待测 |
+
+**主观审片与音频核查补充（Case A）**：
+- 两个 seed 均在 65/65 帧保持了极高的人脸身份、皮肤纹理、军装细节与火车车窗结构锁定，无崩脸或塑料感；均完整清晰地说出了英文台词 `"See you around, old friend."` 且无字幕。
+- `seed 1951` 在 `2.2–3.5s` 开口，随后自然低头放松嘴唇，全程无配乐、纯自然环境底噪（由于 12.5 fps 下发声窗口仅 ~1.2s，其余 4s 微笑/静默，自动相关值偏低为 `0.302`，但目测/耳听口型对齐准确）。
+- `seed 1952` 在 `1.0–2.2s` 开口，`lip_timing` 自动判定 `near_zero`（`0ms` 延迟），但后半段渗入了轻微弦乐铺底，未严格遵守 `No music`。
+
+### 2.2 运动稳定性、首帧锁定与冷/热启动耗时（Case A & B）
+
+| 片段 | 后端 | 缓存状态 | 首帧 PSNR (dB) | 光流均速 / P95 (px) | 帧间抖动均值 / 最大 (px) | 光流散度均值 | 编码 (s) | 采样 (s) | 解码 (s) | 峰值显存 / 常驻缓存 |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `caseA_soldier_1951` | MAGI-2 (NVFP4) | **cold** | `31.17` | `0.571 / 1.040` | `0.177 / 0.599` | `+0.00253` | `27.8` | `928.4` | `3.8` | `18.21 GiB` / `237.2 GiB RAM + 15.2 GiB VRAM` |
+| `caseA_soldier_1952` | MAGI-2 (NVFP4) | **warm** | `31.20` | `0.604 / 0.966` | `0.148 / 0.857` | `+0.00336` | `27.8` | `796.8` | `3.7` | `18.21 GiB` / `237.2 GiB RAM + 15.2 GiB VRAM` |
+| `caseB_street_1951` | MAGI-2 (NVFP4) | **warm** | `34.96` | `0.972 / 2.161` | `0.192 / 0.978` | `+0.00512` | `20.3` | `831.5` | `3.9` | `18.20 GiB` / `237.2 GiB RAM + 15.2 GiB VRAM` |
+| `caseB_street_1952` | MAGI-2 (NVFP4) | **warm** | `34.87` | `1.003 / 2.066` | `0.176 / 0.741` | `+0.00489` | `20.3` | `796.2` | `4.1` | `18.20 GiB` / `237.2 GiB RAM + 15.2 GiB VRAM` |
+| `caseA/B` (`1951/1952`) | FastH3 (I2V 基线) | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
+
+**主观审片与音频核查补充（Case B）**：
+- 两个 seed 首帧还原极高（`34.87–34.96 dB`），持续前推过程中两侧店铺与日文霓虹招牌 3D 透视稳定无融化；迎面车辆按指令从远景平稳驶过镜头前景（`1951` 两车先后从右侧通过、`1952` 分别从右侧与左侧通过），立体声雨声与轮胎压水声随车距真实起伏，无对白、无配乐、无字幕。
+- 耗时方面：单卡 RTX 5090（`32 GiB`）冷启动第 1 步加载缓存 `143.0s`（总采样 `15m 28s`），预热后单步稳定在 `43.8–49.8s`（总采样 `13m 16s – 13m 52s`），`TurboVAED + EAR_VAE` 音视频联合解码仅 `3.7–4.1s`。
+
+---
+
+## 3. 本地 Sand Ark 兼容服务与 Realizer 接入方式
+
+### 3.1 启动本地 MAGI-2 Ark 服务
+
+```bash
+python engine/magi2_server.py \
+  --host 127.0.0.1 --port 8015 \
+  --wrapper-dir /path/to/ComfyUI-MAGI2Wrapper \
+  --models-dir /path/to/magi2/models \
+  --model-name MAGI-2-NVFP4 \
+  --text-encoder Qwen3.5-27B-Q4_K_M.gguf \
+  --default-resolution 480p \
+  --default-fps 12.5 \
+  --default-steps 16 \
+  --ram-cache-gb 260 \
+  --device cuda:0
+```
+
+### 3.2 Realizer 侧配置（零改动业务链路）
+
+```bash
+export REALIZER_H3_PROVIDER=sand
+export REALIZER_SAND_MODEL=magi-2-local
+export REALIZER_SAND_BASE_URL=http://127.0.0.1:8015/api/v3
+export REALIZER_H3_POLL_TIMEOUT=1800
+```
+
+- 与本地 `FastH3`（`omni`）配合分镜路由时，设置 `REALIZER_FILM_BACKENDS=omni,sand` 并启用 `--route`：`long_take` 与 `establishing` 自动路由至本地 `MAGI-2`（`sand`），快节奏动作与分层扩散控制保留在 `FastH3`（`omni`）。
+- 云端 `sand_model="magi-2"` 的 `1080p` 限幅、`SAND_API_KEY` 必填校验与计费估算保持完全不变。

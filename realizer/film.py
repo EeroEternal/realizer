@@ -41,7 +41,7 @@ from .film_review import (
 )
 from .film_wardrobe import inspect_wardrobe
 from .film_writer import Production, write_project
-from .h3 import H3Client, H3Error, MockH3, OmniClient, SandArkClient, clamp_plan
+from .h3 import H3Client, H3Error, MockH3, OmniClient, SandArkClient, clamp_plan, is_local_sand
 from .media import MediaError, extract_first_frame, extract_last_frame
 from .memory import FilmMemory
 from .studio import ShotQualityReport, inspect_clip
@@ -1336,7 +1336,7 @@ async def produce(
         required = {p for p, s in zip(routes, project.shots) if not s.sources}
         if "h3" in required and not settings.h3_api_key:
             raise ValueError("MiniMax API key missing for selected shots")
-        if "sand" in required and not settings.sand_api_key:
+        if "sand" in required and not settings.sand_api_key and not is_local_sand(settings):
             raise ValueError("Sand API key missing for selected shots")
     if blender and bob:
         raise ValueError("choose --bob or --blender, not both")
