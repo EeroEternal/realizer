@@ -11,7 +11,7 @@ from safetensors.torch import load_file, save_file
 
 def sample(row, kind, device):
     data = load_file(row["cache"], device=device)
-    field, frames = prepare_condition(
+    field, frames, *options = prepare_condition(
         kind, parse_condition(kind, row["condition"]), data["pos"]
     )
     x, y = data["x"], data["y"]
@@ -20,7 +20,7 @@ def sample(row, kind, device):
     weight = field if kind == "face" else field[:, -1]
     if not weight.any():
         raise ValueError("empty training mask")
-    return x, y.float(), field, frames, weight / weight.sum()
+    return x, y.float(), field, frames, weight / weight.sum(), *options
 
 
 def face_drift(delta, frames, weight):
@@ -36,8 +36,8 @@ def face_drift(delta, frames, weight):
 
 
 def loss(head, batch, drift=0.0):
-    x, y, field, frames, weight = batch
-    delta = head(x, field, frames)
+    x, y, field, frames, weight, *options = batch
+    delta = head(x, field, frames, *options)
     mse = ((delta - y).square().mean((0, 2)) * weight).sum()
     if not drift:
         return mse

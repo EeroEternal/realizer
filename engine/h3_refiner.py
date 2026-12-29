@@ -75,7 +75,7 @@ class TemporalFace(nn.Module):
         self.expand = nn.Linear(2 * rank, out_dim, bias=False)
         nn.init.zeros_(self.expand.weight)
 
-    def forward(self, x, mask, frames):
+    def forward(self, x, mask, frames, temporal_share=0.0):
         # x has shape (noise samples, video tokens, hidden dim).
         a = self.reduce(x.float())
         z = a.reshape(len(x), frames, -1, a.size(-1))
@@ -86,6 +86,13 @@ class TemporalFace(nn.Module):
         context = F.scaled_dot_product_attention(
             q, k, v, attn_mask=(denom > 0).transpose(1, 2)
         )
+        if temporal_share:
+            # For stationary portraits, share the projected local features only
+            # across frames covering the same spatial token. Keep the original
+            # attention context so the head can still express frame-level changes.
+            support = w.sum(1, keepdim=True)
+            mean = (z * w).sum(1, keepdim=True) / support.clamp_min(1e-6)
+            a = torch.lerp(z, mean, temporal_share).reshape_as(a)
         shared = context[:, :, None].expand_as(z).reshape_as(a)
         return self.expand(torch.cat((a, shared), -1)) * mask[None, :, None]
 
@@ -132,7 +139,13 @@ def parse_condition(kind, spec):
     if kind == "face":
         from h3_layers import actor_spec
 
-        actor_spec(spec)
+        if not isinstance(spec, dict):
+            raise ValueError("expected a face region")
+        region = spec.copy()
+        share = region.pop("temporal_share", 0.0)
+        if type(share) not in (int, float) or not 0 <= share <= 1:
+            raise ValueError("temporal_share must be in [0,1]")
+        actor_spec(region)
         if spec.get("adaptive"):
             raise ValueError("adaptive injection requires actor_region")
         return spec
@@ -144,16 +157,24 @@ def prepare_condition(kind, spec, pos):
     if kind == "face":
         from h3_layers import actor_mask
 
-        field = actor_mask(pos, spec)
+        region = parse_condition(kind, spec).copy()
+        share = region.pop("temporal_share", 0.0)
+        field = actor_mask(pos, region)
+        if share:
+            return field, shape[0], share
     else:
         field = flow_field(spec.to(pos.device), shape, sparse=kind == "motion")
     return field, shape[0]
 
 
-def refine_video(output, hidden, indices, head, field, frames):
+def refine_video(output, hidden, indices, head, field, frames, temporal_share=0.0):
     """Only the target suffix is generated. Never modify conditioning frames."""
     if not 0 < len(field) <= len(indices) or len(field) % frames:
         raise ValueError("invalid target grid")
     rows = indices[-len(field) :]
-    delta = head(hidden.index_select(1, rows), field, frames)
+    features = hidden.index_select(1, rows)
+    if temporal_share:
+        delta = head(features, field, frames, temporal_share=temporal_share)
+    else:
+        delta = head(features, field, frames)
     output[:, -len(field) :] += delta.to(output.dtype)

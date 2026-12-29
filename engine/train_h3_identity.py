@@ -42,8 +42,8 @@ def channels(values, x):
 
 
 def objective(head, batch, vae, encoder, ref, k, identity_weight):
-    (x, y, mask, frames, w), clean, grid, indices = batch
-    delta = head(x[k : k + 1], mask, frames)
+    (x, y, mask, frames, w, *options), clean, grid, indices = batch
+    delta = head(x[k : k + 1], mask, frames, *options)
     err = delta - y[k : k + 1]
     flow = (err.square().mean((0, 2)) * w).sum()
     # Cached y is true velocity minus base velocity. H3 integrates towards t=1.

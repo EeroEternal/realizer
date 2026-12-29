@@ -82,7 +82,8 @@ def test_temporal_face_sees_other_frames(grid):
     assert x.grad[:, 8:].abs().sum() > 0
 
 
-def test_training_and_reload(grid, tmp_path):
+@pytest.mark.parametrize("share", [0.0, 0.35])
+def test_training_and_reload(grid, tmp_path, share):
     from train_h3_refiner import train
 
     torch.manual_seed(19)
@@ -94,7 +95,11 @@ def test_training_and_reload(grid, tmp_path):
             str(path),
         )
         rows.append(
-            {"split": split, "cache": str(path), "condition": {"box": [0, 0, 1, 1]}}
+            {
+                "split": split,
+                "cache": str(path),
+                "condition": {"box": [0, 0, 1, 1], "temporal_share": share},
+            }
         )
     checkpoint = tmp_path / "result.safetensors"
     result = train(rows, "face", 8, 4, "cpu", checkpoint)
@@ -180,3 +185,34 @@ def test_identity_grids_follow_manifest(grid):
 def test_refiner_rejects_adaptive_actor_option(grid):
     with pytest.raises(ValueError, match="actor_region"):
         parse_condition("face", {"box": [0, 0, 1, 1], "adaptive": True})
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.1, True, None, float("nan")])
+def test_face_share_validation(grid, value):
+    with pytest.raises(ValueError, match="temporal_share"):
+        parse_condition("face", {"box": [0, 0, 1, 1], "temporal_share": value})
+
+
+def test_face_share_is_masked_and_sample_local(grid):
+    head = make_head("face", 8, 8, 8)
+    with torch.no_grad():
+        head.reduce.weight.copy_(torch.eye(8))
+        head.expand.weight[:, :8].copy_(torch.eye(8))
+        head.expand.weight[:, 8:].zero_()
+    x = torch.arange(2 * 24 * 8, dtype=torch.float32).reshape(2, 24, 8)
+    field = torch.ones(24)
+    field[:8] = 0
+    field[8:16] = 0.5
+    expected = (x[:, 8:16] * 0.5 + x[:, 16:]) / 1.5
+    result = head(x, field, 3, 1.0)
+    assert not result[:, :8].any()
+    torch.testing.assert_close(result[:, 8:16], expected * 0.5)
+    torch.testing.assert_close(result[:, 16:], expected)
+    torch.testing.assert_close(head(x, field, 3), x * field[None, :, None])
+    assert not head(x, field * 0, 3, 1.0).any()
+    spec = {"box": [0, 0, 1, 1], "temporal_share": 0.35}
+    cond = prepare_condition("face", parse_condition("face", spec), grid)
+    assert cond[-1] == spec["temporal_share"]
+    out = torch.zeros(2, 24, 8)
+    refine_video(out, x, torch.arange(24), head, *cond)
+    torch.testing.assert_close(out, head(x, *cond))
