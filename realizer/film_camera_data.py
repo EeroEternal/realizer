@@ -12,9 +12,14 @@ import mathutils
 from realizer.film_previs import trajectory
 
 
-def correspondences(scene, poses, lens):
-    """Ray-cast a static scene, discard occluded first-to-last correspondences."""
-    deps = bpy.context.evaluated_depsgraph_get()
+def correspondences(scene, poses, lens, *, exclude=(), cast=None):
+    """Exclude moving texture carriers by object name, retaining their occlusion."""
+    if cast is None:
+        deps = bpy.context.evaluated_depsgraph_get()
+
+        def cast(origin, direction):
+            hit, point, _, _, obj, _ = scene.ray_cast(deps, origin, direction)
+            return (point, obj.name) if hit else (None, None)
 
     def pose(sample):
         _, origin, aim = sample
@@ -29,8 +34,8 @@ def correspondences(scene, poses, lens):
         for j in range(40):
             x, y = (j + 0.5) / 40, (i + 0.5) / 24
             direction = ra @ mathutils.Vector(((x - 0.5) * 36, (0.5 - y) * 21.6, -lens))
-            hit, point, *_ = scene.ray_cast(deps, a, direction.normalized())
-            if not hit:
+            point, name = cast(a, direction.normalized())
+            if point is None or name in exclude:
                 continue
             local = inverse @ (point - b)
             if local.z >= 0:
@@ -39,22 +44,24 @@ def correspondences(scene, poses, lens):
             v = 0.5 + local.y * lens / (21.6 * local.z)
             if not (0 < u < 1 and 0 < v < 1):
                 continue
-            visible, dest, *_ = scene.ray_cast(deps, b, (point - b).normalized())
-            if visible and (dest - point).length < 0.01:
+            dest, _ = cast(b, (point - b).normalized())
+            if dest is not None and (dest - point).length < 0.01:
                 matches.append([round(n, 6) for n in (x, y, u, v, (point - a).length)])
     if not matches:
         raise ValueError("no visible static scene points")
     return matches
 
 
-def render(out, seed, validation=False, *, geometry=False):
+def render(out, seed, validation=False, *, geometry=False, frames=22, clean=False):
+    if frames not in (22, 124):
+        raise ValueError("expected 22 training frames or 124 inference frames")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
-    scene.cycles.samples = 4
+    scene.cycles.samples = 16 if clean else 4
     scene.cycles.max_bounces = 0
-    scene.cycles.use_animated_seed = True
-    scene.cycles.use_denoising = False
+    scene.cycles.use_animated_seed = not clean
+    scene.cycles.use_denoising = clean
     scene.render.threads_mode = "FIXED"
     scene.render.threads = 4
     scene.render.resolution_x = 320
@@ -102,7 +109,7 @@ def render(out, seed, validation=False, *, geometry=False):
             "arc_deg": random.choice([-15, 15]),
             "travel_m": random.uniform(1, 1.6) * (-1 if k == 3 else 1),
         }
-        poses = trajectory(spec, 22)
+        poses = trajectory(spec, frames)
         for j, pos, aim in poses:
             scene.frame_set(j)
             cam.location = pos
@@ -143,7 +150,31 @@ def render(out, seed, validation=False, *, geometry=False):
             }
         )
         if geometry:
-            rows[-1]["tracks"] = correspondences(scene, poses, cam.data.lens)
+            # H3 maps 17*n+5 source frames onto 5*n+2 time bins. Cast each
+            # endpoint independently so newly occluded surfaces are excluded.
+            tracks = []
+            intervals = (frames - 5) // 17 * 5 + 1
+            for step in range(1, intervals + 1):
+                t = step / intervals
+                index = t * (len(poses) - 1)
+                lo = int(index)
+                hi = min(lo + 1, len(poses) - 1)
+                alpha = index - lo
+                sample = [index + 1]
+                for axis in (1, 2):
+                    sample.append(
+                        [
+                            a + alpha * (b - a)
+                            for a, b in zip(
+                                poses[lo][axis], poses[hi][axis], strict=True
+                            )
+                        ]
+                    )
+                pairs = correspondences(scene, [poses[0], sample], cam.data.lens)
+                if step == intervals:
+                    rows[-1]["tracks"] = pairs
+                tracks.append(pairs)
+            rows[-1]["trajectory_tracks"] = tracks
     return rows
 
 
@@ -152,15 +183,37 @@ def main():
     cli.add_argument("out", type=Path)
     cli.add_argument("--scenes", type=int, default=3)
     cli.add_argument("--geometry", action="store_true")
+    cli.add_argument(
+        "--guide-seed",
+        type=int,
+        help="render only one 124-frame Blender tracking guide with geometry",
+    )
+    cli.add_argument(
+        "--clean-guide",
+        action="store_true",
+        help="use a fixed Cycles seed, 16 samples and spatial denoising",
+    )
     args = cli.parse_args()
+    if args.clean_guide and args.guide_seed is None:
+        cli.error("--clean-guide requires --guide-seed")
     if args.scenes < 1:
         cli.error("positive scene count required")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     rows = []
-    for seed in range(args.scenes):
-        rows.extend(render(out, seed, geometry=args.geometry))
-    rows.extend(render(out, args.scenes, True, geometry=args.geometry))
+    if args.guide_seed is not None:
+        rows = render(
+            out,
+            args.guide_seed,
+            True,
+            geometry=True,
+            frames=124,
+            clean=args.clean_guide,
+        )
+    else:
+        for seed in range(args.scenes):
+            rows.extend(render(out, seed, geometry=args.geometry))
+        rows.extend(render(out, args.scenes, True, geometry=args.geometry))
     for frame in out.glob("frame???.png"):
         frame.unlink()
     (out / "manifest.json").write_text(json.dumps(rows, indent=2))

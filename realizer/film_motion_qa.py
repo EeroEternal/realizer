@@ -135,6 +135,7 @@ def assess(gait, rows, expected="manual"):
     return {
         "status": "review" if issues else "unverified" if missing else "clear",
         "gait": gait,
+        "frames": n,
         "expected": expected,
         "missing": missing,
         "camera_frames": len(valid),

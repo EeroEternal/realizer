@@ -91,6 +91,16 @@ def extract(rows, root, folder):
         path.with_suffix(".tmp").replace(path)
 
 
+def temporal_error(err, mask, shape):
+    """Velocity error differences penalize changes to the target motion, not movement."""
+    residual = err.reshape(*shape, -1)
+    weight = mask.reshape(*shape)
+    pairs = torch.minimum(weight[1:], weight[:-1])
+    return (
+        residual.diff(dim=0).square().mean(-1) * pairs
+    ).sum() / pairs.sum().clamp_min(1e-6)
+
+
 def run(args):
     from diffusers import AutoencoderKLMiniMaxH3, MiniMaxH3Transformer3DModel
 
@@ -125,9 +135,14 @@ def run(args):
     grids = load_file(str(args.grids), device=decoder)
     samples = [load_file(str(cache_path(args.cache, r)), device=device) for r in rows]
     layers = (24, 36, 44)
-    branch = Branches(model, layers, 32, "actor_memory", references=4 * len(refs)).to(
-        device
-    )
+    branch = Branches(
+        model,
+        layers,
+        32,
+        "actor_memory",
+        references=4 * len(refs),
+        learned_gate=args.learned_gate,
+    ).to(device)
     masks = [
         actor_mask(s["pos"][s["vid"]], r["condition"])
         for s, r in zip(samples, rows, strict=True)
@@ -141,6 +156,8 @@ def run(args):
         xt = clean * t + noise * (1 - t)
         ids = torch.ones_like(s["tags"])
         ids[s["aud"]] = 0
+        if args.learned_gate:
+            branch.actor_time = torch.tensor(t, device=device)
         branch.actor = local_actor(s["vid"], masks[i], 0, len(ids))
         v = model(
             hidden_states=xt[None].to(model.dtype),
@@ -204,7 +221,15 @@ def run(args):
         face = identity_loss(
             rgb, grids[f"grid{i}"], grids[f"indices{i}"], enc, grids["reference"]
         ).to(device)
-        return torch.stack([flow + args.weight * face, face, flow])
+        motion = temporal_error(err, masks[i], shapes[i])
+        return torch.stack(
+            [
+                flow + args.weight * face + args.motion_weight * motion,
+                face,
+                flow,
+                motion,
+            ]
+        )
 
     @torch.no_grad()
     def score(split):
@@ -247,7 +272,9 @@ def run(args):
             state,
             str(args.output),
             metadata={
-                "format_version": "realizer-actor-memory-2",
+                "format_version": "realizer-actor-memory-3"
+                if args.learned_gate
+                else "realizer-actor-memory-2",
                 "kind": "actor_memory",
                 "partition": "transformer",
                 "references": str(4 * len(refs)),
@@ -266,6 +293,8 @@ if __name__ == "__main__":
         p.add_argument(key, type=Path)
     p.add_argument("--root", default="/models/MiniMax-H3")
     p.add_argument("--weight", type=float, default=0.25)
+    p.add_argument("--learned-gate", action="store_true")
+    p.add_argument("--motion-weight", type=float, default=0.0)
     p.add_argument("--lr", type=float, default=0.0003)
     p.add_argument(
         "--single-reference",
@@ -273,6 +302,8 @@ if __name__ == "__main__":
         help="ablation with one neutral training clip",
     )
     a = p.parse_args()
+    if not 0 <= a.motion_weight <= 1:
+        p.error("motion weight must be in [0, 1]")
     if a.output.exists():
         p.error("choose a new output")
     run(a)

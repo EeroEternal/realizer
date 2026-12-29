@@ -56,6 +56,24 @@ class ReferenceMemory(nn.Module):
         return self.out(scores.softmax(-1) @ self.value(bank))
 
 
+class GatedReferenceMemory(ReferenceMemory):
+    """Learn a bounded gain from local features, reference similarity and H3 time."""
+
+    def __init__(self, dim, rank, count):
+        super().__init__(dim, rank, count)
+        self.gate = nn.Sequential(nn.Linear(rank + 2, 16), nn.SiLU(), nn.Linear(16, 1))
+
+    def gain(self, features, timestep):
+        x = features.float()
+        sim = (
+            nn.functional.normalize(x, dim=-1)
+            @ nn.functional.normalize(self.references, dim=-1).T
+        ).amax(-1, keepdim=True)
+        t = timestep.float().reshape(()).clamp(0, 1).expand_as(sim)
+        query = self.query(nn.functional.layer_norm(x, (x.size(-1),)))
+        return self.gate(torch.cat((query, sim, t), dim=-1)).sigmoid()
+
+
 def adaptive_actor_gain(features, references, timestep):
     """Token-local confidence and denoising gate, identical on each SP shard."""
     x = nn.functional.normalize(features.float(), dim=-1)
@@ -124,10 +142,17 @@ def add_actor(x, selection, memory, *, timestep=None):
         return x
     features = x.index_select(1, indices)
     delta = memory(features) * weights[None, :, None]
+    if isinstance(memory, GatedReferenceMemory) and timestep is None:
+        raise ValueError("gated actor memory requires timestep")
     if timestep is not None:
         if not isinstance(memory, ReferenceMemory):
             raise ValueError("adaptive injection requires reference memory")
-        delta = delta * adaptive_actor_gain(features, memory.references, timestep)
+        gain = (
+            memory.gain(features, timestep)
+            if isinstance(memory, GatedReferenceMemory)
+            else adaptive_actor_gain(features, memory.references, timestep)
+        )
+        delta = delta * gain
         # Bound the perturbation even on a low-energy patch.
         cap = 0.05 * features.float().norm(dim=-1, keepdim=True)
         delta = delta * (
@@ -141,7 +166,11 @@ def load_actor(path, model):
         meta = f.metadata() or {}
         if (
             meta.get("format_version")
-            not in ("realizer-actor-memory-1", "realizer-actor-memory-2")
+            not in (
+                "realizer-actor-memory-1",
+                "realizer-actor-memory-2",
+                "realizer-actor-memory-3",
+            )
             or meta.get("kind") != "actor_memory"
             or meta.get("partition") != "transformer"
         ):
@@ -158,8 +187,13 @@ def load_actor(path, model):
                 or int(k) >= len(model.transformer_blocks)
             ):
                 raise ValueError("invalid actor memory layer")
-            if meta["format_version"] == "realizer-actor-memory-2":
-                heads[k] = ReferenceMemory(
+            if meta["format_version"] != "realizer-actor-memory-1":
+                cls = (
+                    GatedReferenceMemory
+                    if meta["format_version"].endswith("-3")
+                    else ReferenceMemory
+                )
+                heads[k] = cls(
                     model.proj_out.in_features, rank, int(meta.get("references", 0))
                 )
             else:
@@ -185,7 +219,9 @@ def add_camera(x, rows, rays, head, start=0):
 
 
 class Branches(nn.Module):
-    def __init__(self, model, layers, rank, kind, ff=False, *, references=0):
+    def __init__(
+        self, model, layers, rank, kind, ff=False, *, references=0, learned_gate=False
+    ):
         super().__init__()
         if (
             not layers
@@ -201,13 +237,17 @@ class Branches(nn.Module):
         self.handles = []
         self.camera = None
         self.actor = None
+        self.actor_time = None
+        if learned_gate and (not references or kind != "actor_memory"):
+            raise ValueError("learned gate requires actor references")
+        memory_cls = GatedReferenceMemory if learned_gate else ReferenceMemory
         self.names = {}
         for lid in layers:
             block = model.transformer_blocks[lid]
             if kind == "actor_memory":
                 dim = model.proj_out.in_features
                 self.branches[str(lid)] = (
-                    ReferenceMemory(dim, rank, references)
+                    memory_cls(dim, rank, references)
                     if references
                     else ActorMemory(dim, rank)
                 )
@@ -234,9 +274,17 @@ class Branches(nn.Module):
 
                 def inject_actor(module, args, kwargs, head=branch):
                     if args:
-                        return (add_actor(args[0], self.actor, head), *args[1:]), kwargs
+                        return (
+                            add_actor(
+                                args[0], self.actor, head, timestep=self.actor_time
+                            ),
+                            *args[1:],
+                        ), kwargs
                     kwargs["hidden_states"] = add_actor(
-                        kwargs["hidden_states"], self.actor, head
+                        kwargs["hidden_states"],
+                        self.actor,
+                        head,
+                        timestep=self.actor_time,
                     )
                     return args, kwargs
 
@@ -275,12 +323,14 @@ def load_camera(path, model):
     with safe_open(path, framework="pt", device="cpu") as f:
         meta = f.metadata() or {}
         if (
-            meta.get("format_version") != "realizer-layers-1"
+            meta.get("format_version")
+            not in ("realizer-layers-1", "realizer-camera-relative-1")
             or meta.get("kind") != "camera"
             or meta.get("partition") != "transformer"
         ):
             raise ValueError("expected a multi-layer FL2VA camera adapter")
         heads = nn.ModuleDict()
+        heads.relative_rays = meta["format_version"] == "realizer-camera-relative-1"
         rank = int(meta["alpha"])
         if rank not in (8, 16, 32, 64):
             raise ValueError("invalid camera rank")

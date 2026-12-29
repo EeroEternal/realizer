@@ -70,7 +70,7 @@ class Block(nn.Module):
         return ()
 
 
-@pytest.mark.parametrize("references", [0, 4])
+@pytest.mark.parametrize("references", [0, 4, 8])
 def test_hook_gradient_export_and_fast_forward(tmp_path, monkeypatch, references):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "engine"))
     from fast_dit import FastH3Transformer
@@ -81,7 +81,12 @@ def test_hook_gradient_export_and_fast_forward(tmp_path, monkeypatch, references
     model.proj_out = nn.Linear(16, 16, bias=False)
     nn.init.eye_(model.proj_out.weight)
     model.requires_grad_(False)
-    branch = Branches(model, [0], 8, "actor_memory", references=references)
+    gated = references == 8
+    branch = Branches(
+        model, [0], 8, "actor_memory", references=references, learned_gate=gated
+    )
+    if gated:
+        branch.actor_time = torch.tensor(0.0)
     if references:
         branch.branches["0"].references.normal_()
     branch.actor = (torch.tensor([4]), torch.tensor([0.75]))
@@ -111,7 +116,10 @@ def test_hook_gradient_export_and_fast_forward(tmp_path, monkeypatch, references
     }
     if references:
         meta.update(
-            format_version="realizer-actor-memory-2", references=str(references)
+            format_version="realizer-actor-memory-3"
+            if gated
+            else "realizer-actor-memory-2",
+            references=str(references),
         )
     save_file(branch.export(), str(path), metadata=meta)
     model.actor_layers = runtime_load_actor(str(path), model)
@@ -366,3 +374,15 @@ def test_adaptive_gate_and_cap():
         for i in (0, 2)
     ]
     torch.testing.assert_close(torch.cat(shards, dim=1), full)
+
+
+def test_temporal_error_preserves_target_motion(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "engine"))
+    from train_h3_reference import temporal_error
+
+    mask = torch.tensor([1, 0, 1, 0, 1, 0])
+    err = torch.ones(6, 2)
+    err[3] = 9
+    assert temporal_error(err, mask, (3, 1, 2)) == 0
+    err[2] = 3
+    assert temporal_error(err, mask, (3, 1, 2)) == 4

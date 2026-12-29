@@ -133,13 +133,89 @@ def summarize(paths, sampled, valid, matched, *, frame_ids=None, stride=1, width
     return report
 
 
+def cut_similarity(previous, following):
+    """Require visible faces at both sides of the cut, without filling gaps."""
+    if not previous or not following or previous[-1] is None or following[0] is None:
+        return None
+    vectors = []
+    for window in (previous, following):
+        valid = [x for x in window if x is not None]
+        if len(valid) < max(3, 0.8 * len(window)):
+            return None
+        vectors.append(np.stack(valid))
+    return round(float(np.median(vectors[0] @ vectors[1].T)), 4)
+
+
+def compare_sequence(reference, paths):
+    """Score ordered shots independently of their length and frame rate."""
+    from collections import deque
+
+    if len(paths) < 2:
+        raise ValueError("need at least two shots")
+    shots = []
+    previous = None
+    with detector() as reader:
+        encoder = sface_encoder()
+        ref = extract(next(images([reference])), reader, encoder)
+        if ref is None:
+            raise ValueError("reference needs one clear face")
+        for path in paths:
+            cap = cv2.VideoCapture(str(path))
+            try:
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                if not 5 <= fps <= 120:
+                    raise ValueError(f"invalid frame rate for {path}")
+                width = max(3, round(0.5 * fps))
+                opening = []
+                closing = deque(maxlen=width)
+                scores = []
+                frames = 0
+                while True:
+                    ready, frame = cap.read()
+                    if not ready:
+                        break
+                    face = extract(
+                        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), reader, encoder
+                    )
+                    vector = face[0] if face is not None else None
+                    if vector is not None:
+                        scores.append(float(vector @ ref[0]))
+                    if frames < width:
+                        opening.append(vector)
+                    closing.append(vector)
+                    frames += 1
+                if not frames or frames != int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
+                    raise ValueError(f"incomplete decode for {path}")
+            finally:
+                cap.release()
+            report = {"path": str(path), "frames": frames, "detected": len(scores)}
+            if len(scores) >= max(3, 0.8 * frames):
+                report.update(
+                    appearance_median=round(float(np.median(scores)), 4),
+                    appearance_p10=round(float(np.percentile(scores, 10)), 4),
+                )
+            if previous is not None:
+                report["cut_similarity"] = cut_similarity(previous, opening)
+            previous = closing
+            shots.append(report)
+    return {"encoder": "sface-2021dec", "shots": shots}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("videos", nargs="+", type=Path)
     parser.add_argument("--stride", type=int, default=8)
     parser.add_argument("--sface", action="store_true")
+    parser.add_argument(
+        "--sequence",
+        action="store_true",
+        help="use SFace to evaluate successive shots at every frame",
+    )
     args = parser.parse_args()
+    if args.sequence:
+        print(json.dumps(compare_sequence(args.reference, args.videos), indent=2))
+        return
     print(
         json.dumps(
             compare(args.reference, args.videos, args.stride, sface=args.sface),

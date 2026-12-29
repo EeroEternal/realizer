@@ -180,3 +180,92 @@ def test_anchor_rejects_bad_box_and_blank_image():
     result = anchor_motion(blank, blank, (0, 0, 100, 100))
     assert result["status"] == "inconclusive"
     assert "zoom_pct" not in result
+
+
+def test_reference_track_normalizes_time_and_measures_midpoint():
+    from realizer.film_camera_eval import compare_track
+
+    start = {"inlier_pct": 90, "x_trace_pct": [0, 5, 10]}
+    candidate = {"inlier_pct": 88, "x_trace_pct": [0, 2.5, 5, 7.5, 10]}
+    assert compare_track(start, candidate)["x_rmse_pct"] == 0
+    candidate["x_trace_pct"][2] = -3
+    result = compare_track(start, candidate)
+    assert result["x_rmse_pct"] > 0 and result["peak_error_at"] == 0.5
+    assert result["x_end_error_pct"] == 0
+    candidate["inlier_pct"] = 20
+    assert compare_track(start, candidate)["status"] == "inconclusive"
+
+
+def test_projected_points_follow_matching_frame(monkeypatch):
+    from realizer.film_camera_eval import projection_error
+
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, (192, 320, 3), dtype=np.uint8)
+
+    class Capture:
+        def __init__(self, first):
+            self.frames = iter([first, np.roll(first, 4, axis=1)])
+
+        def get(self, key):
+            return 2
+
+        def read(self):
+            return True, next(self.frames)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda path: Capture(img))
+    points = [[x / 320, 0.5, (x + 4) / 320, 0.5, 2] for x in range(40, 280, 8)]
+    report = projection_error("test", [points])
+    assert report["mean_median_px"] < 0.1
+    assert report["samples"][0]["motion_ratio"] == pytest.approx(1, abs=0.02)
+    img.fill(0)
+    assert projection_error("test", [points])["mean_median_px"] is None
+
+
+def test_end_frame_snap_is_not_tracking():
+    from realizer.film_camera_eval import track_status
+
+    img = np.random.default_rng(51).integers(0, 256, (192, 320), dtype=np.uint8)
+    good = motion(np.roll(img, i, axis=1) for i in range(17))
+    snap = motion(np.roll(img, i, axis=1) for i in [0] * 16 + [16])
+    reverse = motion(np.roll(img, i, axis=1) for i in [0, 2, 4, 6, 8, 6, 4, 2, 4, 6, 8, 10, 12, 14, 16])
+    assert track_status(good, -1) == "matched"
+    assert track_status(snap, -1) == "jump"
+    assert track_status(reverse, -1) == "reversal"
+
+
+def test_temporal_tracker_follows_measured_shift_not_target(monkeypatch):
+    from realizer.film_camera_eval import projection_error
+
+    img = np.random.default_rng(51).integers(0, 256, (192, 320, 3), dtype=np.uint8)
+    shifts = list(range(0, 97, 4))
+
+    class Capture:
+        def __init__(self, path):
+            self.frames = (np.roll(img, step, axis=1) for step in shifts)
+
+        def get(self, key):
+            return len(shifts)
+
+        def read(self):
+            return True, next(self.frames)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", Capture)
+    tracks = [
+        [[x / 320, y / 192, (x + step) / 320, y / 192, 2]
+         for x in range(32, 192, 12) for y in range(48, 160, 24)]
+        for step in shifts[1:]
+    ]
+    good = projection_error("test", tracks, temporal=True)
+    assert good["mean_median_px"] < 0.1
+    for row in tracks:
+        for point in row:
+            point[2] = point[0]
+    wrong = projection_error("test", tracks, temporal=True)
+    assert wrong["samples"][-1]["median_px"] == pytest.approx(96, abs=0.1)
+    assert wrong["samples"][-1]["matched"] == good["samples"][-1]["matched"]

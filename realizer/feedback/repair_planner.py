@@ -74,6 +74,13 @@ def build_repair_plan(
 
     if cause == "acting":
         for issue in diagnosis.frame_issues:
+            if issue.dimension == "smile_onset":
+                target_frames = (issue.start_frame, issue.end_frame)
+                direction = (
+                    "Start with relaxed cheeks, then gradually lift both lip corners "
+                    "and soften the eyes. Hold a natural smile with lips closed."
+                )
+                break
             if issue.dimension == "mouth_open":
                 target_frames = (issue.start_frame, issue.end_frame)
                 direction = (
@@ -90,6 +97,16 @@ def build_repair_plan(
                     "Preserve the reference portrait's natural cheek width and forehead-to-chin height. "
                     "Keep the facial proportions stable through expression changes and head turns."
                 )
+                break
+
+    from ..film_director_qa import CUES
+
+    for issue in diagnosis.frame_issues:
+        if issue.dimension.startswith("director_"):
+            cue = CUES.get(issue.dimension.removeprefix("director_"))
+            if cue and cue[0] == cause:
+                target_frames = (issue.start_frame, issue.end_frame)
+                direction = cue[1]
                 break
 
     caps = BACKEND_CAPABILITIES.get(provider, {})

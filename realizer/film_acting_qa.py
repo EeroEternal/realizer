@@ -50,6 +50,26 @@ def closed_mouth(gaps, fps, limit=0.12):
     return result
 
 
+def smile_onset(samples, fps):
+    """Look for a sustained smile increase relative to the opening quarter second."""
+    hold = max(2, round(0.25 * fps))
+    values = [s.get("smile") for s in samples]
+    if len(values) < 2 * hold or any(v is None for v in values):
+        return {"status": "unverified"}
+    baseline = float(np.median(values[:hold]))
+    if baseline > 0.8:
+        return {"status": "unverified"}
+    windows = np.lib.stride_tricks.sliding_window_view(values[hold:], hold)
+    sustained = np.percentile(windows, 25, axis=1) - baseline
+    best = int(np.argmax(sustained))
+    return {
+        "status": "pass" if sustained[best] >= 0.12 else "fail",
+        "rise": round(float(sustained[best]), 4),
+        "start_frame": hold + best,
+        "end_frame": 2 * hold + best - 1,
+    }
+
+
 def dialogue_verdict(score):
     full = score.get("full", {})
     lag = full.get("candidate_ms")
@@ -83,7 +103,7 @@ def load_syncnet():
 def inspect_acting(video, mode, *, model=None, has_audio=True):
     from .film_syncnet import MissingDialogue, score
 
-    if mode not in ("closed_mouth", "dialogue"):
+    if mode not in ("closed_mouth", "closed_smile", "dialogue"):
         raise ValueError("unknown performance cue")
     talking = mode == "dialogue"
     report = analyze(
@@ -115,12 +135,60 @@ def inspect_acting(video, mode, *, model=None, has_audio=True):
             )
             gaps.append(max(0.0, geometry[2]) if geometry is not None else None)
         result = closed_mouth(gaps, report["fps"])
+        if mode == "closed_smile":
+            smile = smile_onset(report["samples"], report["fps"])
+            result.update(mode=mode, smile_onset=smile)
+            if smile["status"] == "fail":
+                result["status"] = "fail"
+                result["frame_issues"].append(
+                    {
+                        "start_frame": 0,
+                        "end_frame": report["frames"] - 1,
+                        "dimension": "smile_onset",
+                        "correction": "acting",
+                        "evidence": "No sustained rise in smile after opening expression.",
+                        "repair_action": "Ease into a gradual closed-lip smile.",
+                    }
+                )
+            elif smile["status"] == "unverified" and result["status"] == "pass":
+                result["status"] = "unverified"
     return {
         **result,
         "frames": report["frames"],
         "fps": report["fps"],
         "motion": report["motion"],
     }
+
+
+def align_dialogue(video, result, directory, model):
+    """Correct a single dialogue track and keep only verified improvements."""
+    import os
+    from tempfile import TemporaryDirectory
+
+    from .film_performance import export_aligned
+
+    if result["mode"] != "dialogue" or result["status"] != "review":
+        return {"status": "skipped"}
+    lag = result["audio_lag_ms"]
+    if result.get("shift_check") != "consistent" or not 100 < abs(lag) <= 400:
+        return {"status": "skipped"}
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / f"{video.stem}-aligned.mp4"
+    with TemporaryDirectory(dir=directory) as work:
+        candidate = Path(work) / "candidate.mp4"
+        timing = {"status": "check_offset", "audio_lag_ms": lag}
+        export_aligned(video, video, candidate, {**result, "lip_timing": timing})
+        check = inspect_acting(candidate, "dialogue", model=model)
+        after = check["audio_lag_ms"]
+        info = {"status": "rejected", "shift_ms": -lag, "after_ms": after}
+        if (
+            check["status"] == "near_zero"
+            and abs(after) < abs(lag)
+            and check["frames"] == result["frames"]
+        ):
+            os.link(candidate, output)
+            info.update(status="accepted", file=str(output))
+        return info
 
 
 def write_report(path, results):
@@ -146,7 +214,7 @@ def write_report(path, results):
         status = row["status"]
         color = "fail" if status in ("fail", "review") else status
         controls = ""
-        if row["mode"] == "closed_mouth":
+        if row["mode"] in ("closed_mouth", "closed_smile"):
             gap = row.get("peak_gap")
             if gap:
                 start = gap["start_frame"] / row["fps"]
@@ -183,23 +251,32 @@ def write_report(path, results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--closed-mouth", nargs="+", type=Path, default=[])
+    parser.add_argument("--closed-smile", nargs="+", type=Path, default=[])
     parser.add_argument("--dialogue", nargs="+", type=Path, default=[])
+    parser.add_argument(
+        "--align-dir", type=Path, help="verify and save corrected dialogue-only clips"
+    )
     parser.add_argument("--html", type=Path)
     args = parser.parse_args()
     if args.html and args.html.suffix.lower() != ".html":
         parser.error("--html needs an .html file")
-    if not args.closed_mouth and not args.dialogue:
+    if not (args.closed_mouth or args.closed_smile or args.dialogue):
         parser.error("provide a closed-mouth or dialogue clip")
     model = load_syncnet() if args.dialogue else None
     results = []
     for mode, paths in [
         ("closed_mouth", args.closed_mouth),
+        ("closed_smile", args.closed_smile),
         ("dialogue", args.dialogue),
     ]:
         for path in paths:
             results.append(
                 {"video": str(path), **inspect_acting(path, mode, model=model)}
             )
+            if args.align_dir and mode == "dialogue":
+                results[-1]["alignment"] = align_dialogue(
+                    path, results[-1], args.align_dir, model
+                )
     if args.html:
         write_report(args.html, results)
     print(json.dumps(results, indent=2, allow_nan=False))

@@ -44,6 +44,7 @@ def analyze_take_failure(
     flow_check: dict | None = None,
     shape_check: dict | None = None,
     acting_check: dict | None = None,
+    director_issues: list[FrameIssue] | None = None,
     color_check: dict | None = None,
     wardrobe_results: dict | None = None,
     vision: VisionReview | None = None,
@@ -71,6 +72,10 @@ def analyze_take_failure(
             issue = FrameIssue.model_validate(item)
             issues.append(issue)
             _add_cause(causes, issue.correction)
+
+    for issue in director_issues or []:
+        issues.append(issue)
+        _add_cause(causes, issue.correction)
 
     # 2. Opening-frame seam continuity check
     seam = report.seam_psnr_db

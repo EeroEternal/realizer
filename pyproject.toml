@@ -34,6 +34,7 @@ realizer-cast = "realizer.film_cast:main"
 realizer-performance = "realizer.film_performance:main"
 realizer-finish = "realizer.film_finish:main"
 realizer-seedvr = "realizer.film_seedvr:main"
+realizer-sol = "realizer.film_sol:main"
 realizer-passes = "realizer.film_passes:main"
 realizer-agent-film = "realizer.agent_film:main"
 

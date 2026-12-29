@@ -1,0 +1,333 @@
+"""Experimental FL2VA video guidance from a matched Blender render and visible tracks."""
+
+from contextlib import contextmanager
+
+import torch
+
+
+def geometry_weights(tracks, shape):
+    """Splat visible points onto the destination grid, favoring near, moving surfaces."""
+    frames, height, width = shape
+    if len(tracks) != frames - 1 or frames < 2 or min(height, width) < 1:
+        raise ValueError("expected one visibility set per noninitial latent frame")
+    weights = [torch.ones(height * width)]
+    for row in tracks:
+        points = torch.as_tensor(row, dtype=torch.float32)
+        if (
+            points.ndim != 2
+            or points.shape[1] != 5
+            or not len(points)
+            or not points.isfinite().all()
+            or (points[:, 4] <= 0).any()
+            or (points[:, :4] < 0).any()
+            or (points[:, :4] > 1).any()
+        ):
+            raise ValueError("invalid Blender projection")
+        x, y, u, v, depth = points.T
+        # Screen displacement in units of a latent patch, independent of FPS.
+        distance = torch.hypot((u - x) * width, (v - y) * height)
+        parallax = distance / (1 + distance)
+        near = depth.median() / (depth + depth.median())
+        score = 0.45 + 0.25 * near + 0.30 * parallax
+        col = (u * width - 0.5).clamp(0, width - 1)
+        line = (v * height - 0.5).clamp(0, height - 1)
+        total = torch.zeros(height * width)
+        mass = torch.zeros_like(total)
+        for dx in (0, 1):
+            for dy in (0, 1):
+                i = col.floor() + dx
+                j = line.floor() + dy
+                influence = (1 - (i - col).abs()) * (1 - (j - line).abs())
+                ids = (j.clamp_max(height - 1) * width + i.clamp_max(width - 1)).long()
+                total.scatter_add_(0, ids, influence * score)
+                mass.scatter_add_(0, ids, influence)
+        # Leave holes without geometric support to the generator.
+        weights.append(total / mass.clamp_min(1))
+    return torch.cat(weights)[:, None]
+
+
+def structure_delta(delta, weights, patch_grid):
+    """Smooth on the actual latent grid, without mixing frames or unsupported pixels."""
+    from torch.nn.functional import pad
+
+    h, w = patch_grid
+    # H3 packs channel-major 2x2 patches. Unpack before the separable blur
+    # so nearby samples on opposite sides of a patch boundary mix too.
+    x = (
+        delta.reshape(-1, h, w, 24, 2, 2)
+        .permute(0, 3, 1, 4, 2, 5)
+        .reshape(-1, 24, 2 * h, 2 * w)
+    )
+    mass = weights.reshape(-1, 1, h, w).repeat_interleave(2, 2).repeat_interleave(2, 3)
+
+    def blur(v):
+        v = pad(v, (1, 1, 1, 1), mode="replicate")
+        v = (v[..., 2:] + 2 * v[..., 1:-1] + v[..., :-2]) * 0.25
+        return (v[:, :, 2:] + 2 * v[:, :, 1:-1] + v[:, :, :-2]) * 0.25
+
+    filtered = blur(x * mass) / blur(mass).clamp_min(1e-8)
+    # Do not force the render's frame-wide channel offsets onto the prediction.
+    center = (filtered * mass).sum((2, 3), keepdim=True) / mass.sum(
+        (2, 3), keepdim=True
+    ).clamp_min(1e-8)
+    return (
+        (filtered - center)
+        .reshape(-1, 24, h, 2, w, 2)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape_as(delta)
+    )
+
+
+class LatentGuide:
+    """Guide only target video rows, with a late free denoise phase."""
+
+    def __init__(
+        self,
+        guide,
+        weights,
+        strength=0.8,
+        release=0.75,
+        *,
+        structure_mix=0.0,
+        patch_grid=None,
+        plate_coverage=None,
+        plate_strength=0.0,
+    ):
+        if (
+            guide.ndim != 2
+            or not guide.numel()
+            or weights.shape != (len(guide), 1)
+            or not guide.isfinite().all()
+            or not weights.isfinite().all()
+            or (weights < 0).any()
+            or (weights > 1).any()
+            or not 0 <= strength <= 1
+            or not 0 < release <= 1
+            or not 0 <= structure_mix <= 1
+            or (
+                structure_mix
+                and (
+                    guide.shape[1] != 96
+                    or not isinstance(patch_grid, tuple)
+                    or len(patch_grid) != 2
+                    or any(type(n) is not int or n < 1 for n in patch_grid)
+                    or len(guide) % (patch_grid[0] * patch_grid[1])
+                )
+            )
+        ):
+            raise ValueError("invalid guide rows, weights or schedule")
+        self.guide = guide
+        if not 0 <= plate_strength <= 1:
+            raise ValueError("invalid movie plate strength")
+        if plate_coverage is not None and (
+            plate_coverage.shape != weights.shape
+            or not plate_coverage.is_floating_point()
+            or not plate_coverage.isfinite().all()
+            or (plate_coverage < 0).any()
+            or (plate_coverage > 1).any()
+        ):
+            raise ValueError("invalid movie plate coverage")
+        self.plate_coverage = plate_coverage
+        if plate_strength:
+            if plate_coverage is None:
+                raise ValueError("this guide has no movie plate coverage")
+            # Only fill visible plate regions. Never attenuate a boundary
+            # patch already supported by the static geometry.
+            weights = torch.maximum(weights, plate_strength * plate_coverage)
+        self.weights = weights
+        self.strength = strength
+        self.release = release
+        self.structure_mix = structure_mix
+        self.patch_grid = patch_grid
+
+    def apply(self, predicted, noise, t):
+        if noise.shape != self.guide.shape or predicted.shape != noise.shape:
+            raise ValueError("guide and H3 video layout differ")
+        if not 0 <= t <= 1:
+            raise ValueError("invalid H3 time")
+        if t >= self.release or not self.strength:
+            return predicted
+        fade = min(1.0, (self.release - t) / 0.15)
+        amount = self.weights.to(predicted.device) * (self.strength * fade)
+        target = noise.float().lerp(self.guide.to(predicted.device).float(), t)
+        if self.structure_mix:
+            delta = target - predicted.float()
+            coarse = structure_delta(delta, amount.float(), self.patch_grid)
+            update = delta.lerp(coarse, self.structure_mix)
+            return (predicted.float() + amount * update).to(predicted.dtype)
+        return predicted.float().lerp(target, amount.float()).to(predicted.dtype)
+
+    @contextmanager
+    def attach(self, scheduler):
+        """Wrap a request-local H3 video scheduler. Never touch audio or condition tokens."""
+        original = scheduler.step
+        prior = vars(scheduler).get("step")
+        noise = None
+
+        def step(model_output, timestep, sample, return_dict=True):
+            nonlocal noise
+            if noise is None:
+                if abs(float(timestep)) > 1e-5:
+                    raise ValueError("geometry guidance needs a fresh noise schedule")
+                noise = sample.detach().clone()
+            result = original(model_output, timestep, sample, return_dict=return_dict)
+            t = 1.0 - float(scheduler.sigmas[scheduler.step_index])
+            guided = self.apply(result[0], noise, t)
+            if return_dict:
+                result["prev_sample"] = guided
+                return result
+            return (guided, *result[1:])
+
+        scheduler.step = step
+        try:
+            yield
+            if noise is None:
+                raise RuntimeError("H3 scheduler did not consume the guide")
+        finally:
+            if prior is None:
+                del scheduler.step
+            else:
+                scheduler.step = prior
+
+
+def load_guide(path):
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        if meta.get("format_version") != "realizer-geometry-1":
+            raise ValueError("expected FL2VA geometry guide")
+        size = tuple(int(meta[key]) for key in ("frames", "height", "width"))
+        frames, height, width = size
+        guide = f.get_tensor("guide")
+        if (
+            not 120 <= frames <= 360
+            or (frames - 5) % 17
+            or min(height, width) < 32
+            or height % 32
+            or width % 32
+            or guide.shape
+            != (((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32), 96)
+        ):
+            raise ValueError("invalid H3 geometry grid")
+        coverage = (
+            f.get_tensor("plate_coverage") if "plate_coverage" in set(f.keys()) else None
+        )
+        return size, LatentGuide(
+            guide, f.get_tensor("weights"), plate_coverage=coverage
+        )
+
+
+def configure_guide(artifact, request, *, frames, height, width):
+    """H3 rounds the requested number of frames up to 17*n+5."""
+    if request is None:
+        return None
+    if artifact is None:
+        raise ValueError("no geometry guide loaded")
+    size, base = artifact
+    if size != (((frames - 5 + 16) // 17) * 17 + 5, height, width):
+        raise ValueError("duration or resolution does not match geometry guide")
+    if not isinstance(request, dict) or set(request) - {
+        "strength",
+        "release",
+        "structure_mix",
+        "plate_strength",
+    }:
+        raise ValueError(
+            "expected geometry strength, release, structure_mix or plate_strength"
+        )
+    if any(type(v) not in (float, int) for v in request.values()):
+        raise ValueError("expected numeric geometry settings")
+    return LatentGuide(
+        base.guide,
+        base.weights,
+        plate_coverage=base.plate_coverage,
+        patch_grid=(height // 32, width // 32),
+        **request,
+    )
+
+
+@torch.no_grad()
+def main():
+    import argparse
+    import json
+    from pathlib import Path
+
+    import cv2
+    from diffusers import AutoencoderKLMiniMaxH3, MiniMaxH3ModularPipeline
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+        patchify_video_latents,
+    )
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
+    from safetensors.torch import save_file
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--root", default="/models/MiniMax-H3")
+    parser.add_argument("--row", type=int, default=-1)
+    args = parser.parse_args()
+    if args.output.exists():
+        parser.error("choose a new output")
+    row = json.loads(args.manifest.read_text())[args.row]
+    cap = cv2.VideoCapture(str(args.manifest.parent / row["video"]))
+    try:
+        frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        h, w = (
+            int(cap.get(k))
+            for k in (cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FRAME_WIDTH)
+        )
+        if (
+            not 120 <= frames <= 360
+            or (frames - 5) % 17
+            or min(h, w) < 32
+            or h % 32
+            or w % 32
+        ):
+            parser.error("expected H3-sized Blender video with 17*n+5 frames")
+        weights = geometry_weights(
+            row["trajectory_tracks"], ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
+        )
+        tensors = {"weights": weights}
+        if "plate_coverage" in row:
+            coverage = torch.tensor(row["plate_coverage"], dtype=torch.float32)
+            if coverage.shape != ((frames - 5) // 17 * 5 + 2, h // 32, w // 32):
+                parser.error("movie plate coverage must match the guide grid")
+            tensors["plate_coverage"] = coverage.reshape(-1, 1)
+        images = []
+        for _ in range(frames):
+            ok, frame = cap.read()
+            if not ok:
+                parser.error("incomplete guide video")
+            images.append(torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+    finally:
+        cap.release()
+    pipe = MiniMaxH3ModularPipeline.from_pretrained(args.root, local_files_only=True)
+    vae = (
+        AutoencoderKLMiniMaxH3.from_pretrained(
+            args.root,
+            subfolder="vae",
+            local_files_only=True,
+            torch_dtype=torch.bfloat16,
+        )
+        .to("cuda")
+        .eval()
+    )
+    pixels = torch.stack(images).permute(3, 0, 1, 2)[None].to(vae.device)
+    z = encode_vae_condition(vae, pixels, pipe.pixel_mean, pipe.pixel_std)
+    guide = patchify_video_latents(z, pipe.patch_size).float().contiguous().cpu()
+    LatentGuide(guide, **tensors)
+    save_file(
+        {"guide": guide, **tensors},
+        str(args.output),
+        metadata={
+            "format_version": "realizer-geometry-1",
+            "frames": str(frames),
+            "height": str(h),
+            "width": str(w),
+        },
+    )
+
+
+if __name__ == "__main__":
+    main()

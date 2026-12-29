@@ -95,6 +95,7 @@ class Settings(BaseModel):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
     gemini_movie_model: str | None = None
+    gemini_director: bool = False
     llm_timeout: float = 60.0
     # MiniMax M-series thinking depth (low/medium/high/xhigh/max). Empty means
     # do not send the field.

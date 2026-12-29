@@ -59,3 +59,44 @@ def test_project():
     with pytest.raises(ValueError, match="solo shot"):
         Project(title="a", shots=[{"prompt": "p", "acting_qa": "dialogue"}])
     assert Project(title="a", shots=[{"prompt": "p"}]).shots[0].acting_qa is None
+
+
+def test_only_keep_verified_alignment(monkeypatch, tmp_path):
+    from realizer import film_acting_qa as qa
+    from realizer import film_performance
+
+    path = tmp_path / "input.mp4"
+    path.write_bytes(b"original")
+    original = qa.dialogue_verdict(
+        {
+            "full": {
+                "status": "candidate",
+                "shift_check": "consistent",
+                "candidate_ms": 200,
+            }
+        }
+    )
+    monkeypatch.setattr(
+        film_performance,
+        "export_aligned",
+        lambda v, a, out, report: out.write_bytes(b"corrected"),
+    )
+    check = {"status": "review", "audio_lag_ms": 160, "frames": 42}
+    monkeypatch.setattr(qa, "inspect_acting", lambda *a, **kw: check)
+    out = tmp_path / "out"
+    assert qa.align_dialogue(path, original, out, None)["status"] == "rejected"
+    assert not list(out.iterdir())
+    check.update(status="near_zero", audio_lag_ms=0)
+    original.update(frames=42)
+    assert qa.align_dialogue(path, original, out, None)["status"] == "accepted"
+    assert path.read_bytes() == b"original"
+    with pytest.raises(FileExistsError):
+        qa.align_dialogue(path, original, out, None)
+
+
+def test_smile_requires_sustained_change():
+    neutral = [{"smile": 0.05}] * 9
+    smile = [{"smile": 0.35}] * 7
+    assert qa.smile_onset(neutral + smile, 24)["status"] == "pass"
+    assert qa.smile_onset(neutral + smile[:1] + neutral, 24)["status"] == "fail"
+    assert qa.smile_onset(neutral + [{}] + smile, 24)["status"] == "unverified"

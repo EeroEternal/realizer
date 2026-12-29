@@ -65,3 +65,22 @@ def test_occlusion_filtered_surface_pairs():
         track_grid(positions.flip(0), tracks)
     with pytest.raises(ValueError):
         track_grid(positions, [[0.2, 0.2, 0.2, 0.2, -1]])
+
+
+def test_track_intermediate_drift():
+    from engine.h3_objectives import track_grid, track_loss, trajectory_grid
+
+    pos = torch.cartesian_prod(torch.arange(3), torch.arange(2), torch.arange(2))
+    tracks = [[0.25, 0.25, 0.75, 0.25, 2]]
+    target = torch.zeros(12, 1)
+    changed = target.clone()
+    changed[5] = 2
+    changed.requires_grad_()
+    assert track_loss(changed, target, track_grid(pos, tracks)) == 0
+    mapping = trajectory_grid(pos, [tracks, tracks])
+    loss = track_loss(changed, target, mapping)
+    assert loss.item() == 2
+    loss.backward()
+    assert changed.grad[5].item() > 0
+    with pytest.raises(ValueError):
+        trajectory_grid(pos, [tracks])

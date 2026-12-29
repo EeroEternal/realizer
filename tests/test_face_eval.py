@@ -49,3 +49,16 @@ def test_no_complete_run_when_faces_are_intermittent():
     rows = [[(0.5, 20)]] * 3
     report = summarize(["base"], 5, [3], rows, frame_ids=[0, 2, 4], width=2)
     assert report["takes"][0]["weakest_run"] is None
+
+
+def test_cut_similarity_checks_boundary_and_coverage():
+    import numpy as np
+
+    from realizer.film_face_eval import cut_similarity
+
+    same = np.array([1.0, 0.0])
+    other = np.array([0.0, 1.0])
+    assert cut_similarity([same] * 6, [same] * 7) == 1
+    assert cut_similarity([same] * 6, [other] * 7) == 0
+    assert cut_similarity([same] * 6 + [None], [same] * 7) is None
+    assert cut_similarity([same] * 6, [same, None, None, same]) is None

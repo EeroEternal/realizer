@@ -85,7 +85,8 @@ def test_camera_shards_match_unsharded():
     assert not torch.equal(x[:, 11:22], full[:, 11:22])
 
 
-def test_camera_training_and_inference_agree(tmp_path):
+@pytest.mark.parametrize("relative", [True, False])
+def test_camera_training_and_inference_agree(tmp_path, relative):
     m = toy()
     b = Branches(m, [0, 1], 8, "camera")
     x = torch.randn(1, 12, 8)
@@ -102,13 +103,16 @@ def test_camera_training_and_inference_agree(tmp_path):
         str(path),
         metadata={
             "kind": "camera",
-            "format_version": "realizer-layers-1",
+            "format_version": "realizer-camera-relative-1"
+            if relative
+            else "realizer-layers-1",
             "partition": "transformer",
             "alpha": "8",
             "layers": "0,1",
         },
     )
     heads = load_camera(str(path), m)
+    assert heads.relative_rays is relative
     torch.testing.assert_close(y, add_camera(x, *b.camera, heads["0"]))
     torch.testing.assert_close(m.transformer_blocks[0](x), x)
 
@@ -144,3 +148,23 @@ def test_face_weights_follow_coordinates_across_frames():
     for box in ([0, 0, 1, 1], [0, 0, 0.001, 0.001], [0, 0, 1, 2]):
         with pytest.raises(ValueError):
             face_weights(positions, box, 6)
+
+
+def test_relative_rays_no_static_injection_and_direction():
+    from engine.h3_camera import token_rays
+
+    positions = torch.cartesian_prod(torch.arange(3), torch.arange(2), torch.arange(4))
+
+    def track(distance):
+        return {
+            "lens_mm": 32,
+            "poses": [[1, 0, -5, 0, 0, 0, 0], [3, distance, -5, 0, distance, 0, 0]],
+        }
+
+    locked = token_rays(track(0), positions, relative=True)
+    assert locked.count_nonzero() == 0
+    right = token_rays(track(1), positions, relative=True)
+    assert not right[:8].any() and right[-8:].any()
+    torch.testing.assert_close(right, -token_rays(track(-1), positions, relative=True))
+    with pytest.raises(ValueError, match="time-major"):
+        token_rays(track(1), positions.flip(0), relative=True)

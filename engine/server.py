@@ -398,7 +398,10 @@ class DistributedDiTProxy(torch.nn.Module):
             if self.camera_tokens is None:
                 from h3_camera import token_rays
                 target = video_indices[video_indices > audio_indices.max()]
-                self.camera_tokens = token_rays(self.camera_spec, position_ids[target])
+                self.camera_tokens = token_rays(
+                    self.camera_spec, position_ids[target],
+                    relative=bool(RAY_PATH and self.local_model.camera_layers.relative_rays),
+                )
             if RAY_PATH:
                 ray_index = len(extra_tensors)
                 extra_tensors.append(self.camera_tokens)
@@ -700,6 +703,12 @@ def main() -> None:
     pipe.audio_vae.to(device)
     proxy = DistributedDiTProxy(fast_tr, rank=0, world_size=world_size)
     vae_proxy = DistributedVAEProxy(local_vae, rank=0, world_size=world_size)
+    geometry_artifact = None
+    if guide_path := os.environ.get("H3_GEOMETRY_GUIDE"):
+        if PROFILE.reference:
+            raise ValueError("geometry guidance requires FL2VA")
+        from h3_geometry_guide import load_guide
+        geometry_artifact = load_guide(guide_path)
     if CAMERA_PATH:
         if PROFILE.reference:
             raise ValueError("camera adapter requires the FL2VA partition")
@@ -766,6 +775,7 @@ def main() -> None:
             "camera_adapter": bool(CAMERA_PATH or RAY_PATH),
             "layer_adapters": layer_kinds,
             "layer_camera": bool(RAY_PATH),
+            "geometry_grid": geometry_artifact[0] if geometry_artifact else None,
             "actor_memory": bool(ACTOR_PATH),
             "actor_adaptive": adaptive_available,
             "refiner": proxy.refiner_kind,
@@ -939,6 +949,18 @@ def main() -> None:
                 raise HTTPException(status_code=422, detail="actor memory unavailable")
             elif actor.get("adaptive") and not adaptive_available:
                 raise HTTPException(status_code=422, detail="adaptive injection requires reference memory")
+        geometry = None
+        if extra.get("geometry_guide") is not None:
+            from h3_geometry_guide import configure_guide
+            if fps != 24 or (mid_preview_req and mid_preview_req.get("enabled")):
+                raise HTTPException(status_code=422, detail="geometry requires 24 fps without checkpoint preview")
+            try:
+                geometry = configure_guide(
+                    geometry_artifact, extra["geometry_guide"],
+                    frames=num_frames, height=height, width=width,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         camera = extra.get("camera_rays")
         if camera is not None:
             if not RAY_PATH and proxy.camera_head is None:
@@ -1092,6 +1114,9 @@ def main() -> None:
             def _run():
                 try:
                     with torch.no_grad():
+                        if geometry is not None:
+                            with geometry.attach(orig_scheduler):
+                                return pipe(**kwargs)
                         return pipe(**kwargs)
                 finally:
                     if preview_proxy is not None:
@@ -1184,6 +1209,7 @@ def main() -> None:
             "X-H3-Head-Adapter": adapter_kind,
             "X-H3-Layer-Adapters": ",".join(layer_kinds) or "none",
             "X-H3-Actor-Memory": "on" if actor is not None else "off",
+            "X-H3-Geometry-Guide": "on" if geometry is not None and geometry.strength else "off",
             "X-H3-Layer-Camera": "on" if RAY_PATH and camera is not None else "off",
             "X-H3-Camera": "rays" if camera is not None else "none",
             "X-Reference-Count": str(len(ref_pil_images)),

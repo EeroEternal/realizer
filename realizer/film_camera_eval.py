@@ -24,7 +24,7 @@ def estimate_step(previous, image, mask=None):
     return transform, float(inliers.mean())
 
 
-def motion(frames):
+def motion(frames, *, trace=False):
     """Accumulate robust similarity transforms. Camera-right should shift scenery left."""
     total = np.eye(3)
     fractions = []
@@ -49,11 +49,13 @@ def motion(frames):
     linear = np.linspace(0, horizontal[-1], len(horizontal))
     backtrack = (np.abs(np.diff(horizontal)).sum() - abs(horizontal[-1])) / 2
     return {
+        **({"x_trace_pct": [float(x) for x in horizontal]} if trace else {}),
         "x_pct": round(float(100 * dx / w), 2),
         "y_pct": round(float(100 * dy / h), 2),
         "zoom_pct": round(float(100 * (np.linalg.norm(total[:2, 0]) - 1)), 2),
         "inlier_pct": round(float(100 * np.mean(fractions)), 1),
         "intervals": len(fractions),
+        "x_peak_step_pct": round(float(np.max(np.abs(np.diff(horizontal)))), 3),
         "x_backtrack_pct": round(float(max(0, backtrack)), 2),
         "x_linear_max_error_pct": round(float(np.max(np.abs(horizontal - linear))), 2),
     }
@@ -108,7 +110,7 @@ def anchor_motion(first, last, box):
     )
 
 
-def measure(path, stride=3, *, anchor=None):
+def measure(path, stride=3, *, anchor=None, trace=False):
     if stride < 1:
         raise ValueError("stride must be positive")
     cap = cv2.VideoCapture(str(path))
@@ -136,13 +138,118 @@ def measure(path, stride=3, *, anchor=None):
             i += 1
 
     try:
-        result = motion(sampled())
+        result = motion(sampled(), trace=trace)
         if anchor is not None:
             first, last = (cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in endpoints)
             result["anchor"] = anchor_motion(first, last, anchor)
         return result
     finally:
         cap.release()
+
+
+def compare_track(reference, candidate):
+    """Compare center displacement at equal fractions of two lateral moves."""
+    if min(reference["inlier_pct"], candidate["inlier_pct"]) < 40:
+        return {"status": "inconclusive"}
+    x = np.linspace(0, 1, 101)
+
+    def curve(row):
+        values = row["x_trace_pct"]
+        return np.interp(x, np.linspace(0, 1, len(values)), values)
+
+    error = curve(candidate) - curve(reference)
+    return {
+        "status": "measured",
+        "x_rmse_pct": round(float(np.sqrt(np.mean(error**2))), 4),
+        "x_end_error_pct": round(float(error[-1]), 4),
+        "peak_error_at": float(x[np.argmax(abs(error))]),
+    }
+
+
+def projection_error(video, tracks, *, temporal=False):
+    """Measure Blender reprojection error on clips conditioned on the same first frame."""
+    cap = cv2.VideoCapture(str(video))
+    samples = []
+    try:
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not tracks or count <= len(tracks):
+            raise ValueError("need a video longer than the projection sample count")
+        times = np.rint(np.linspace(0, count - 1, len(tracks) + 1)).astype(int)
+        for i in range(count):
+            ok, frame = cap.read()
+            if not ok:
+                raise ValueError("incomplete projection video")
+            if i in times:
+                samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+    finally:
+        cap.release()
+    first = samples[0]
+    height, width = first.shape
+    if width * 3 != height * 5:
+        raise ValueError("projection tracks require a matching 5:3 render")
+    scale = np.float32([width, height])
+    rows = []
+    shift = None
+    for image, pairs, idx in zip(samples[1:], tracks, times[1:], strict=True):
+        points = np.asarray(pairs, np.float32)
+        if (
+            points.ndim != 2
+            or points.shape[1] != 5
+            or not np.isfinite(points).all()
+            or (points[:, 4] <= 0).any()
+            or not ((points[:, :4] >= 0) & (points[:, :4] <= 1)).all()
+        ):
+            raise ValueError("invalid projected points")
+        start = points[:, :2] * scale - 0.5
+        expected = points[:, 2:4] * scale - 0.5
+        # Initialize both directions with observed translation only. Never
+        # seed the tracker with the reference trajectory being scored.
+        if shift is None:
+            end, valid, _ = cv2.calcOpticalFlowPyrLK(first, image, start, None)
+            back, returned, _ = cv2.calcOpticalFlowPyrLK(image, first, end, None)
+        else:
+            opts = {"flags": cv2.OPTFLOW_USE_INITIAL_FLOW, "maxLevel": 2}
+            end, valid, _ = cv2.calcOpticalFlowPyrLK(
+                first, image, start, start + shift, **opts
+            )
+            back, returned, _ = cv2.calcOpticalFlowPyrLK(
+                image, first, end, end - shift, **opts
+            )
+        keep = (
+            (valid.ravel() == 1)
+            & (returned.ravel() == 1)
+            & (np.linalg.norm(back - start, axis=1) < 1.0)
+            & ((end >= 0) & (end < scale)).all(axis=1)
+        )
+        good = int(keep.sum())
+        error = np.linalg.norm(end[keep] - expected[keep], axis=1)
+        # Compare motion on the very same surfaces. Global similarity fits
+        # can confuse parallax with a zoom when foreground depths vary.
+        supported = good >= max(12, len(points) * 0.1)
+        actual = end[keep] - start[keep]
+        if temporal:
+            shift = np.median(actual, axis=0) if supported else None
+        target = expected[keep] - start[keep]
+        moving = np.linalg.norm(target, axis=1) >= 2.0
+        ratios = (actual[moving] * target[moving]).sum(axis=1) / np.square(
+            target[moving]
+        ).sum(axis=1)
+        rows.append(
+            {
+                "frame": int(idx),
+                "motion_ratio": float(np.median(ratios))
+                if supported and len(ratios) >= 12
+                else None,
+                "matched": good,
+                "visible": len(points),
+                "median_px": float(np.median(error)) if supported else None,
+            }
+        )
+    medians = [r["median_px"] for r in rows]
+    return {
+        "samples": rows,
+        "mean_median_px": None if None in medians else float(np.mean(medians)),
+    }
 
 
 def track_status(result, travel_m):
@@ -154,6 +261,13 @@ def track_status(result, travel_m):
         return "wrong_direction" if lateral <= -1 else "little_motion"
     if max(abs(result["y_pct"]), abs(result["zoom_pct"])) > lateral:
         return "off_axis"
+    # For continuous tracking, a cut or a sudden snap to the last frame
+    # must not count as a successful dolly. Evaluate only dense traces.
+    if result.get("intervals", 0) >= 12:
+        if result["x_peak_step_pct"] > max(1.0, 0.35 * lateral):
+            return "jump"
+        if result["x_backtrack_pct"] > max(0.5, 0.25 * lateral):
+            return "reversal"
     return "matched"
 
 
@@ -168,7 +282,53 @@ def main():
         metavar=("X", "Y", "W", "H"),
         help="rigid landmark rectangle in first-frame pixels",
     )
+    parser.add_argument(
+        "--track-reference",
+        type=Path,
+        help="compare lateral motion to a reference render at stride 1",
+    )
+    parser.add_argument(
+        "--projection-manifest",
+        type=Path,
+        help="Blender geometry manifest for same-opening clips",
+    )
+    parser.add_argument(
+        "--row", type=int, default=-1, help="zero-based geometry row, default last"
+    )
+    parser.add_argument(
+        "--temporal",
+        action="store_true",
+        help="initialize projection tracking from the previous measured translation",
+    )
     args = parser.parse_args()
+    if args.temporal and not args.projection_manifest:
+        parser.error("--temporal requires --projection-manifest")
+    if args.projection_manifest:
+        if args.track_reference or args.anchor:
+            parser.error("use projection scoring separately from global motion")
+        tracks = json.loads(args.projection_manifest.read_text())[args.row][
+            "trajectory_tracks"
+        ]
+        print(
+            json.dumps(
+                {
+                    str(p): projection_error(p, tracks, temporal=args.temporal)
+                    for p in args.videos
+                },
+                indent=2,
+            )
+        )
+        return
+    if args.track_reference:
+        reference = measure(args.track_reference, 1, trace=True)
+        result = {}
+        for path in args.videos:
+            candidate = measure(path, 1, anchor=args.anchor, trace=True)
+            candidate["comparison"] = compare_track(reference, candidate)
+            candidate.pop("x_trace_pct")
+            result[str(path)] = candidate
+        print(json.dumps(result, indent=2))
+        return
     print(
         json.dumps(
             {str(p): measure(p, args.stride, anchor=args.anchor) for p in args.videos},

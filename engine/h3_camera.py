@@ -45,13 +45,21 @@ def rays(poses, lens_mm, frames, height, width):
     return np.concatenate([moment, direction], axis=-1).reshape(-1, 6).astype("float32")
 
 
-def token_rays(spec, positions):
+def token_rays(spec, positions, *, relative=False):
     import torch
 
     shape = [len(torch.unique(axis)) for axis in positions.T]
     result = rays(spec["poses"], spec["lens_mm"], *shape)
     if len(result) != len(positions):
         raise ValueError("unexpected target video grid")
+    if relative:
+        # Subtract the first view at the same pixel before SP sharding.
+        # A locked camera then produces exactly zero residual at every layer.
+        axes = [axis.unique(sorted=True) for axis in positions.T]
+        if not torch.equal(positions, torch.cartesian_prod(*axes)):
+            raise ValueError("relative rays require time-major rectangular positions")
+        grid = result.reshape(*shape, 6)
+        result = (grid - grid[:1]).reshape(-1, 6)
     return torch.from_numpy(result).to(positions.device)
 
 
@@ -102,7 +110,9 @@ def fit_camera(samples, rank, out):
             metadata={"format_version": "realizer-rays-1", "partition": "transformer"},
         )
     return {
-        "validation_before": before, "validation_after": best, "exported": state is not None
+        "validation_before": before,
+        "validation_after": best,
+        "exported": state is not None,
     }
 
 

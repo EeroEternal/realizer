@@ -69,11 +69,30 @@ def track_grid(positions, tracks):
     return tuple(map(len, axes)), grid.contiguous()
 
 
+def trajectory_grid(positions, tracks):
+    """Keep a separate visibility set for each first-to-current time pair."""
+    times = len(positions[:, 0].unique())
+    if len(tracks) != times - 1 or times < 2:
+        raise ValueError("need one track set per noninitial latent time")
+    return [track_grid(positions, pairs) for pairs in tracks]
+
+
 def track_loss(estimate, clean, mapping):
     """Match residual change at projected surface points, allowing real shading changes."""
+    if isinstance(mapping, list):
+        return torch.stack(
+            [
+                _pair_loss(estimate, clean, pair, step)
+                for step, pair in enumerate(mapping, 1)
+            ]
+        ).mean()
+    return _pair_loss(estimate, clean, mapping, -1)
+
+
+def _pair_loss(estimate, clean, mapping, step):
     shape, grid = mapping
     error = (estimate - clean.float()).reshape(*shape, -1)
-    ends = error[[0, -1]].permute(0, 3, 1, 2)
+    ends = error[[0, step]].permute(0, 3, 1, 2)
     samples = F.grid_sample(
         ends, grid.to(error.device), padding_mode="border", align_corners=False
     )

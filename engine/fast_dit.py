@@ -1625,9 +1625,9 @@ class FastH3Transformer(nn.Module):
 
         actor_weights = kw.get("actor_weights")
         if actor_weights is not None:
-            from h3_layers import add_actor, local_actor
+            from h3_layers import GatedReferenceMemory, add_actor, local_actor
             actor_time = None
-            if kw.get("actor_adaptive"):
+            if kw.get("actor_adaptive") or any(isinstance(head, GatedReferenceMemory) for head in self.actor_layers.values()):
                 # Conditioning rows and audio use separate schedules.
                 actor_time = timestep.index_select(0, timestep_indices[video_indices[-1:]].long())
             actor_selection = local_actor(

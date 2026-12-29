@@ -13,6 +13,7 @@ from h3_objectives import (
     reverse_path,
     track_grid,
     track_loss,
+    trajectory_grid,
 )
 from safetensors.torch import save_file
 from train_h3_head import load_models, prepare
@@ -36,7 +37,10 @@ def train(
     feature_weight=0.0,
     direction_weight=0.0,
     track_weight=0.0,
+    relative_rays=False,
 ):
+    if relative_rays and kind != "camera":
+        raise ValueError("relative rays require camera training")
     width, height = size
     if any(n <= 0 or n % 32 for n in size):
         raise ValueError("size must use positive multiples of 32")
@@ -85,7 +89,12 @@ def train(
     for row in rows:
         item = prepare(pipe, text, vae, model, row, size)
         if track_weight:
-            mappings.append(track_grid(item[2][item[4]], row["tracks"]))
+            positions = item[2][item[4]]
+            mappings.append(
+                trajectory_grid(positions, row["trajectory_tracks"])
+                if "trajectory_tracks" in row
+                else track_grid(positions, row["tracks"])
+            )
         if memory:
             mask = actor_mask(
                 item[2][item[4]],
@@ -103,9 +112,15 @@ def train(
             weights.append(
                 face_weights(item[2][item[4]], row["face_box"], face_weight).cpu()
             )
-        ray = token_rays(row["camera"], item[2][item[4]]) if kind == "camera" else None
+        ray = (
+            token_rays(row["camera"], item[2][item[4]], relative=relative_rays)
+            if kind == "camera"
+            else None
+        )
         if direction_weight:
-            opposite = token_rays(reverse_path(row["camera"]), item[2][item[4]])
+            opposite = token_rays(
+                reverse_path(row["camera"]), item[2][item[4]], relative=relative_rays
+            )
             if torch.allclose(opposite, ray):
                 raise ValueError("direction training requires moving camera paths")
             reversed_rays.append(opposite.cpu())
@@ -220,7 +235,11 @@ def train(
             metadata={
                 "format_version": "realizer-actor-memory-1"
                 if memory
-                else "realizer-layers-1",
+                else (
+                    "realizer-camera-relative-1"
+                    if relative_rays
+                    else "realizer-layers-1"
+                ),
                 "kind": kind,
                 "partition": "transformer",
                 "alpha": str(rank),
@@ -253,6 +272,7 @@ def main():
     p.add_argument("--feature-weight", type=float, default=0.0)
     p.add_argument("--direction-weight", type=float, default=0.0)
     p.add_argument("--track-weight", type=float, default=0.0)
+    p.add_argument("--relative-rays", action="store_true")
     p.add_argument("--ff", action="store_true")
     p.add_argument("--size", type=int, nargs=2, default=[320, 192])
     opts = vars(p.parse_args())

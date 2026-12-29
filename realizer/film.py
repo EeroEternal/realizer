@@ -213,6 +213,8 @@ async def _evaluate_take(
         elif shape["status"] == "unverified":
             # A profile shot supplies no evidence of a distorted face.
             take.setdefault("warnings", []).append("insufficient frontal coverage for face shape QA")
+    if settings.gemini_director and not settings.gemini_movie_model:
+        raise ValueError("Gemini director requires a review model")
     if settings.gemini_movie_model and report.passed:
         from .film_gemini import review_take
 
@@ -220,6 +222,8 @@ async def _evaluate_take(
             review_take, clip, shot.prompt, settings.gemini_movie_model
         )
         take["gemini_movie"] = verdict
+        if settings.gemini_director and verdict["status"] == "unverified":
+            raise MediaError("Gemini review unavailable. Resume to review the same clip.")
         if verdict["status"] != "no_findings":
             take.setdefault("warnings", []).append(f"Gemini movie QA: {verdict['status']}")
     if shot.profile_walk_qa and report.passed:
@@ -274,6 +278,14 @@ async def _evaluate_take(
                     failures.append(
                         f"{actor}: wardrobe match {result['score']} below {role.wardrobe.min_match}"
                     )
+    director_issues = []
+    if settings.gemini_director and report.passed:
+        from .film_director_qa import director_issues as collect_issues
+
+        director_issues = collect_issues(take, total_frames)
+        if director_issues:
+            failures.extend(issue.evidence for issue in director_issues)
+            take.setdefault("correction", director_issues[0].correction)
     del samples
     anchor = Path(plan.first_frame) if plan.first_frame else None
     review = (
@@ -334,6 +346,7 @@ async def _evaluate_take(
         flow_check=flow_res,
         shape_check=take.get("face_shape"),
         acting_check=take.get("acting_qa"),
+        director_issues=director_issues,
         color_check=color_res,
         wardrobe_results=take.get("wardrobe"),
         vision=review,
@@ -604,6 +617,10 @@ async def choose(
                 if active_repair.action == "retake_with_repair" and (
                     active_repair.direction or active_repair.param_adjustments
                 ):
+                    if settings.gemini_director:
+                        from .film_director_qa import preserve_cues
+
+                        active_repair = preserve_cues(active_repair, source, take)
                     current = apply_repair_to_plan(plan, active_repair)
                     take["revised_from"] = source["name"]
                     take["repair_plan"] = active_repair.model_dump(mode="json")
@@ -1010,6 +1027,7 @@ def _generation_config(
     return {
         "provider": provider,
         "h3_model": settings.h3_model,
+        **({"gemini_director": settings.gemini_movie_model} if settings.gemini_director else {}),
         **({"routes": list(settings.film_backends), "sand_model": settings.sand_model,
             "sand_enhance_prompt": settings.sand_enhance_prompt,
             "local_steps": settings.omni_steps, "local_shift": settings.omni_flow_shift}
@@ -1087,7 +1105,9 @@ def _extract_failed_samples(shots: list[dict]) -> list[dict]:
 def _gen_config_matches(prior_cfg: dict | None, expected_cfg: dict) -> bool:
     """Compare generation_config while staying compatible with legacy pre-Phase-3 reports."""
     if not isinstance(prior_cfg, dict):
-        return True
+        return "gemini_director" not in expected_cfg
+    if prior_cfg.get("gemini_director") != expected_cfg.get("gemini_director"):
+        return False
     for k, exp_v in expected_cfg.items():
         if k in prior_cfg:
             if prior_cfg[k] != exp_v:
@@ -1705,6 +1725,10 @@ def main() -> int:
         "--gemini-movie-check", action="store_true",
         help="send silent visual previews and shot prompts to Gemini for advisory review",
     )
+    cli.add_argument(
+        "--gemini-director", action="store_true",
+        help="send silent previews and briefs to Gemini, reject major findings and repair within the shot retake budget",
+    )
     reviewers = cli.add_mutually_exclusive_group()
     reviewers.add_argument(
         "--local-vision", action="store_true", help="review via realizer-vision on loopback port 18084"
@@ -1805,10 +1829,11 @@ def main() -> int:
             )
         settings.h3_provider = "auto" if args.route else args.provider
         settings.film_backends = tuple(args.route or ())
-        if args.gemini_movie_check:
+        if args.gemini_movie_check or args.gemini_director:
             from .film_gemini import configured_model
 
             settings.gemini_movie_model = configured_model()
+            settings.gemini_director = args.gemini_director
         print(
             asyncio.run(
                 produce(
