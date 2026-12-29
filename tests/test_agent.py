@@ -6,22 +6,29 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
+import realizer.agent as agent_module
 from realizer.agent import (
     AgentDirector,
     AgentError,
     CommandRuntime,
     DEFAULT_SKILLS,
+    build_agent_markdown,
     _opencode_args,
     install_skills,
     parse_opencode_output,
     parse_skill_names,
+    effective_skill_names,
     write_agent_definition,
 )
 from realizer.config import Settings
 from realizer.director import parse_decision
+from realizer.film_references import ImageReview, ImageStageError, ImageStagePaused
 from realizer.projects import ProjectChanges
+from realizer.scene import PlanCharacter, PlanScene, PlanShot, ScriptPlan
 from realizer.session import Store
+from realizer.workflow.models import ShotState
 from realizer.world import Shot, ShotPlan, WorldState
 
 
@@ -66,7 +73,10 @@ def test_agent_director_installs_both_skills_and_parses_storyboard_prompt():
     )
     runtime = FakeRuntime(response=content)
     director = AgentDirector(settings, runtime=runtime)
-    assert runtime.installed == list(DEFAULT_SKILLS)
+    assert runtime.installed == [
+        *DEFAULT_SKILLS,
+        "cinematic-image-prompt",
+    ]
     assert "h3-prompt-writing" in director.system_prompt
     assert "universal-cinematic-video-prompting" in director.system_prompt
     assert "MiniMax-H3" in director.system_prompt
@@ -115,7 +125,7 @@ def test_install_skills_and_agent_definition(tmp_path: Path):
     assert agent_path == workdir / ".opencode/agents/cinematic.md"
     text = agent_path.read_text(encoding="utf-8")
     assert "mode: primary" in text
-    assert "steps: 24" in text
+    assert "steps: 64" in text
     assert "action: shell" in text
     assert "h3-prompt-writing" in text
     assert "universal-cinematic-video-prompting" in text
@@ -378,6 +388,10 @@ def test_agent_plan_scene_retries_invalid_json():
 
 def test_agent_plan_shot_uses_context_and_does_not_fall_back(tmp_path: Path):
     state = WorldState(location="出租屋")
+    first_frame = tmp_path / "first.png"
+    last_frame = tmp_path / "last.jpg"
+    first_frame.write_bytes(b"png")
+    last_frame.write_bytes(b"jpg")
     content = json.dumps(
         {
             "patch": {"narrative": "她盯着邮件"},
@@ -399,14 +413,21 @@ def test_agent_plan_shot_uses_context_and_does_not_fall_back(tmp_path: Path):
         director.plan_shot(
             state,
             "王邈看裁员邮件",
-            context={"shot_context": {"shot_id": "shot_1", "continuity": "hard_cut"}},
+            context={
+                "shot_context": {"shot_id": "shot_1", "continuity": "hard_cut"},
+                "keyframe_paths": [str(first_frame), str(last_frame)],
+            },
         )
     )
     assert decision.plan.duration == 8
     assert decision.storyboard_prompt == "分镜"
-    prompt = runtime.calls[0][0]
+    prompt, files, _timeout = runtime.calls[0]
+    assert files == [first_frame, last_frame]
     assert '"shot_context"' in prompt
     assert '"shot_id": "shot_1"' in prompt
+    assert '"keyframe_paths": [' in prompt
+    assert str(first_frame) in prompt
+    assert str(last_frame) in prompt
 
     failing = AgentDirector(
         Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
@@ -462,6 +483,384 @@ def test_agent_review_shot_passes_video_path_without_attachments(tmp_path: Path)
     assert '"technical"' in prompt
     assert '"video_path"' in prompt
     assert str(clip.resolve()) in prompt
+
+
+def _minimal_script_plan() -> ScriptPlan:
+    return ScriptPlan(
+        title="t",
+        characters=[PlanCharacter(id="wang_miao", name="王邈")],
+        scenes=[
+            PlanScene(
+                heading="出租屋·夜",
+                location="出租屋",
+                time_of_day="night",
+                shots=[
+                    PlanShot(id="shot_1", beat="王邈看着裁员邮件", continuity="hard_cut"),
+                ],
+            )
+        ],
+    )
+
+
+def test_agent_plan_references_returns_character_views_and_scene_images():
+    settings = Settings(agent_model="test", h3_provider="mock")
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {
+                "characters": [
+                    {
+                        "character_id": "wang_miao",
+                        "views": [
+                            {
+                                "id": "front",
+                                "prompt": "front portrait",
+                                "reference_ids": [],
+                            },
+                            {
+                                "id": "side",
+                                "prompt": "side view",
+                                "reference_ids": ["character:wang_miao:front"],
+                            },
+                        ],
+                    }
+                ],
+                "scenes": [
+                    {
+                        "scene_index": 0,
+                        "images": [
+                            {
+                                "id": "wide",
+                                "prompt": "night desk wide",
+                                "reference_ids": [],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    director = AgentDirector(settings, runtime=runtime)
+    plan = asyncio.run(director.plan_references(_minimal_script_plan()))
+    assert plan.characters[0].character_id == "wang_miao"
+    assert plan.characters[0].views[1].reference_ids == ["character:wang_miao:front"]
+    assert plan.scenes[0].images[0].id == "wide"
+    assert plan.scenes[0].scene_index == 0
+    prompt, files, _ = runtime.calls[-1]
+    assert files == []
+    assert '"task": "plan_references"' in prompt
+    assert '"script_plan"' in prompt
+
+
+def test_agent_plan_keyframes_reuses_first_frame_and_requires_last_prompt():
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {
+                "first_frame_prompt": None,
+                "last_frame_prompt": "她合上电脑起身，尾帧",
+                "reference_image_ids": ["character:wang_miao:front"],
+            }
+        )
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    shot = PlanShot(
+        id="shot_2",
+        beat="王邈拨通丈夫电话",
+        characters=["wang_miao"],
+        continuity="continue_previous",
+    )
+    plan = asyncio.run(
+        director.plan_keyframes(
+            shot=shot,
+            shot_context={"shot_id": "shot_2", "continuity": "continue_previous"},
+            references=[
+                {
+                    "id": "character:wang_miao:front",
+                    "kind": "character",
+                    "owner": "wang_miao",
+                    "path": "/tmp/front.jpg",
+                }
+            ],
+            first_frame_source="previous",
+        )
+    )
+    assert plan.first_frame_prompt is None
+    assert plan.last_frame_prompt.startswith("她合上电脑起身")
+    assert plan.reference_image_ids == ["character:wang_miao:front"]
+    prompt = runtime.calls[-1][0]
+    assert '"task": "plan_keyframes"' in prompt
+    assert '"first_frame_source": "previous"' in prompt
+    assert '"references"' in prompt
+    assert '"shot_context"' in prompt
+
+
+def test_agent_plan_keyframes_retries_when_last_prompt_is_missing():
+    runtime = ScriptedRuntime(
+        [
+            json.dumps({"first_frame_prompt": "首帧", "reference_image_ids": []}),
+            json.dumps(
+                {
+                    "first_frame_prompt": "首帧",
+                    "last_frame_prompt": "尾帧",
+                    "reference_image_ids": [],
+                }
+            ),
+        ]
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    plan = asyncio.run(
+        director.plan_keyframes(
+            shot=PlanShot(
+                id="shot_1", beat="王邈看着裁员邮件", continuity="hard_cut"
+            ),
+            shot_context={"shot_id": "shot_1"},
+            references=[],
+            first_frame_source="generated",
+        )
+    )
+    assert plan.first_frame_prompt == "首帧"
+    assert plan.last_frame_prompt == "尾帧"
+    assert len(runtime.calls) == 2
+    assert '"correction"' in runtime.calls[1][0]
+
+
+def test_agent_review_image_attaches_candidate_and_references(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    reference = tmp_path / "front.jpg"
+    reference.write_bytes(b"jpg")
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {
+                "accepted": False,
+                "score": 42,
+                "issues": ["服装不一致"],
+                "feedback": "让外套颜色与参考图一致",
+            }
+        )
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    review = asyncio.run(
+        director.review_image(
+            image_path=candidate,
+            prompt="front portrait",
+            references=[reference],
+            context={"character_id": "wang_miao", "costume": "灰色家居服"},
+            kind="character",
+            attempt=2,
+        )
+    )
+    assert review.accepted is False
+    assert review.score == 42
+    assert review.issues == ["服装不一致"]
+    assert review.feedback == "让外套颜色与参考图一致"
+    prompt, files, _ = runtime.calls[0]
+    assert files == [candidate.resolve(), reference.resolve()]
+    assert '"task": "review_image"' in prompt
+    assert '"kind": "character"' in prompt
+    assert '"attempt": 2' in prompt
+    assert str(candidate.resolve()) in prompt
+    assert str(reference.resolve()) in prompt
+    assert '"accept_score_min": 60' in prompt
+
+
+def test_agent_review_image_uses_direct_vision_for_readable_images(tmp_path, monkeypatch):
+    candidate = tmp_path / "candidate.png"
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(candidate)
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (4, 4), (0, 255, 0)).save(reference)
+    runtime = FakeRuntime(error=AssertionError("runtime must not be called"))
+
+    async def fake_complete_chat(settings, messages, **kwargs):
+        assert messages[0]["role"] == "system"
+        assert messages[1]["content"][1]["type"] == "image_url"
+        assert messages[1]["content"][2]["type"] == "image_url"
+        return json.dumps(
+            {"accepted": True, "score": 90, "issues": [], "feedback": None}
+        )
+
+    monkeypatch.setattr(agent_module, "complete_chat", fake_complete_chat)
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    review = asyncio.run(
+        director.review_image(
+            image_path=candidate,
+            prompt="front portrait",
+            references=[reference],
+            context={},
+            kind="character",
+            attempt=1,
+        )
+    )
+    assert review.accepted is True
+    assert review.score == 90
+    assert runtime.calls == []
+
+
+def test_agent_review_image_retries_invalid_json(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    runtime = ScriptedRuntime(
+        [
+            "not json",
+            json.dumps(
+                {
+                    "accepted": True,
+                    "score": 91,
+                    "issues": [],
+                    "feedback": None,
+                }
+            ),
+        ]
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    review = asyncio.run(
+        director.review_image(
+            image_path=candidate,
+            prompt="front portrait",
+            references=[],
+            context={},
+            kind="character",
+            attempt=1,
+        )
+    )
+    assert review.accepted is True
+    assert review.score == 91
+    assert len(runtime.calls) == 2
+    assert runtime.calls[1][1] == [candidate.resolve()]
+    assert '"correction"' in runtime.calls[1][0]
+
+
+def test_agent_review_image_fails_after_two_malformed_replies(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    runtime = ScriptedRuntime(["not json", "still not json"])
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    with pytest.raises(AgentError, match="review_image failed"):
+        asyncio.run(
+            director.review_image(
+                image_path=candidate,
+                prompt="front portrait",
+                references=[],
+                context={},
+                kind="character",
+                attempt=1,
+            )
+        )
+    assert len(runtime.calls) == 2
+
+
+def test_agent_review_image_propagates_runtime_errors_without_retry(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    runtime = FakeRuntime(error=AgentError("opencode timed out after 300s"))
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    with pytest.raises(AgentError, match="opencode timed out"):
+        asyncio.run(
+            director.review_image(
+                image_path=candidate,
+                prompt="front portrait",
+                references=[],
+                context={},
+                kind="character",
+                attempt=1,
+            )
+        )
+    assert len(runtime.calls) == 1
+
+
+def test_agent_review_image_rejects_missing_reference_before_runtime(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    missing = tmp_path / "missing-front.jpg"
+    runtime = FakeRuntime(
+        response=json.dumps({"accepted": True, "score": 90, "issues": []})
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    with pytest.raises(AgentError) as excinfo:
+        asyncio.run(
+            director.review_image(
+                image_path=candidate,
+                prompt="front portrait",
+                references=[missing],
+                context={},
+                kind="character",
+                attempt=1,
+            )
+        )
+    assert str(missing) in str(excinfo.value)
+    assert runtime.calls == []
+
+
+def test_agent_review_image_preserves_explicit_empty_policy(tmp_path: Path):
+    candidate = tmp_path / "candidate.jpg"
+    candidate.write_bytes(b"jpg")
+    runtime = FakeRuntime(
+        response=json.dumps({"accepted": True, "score": 90, "issues": []})
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+    asyncio.run(
+        director.review_image(
+            image_path=candidate,
+            prompt="front portrait",
+            references=[],
+            context={},
+            kind="character",
+            attempt=1,
+            policy={},
+        )
+    )
+    assert '"policy": {}' in runtime.calls[0][0]
+
+
+def test_image_review_rejects_malformed_boolean_strings():
+    assert ImageReview(accepted="YES", score=80).accepted is True
+    assert ImageReview(accepted=" on ", score=80).accepted is True
+    assert ImageReview(accepted="NO", score=80).accepted is False
+    assert ImageReview(accepted=" off ", score=80).accepted is False
+    for malformed in ("tru", "accepted", "-1", "", "同意"):
+        with pytest.raises(ValueError):
+            ImageReview(accepted=malformed, score=80)
+
+
+def test_image_stage_errors_carry_pause_details_and_score_is_bounded():
+    review = ImageReview(
+        accepted=False, score=30, issues=["wrong costume"], feedback="match front"
+    )
+    paused = ImageStagePaused(
+        stage="reference",
+        owner="character:wang_miao:front",
+        attempts=3,
+        review=review,
+    )
+    assert isinstance(paused, ImageStageError)
+    assert paused.stage == "reference"
+    assert paused.owner == "character:wang_miao:front"
+    assert paused.attempts == 3
+    assert paused.review is review
+    assert "3 attempt" in str(paused)
+
+    plain = ImageStageError("unknown reference id: scene:9:wide")
+    assert plain.stage is None
+    assert plain.owner is None
+    with pytest.raises(ValueError):
+        ImageReview(accepted=True, score=101)
 
 
 def test_agent_edit_project_parses_bounded_changes_and_context():
@@ -602,14 +1001,16 @@ def test_agent_edit_project_system_prompt_schema_matches_project_changes():
         "prompt_brief",
         "continuity",
         "from_shot",
+        "scene_reference_shots",
         "allow_static",
         "plan",
         "storyboard_prompt",
+        "keyframes",
     }
     assert set(changes["shots"]["shot_id"]) == shot_fields
     new_shot = changes["add_shots"][0]
     assert isinstance(new_shot, dict)
-    assert set(new_shot) == shot_fields | {"id"}
+    assert set(new_shot) == (shot_fields - {"keyframes"}) | {"id"}
     for required in ("id", "scene_index", "beat", "duration", "continuity"):
         assert new_shot[required] is not None
     assert validated.add_shots[0].id == "new_shot"
@@ -671,8 +1072,12 @@ def test_editor_profile_denies_shell_write_edit_and_arbitrary_reads(tmp_path):
     editor = editor_path.read_text(encoding="utf-8")
     director = director_path.read_text(encoding="utf-8")
     assert editor_path.name == "director-editor.md"
-    for action in ("shell", "bash", "write", "edit", "read", "glob", "grep"):
+    for action in ("bash", "write", "edit", "glob", "grep"):
         assert _profile_tool_effects(editor, action)[-1] == "deny"
+    assert _profile_tool_effects(editor, "shell")[-1] == "allow"
+    assert "extract_reference_frame.py" in editor
+    assert _profile_tool_effects(editor, "read")[-1] == "allow"
+    assert 'resource: "data/agent-film/*/project.json"' in editor
     assert _profile_tool_effects(editor, "skill")[-1] == "allow"
     assert _profile_tool_effects(director, "shell")[-1] == "allow"
 
@@ -715,3 +1120,529 @@ def test_edit_project_refuses_generic_command_runtime_without_executing_it(tmp_p
     assert "OpenCode" in message
     assert "side-effect-free" in message
     assert not marker.exists()
+
+
+def test_seedance_uses_seedance_skill_and_not_h3_skill():
+    settings = Settings(
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
+        h3_provider="seedance",
+        h3_model="doubao-seedance-2-6-flash-261215",
+        agent_skills="h3-prompt-writing,universal-cinematic-video-prompting",
+    )
+    assert effective_skill_names(settings) == [
+        "seedance-2-6-flash",
+        "universal-cinematic-video-prompting",
+    ]
+    runtime = FakeRuntime(response="{}")
+    director = AgentDirector(settings, runtime=runtime)
+    assert runtime.installed == [
+        "seedance-2-6-flash",
+        "universal-cinematic-video-prompting",
+    ]
+    assert "seedance-2-6-flash" in director.system_prompt
+    assert "Doubao Seedance 2.6 Flash" in director.system_prompt
+    assert "h3-prompt-writing" not in director.system_prompt
+
+
+def test_seedance_skill_is_installable(tmp_path: Path):
+    installed = install_skills(tmp_path, ["seedance-2-6-flash"])
+    assert installed == [tmp_path / ".opencode/skills/seedance-2-6-flash"]
+    assert (installed[0] / "SKILL.md").is_file()
+
+
+def test_edit_project_agent_can_change_design_and_prompt_together():
+    content = json.dumps(
+        {
+            "reply": "I rewrote the shot design and the video prompt.",
+            "changes": {
+                "shots": {
+                    "shot_8": {
+                        "shot_design": "A new shot design",
+                        "plan": {"prompt": "The revised video prompt"},
+                    }
+                }
+            },
+        }
+    )
+    runtime = ScriptedRuntime([content])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_8", "beat": "A beat"}]},
+            "分析下现在 shot8 的提示词符不符合要求，不符合的话直接修改",
+            [],
+        )
+    )
+    assert result["changes"] == {
+        "shots": {
+            "shot_8": {
+                "shot_design": "A new shot design",
+                "plan": {"prompt": "The revised video prompt"},
+            }
+        }
+    }
+    assert len(runtime.calls) == 1
+    payload = json.loads(runtime.calls[0][0][runtime.calls[0][0].index("{") :])
+    assert payload["edit_contract"]["video_prompt"] == "shots.<shot_id>.plan.prompt"
+    assert "prompt_only_rule" not in payload["edit_contract"]
+
+
+def test_edit_project_agent_can_change_design_for_a_prompt_request():
+    content = json.dumps(
+        {
+            "reply": "I changed the shot design.",
+            "changes": {"shots": {"shot_8": {"shot_design": "A new design"}}},
+        }
+    )
+    runtime = ScriptedRuntime([content])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_8", "beat": "A beat"}]},
+            "只修改 shot8 的提示词",
+            [],
+        )
+    )
+    assert result["changes"] == {
+        "shots": {"shot_8": {"shot_design": "A new design"}}
+    }
+    assert len(runtime.calls) == 1
+
+
+@pytest.mark.parametrize("frame_count", [1, 2])
+def test_agent_plan_shot_uses_direct_vision_for_first_and_optional_last(
+    tmp_path, monkeypatch, frame_count
+):
+    frames = []
+    for index in range(frame_count):
+        frame = tmp_path / f"frame-{index}.png"
+        Image.new("RGB", (4, 4), (20 * index, 40, 80)).save(frame)
+        frames.append(frame)
+    content = json.dumps(
+        {
+            "patch": {"narrative": "visual planning"},
+            "plan": {
+                "prompt": "integrated_multimodal_description: [Shot 1] ...",
+                "mode": "i2v",
+                "duration": 6,
+                "rationale": "frames are authoritative",
+            },
+            "storyboard_prompt": "visual storyboard",
+        }
+    )
+    runtime = FakeRuntime(error=AssertionError("runtime must not be called"))
+    runtime.name = "opencode"
+    calls = []
+
+    async def fake_complete_chat(settings, messages, **kwargs):
+        calls.append(messages)
+        return content
+
+    monkeypatch.setattr(agent_module, "complete_chat", fake_complete_chat)
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+
+    decision = asyncio.run(
+        director.plan_shot(
+            WorldState(location="Room"),
+            "move from the fixed frames",
+            context={"keyframe_paths": [str(frame) for frame in frames]},
+        )
+    )
+
+    assert decision.storyboard_prompt == "visual storyboard"
+    assert runtime.calls == []
+    user_content = calls[0][1]["content"]
+    assert user_content[0]["type"] == "text"
+    assert [part["type"] for part in user_content[1:]] == ["image_url"] * frame_count
+    assert all(
+        part["image_url"]["url"].startswith("data:image/png;base64,")
+        for part in user_content[1:]
+    )
+
+
+def test_agent_plan_shot_fails_explicitly_when_keyframes_cannot_be_sent(tmp_path):
+    missing = tmp_path / "missing.png"
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {
+                "plan": {"prompt": "text-only fallback", "mode": "i2v"},
+                "storyboard_prompt": "must not be used",
+            }
+        )
+    )
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+
+    with pytest.raises(AgentError, match="keyframe"):
+        asyncio.run(
+            director.plan_shot(
+                WorldState(location="Room"),
+                "requires vision",
+                context={"keyframe_paths": [str(missing)]},
+            )
+        )
+    assert runtime.calls == []
+
+
+def test_agent_plan_shot_does_not_fall_back_to_text_after_direct_vision_failure(
+    tmp_path, monkeypatch
+):
+    frame = tmp_path / "first.png"
+    Image.new("RGB", (4, 4), "navy").save(frame)
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {
+                "plan": {"prompt": "silent text-only continuation", "mode": "i2v"},
+                "storyboard_prompt": "must not be used",
+            }
+        )
+    )
+
+    async def fail_vision(settings, messages, **kwargs):
+        raise AgentError("vision input unavailable")
+
+    monkeypatch.setattr(agent_module, "complete_chat", fail_vision)
+    runtime.name = "opencode"
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+
+    with pytest.raises(AgentError, match="direct vision"):
+        asyncio.run(
+            director.plan_shot(
+                WorldState(location="Room"),
+                "requires vision",
+                context={"keyframe_paths": [str(frame)]},
+            )
+        )
+    assert runtime.calls == []
+
+
+def test_edit_project_prompt_only_can_change_keyframe_prompts():
+    proposed = json.dumps(
+        {
+            "reply": "Updated the first-frame prompt.",
+            "changes": {
+                "shots": {
+                    "shot_8": {
+                        "keyframes": {"first_prompt": "Revised first frame prompt"}
+                    }
+                }
+            },
+        }
+    )
+    runtime = ScriptedRuntime([proposed])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_8", "beat": "A beat"}]},
+            "只修改 shot8 的首帧提示词",
+            [],
+        )
+    )
+    assert result["changes"] == {
+        "shots": {"shot_8": {"keyframes": {"first_prompt": "Revised first frame prompt"}}}
+    }
+    payload = json.loads(runtime.calls[0][0][runtime.calls[0][0].index("{") :])
+    assert payload["edit_contract"]["keyframe_prompts"]["first"] == (
+        "shots.<shot_id>.keyframes.first_prompt"
+    )
+
+
+def test_revise_image_prompt_returns_a_clean_rewrite():
+    runtime = ScriptedRuntime(
+        [json.dumps({"prompt": "Rewritten clean image prompt"})]
+    )
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=runtime,
+    )
+
+    revised = asyncio.run(
+        director.revise_image_prompt(
+            prompt="Base prompt",
+            feedback="Fix the coat",
+            kind="character",
+            context={"owner": "lin"},
+        )
+    )
+
+    assert revised == "Rewritten clean image prompt"
+    payload = json.loads(runtime.calls[0][0])
+    assert payload["task"] == "revise_image_prompt"
+    assert payload["base_prompt"] == "Base prompt"
+    assert payload["review_feedback"] == "Fix the coat"
+
+
+def test_edit_project_can_replace_keyframe_references_with_an_earlier_shot():
+    proposed = json.dumps(
+        {
+            "reply": "Replaced the scene reference with shot 1's first frame.",
+            "changes": {
+                "shots": {
+                    "shot_2": {
+                        "scene_reference_shots": ["shot_1"],
+                        "keyframes": {
+                            "reference_image_ids": ["shot:shot_1:first"]
+                        },
+                    }
+                }
+            },
+        }
+    )
+    runtime = ScriptedRuntime([proposed])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_2", "beat": "A beat"}]},
+            "shot2 删除 scene:0:wide，加入 shot1 首帧作为位置参考",
+            [],
+        )
+    )
+    assert result["changes"] == {
+        "shots": {
+            "shot_2": {
+                "scene_reference_shots": ["shot_1"],
+                "keyframes": {"reference_image_ids": ["shot:shot_1:first"]},
+            }
+        }
+    }
+    payload = json.loads(runtime.calls[0][0][runtime.calls[0][0].index("{") :])
+    assert payload["edit_contract"]["keyframe_references"] == (
+        "shots.<shot_id>.keyframes.reference_image_ids"
+    )
+    assert payload["edit_contract"]["shot_reference_id"] == "shot:<shot_id>:first|last"
+
+
+def test_edit_project_agent_can_change_design_and_keyframe_prompt_together():
+    content = json.dumps(
+        {
+            "reply": "I rewrote the shot design and the first-frame prompt.",
+            "changes": {
+                "shots": {
+                    "shot_8": {
+                        "shot_design": "A new shot design",
+                        "keyframes": {"first_prompt": "Revised first prompt"},
+                    }
+                }
+            },
+        }
+    )
+    runtime = ScriptedRuntime([content])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_8", "beat": "A beat"}]},
+            "只修改 shot_8 的首帧提示词",
+            [],
+        )
+    )
+    assert result["changes"] == {
+        "shots": {
+            "shot_8": {
+                "shot_design": "A new shot design",
+                "keyframes": {"first_prompt": "Revised first prompt"},
+            }
+        }
+    }
+    assert len(runtime.calls) == 1
+
+
+def test_parse_opencode_session_id_from_json_events():
+    from realizer.agent import parse_opencode_session_id
+
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "step_start", "sessionID": "session-123"}),
+            json.dumps({"type": "text", "part": {"text": "hello"}}),
+        ]
+    )
+    assert parse_opencode_session_id(stdout) == "session-123"
+
+
+def test_seedream_image_model_selects_and_mentions_seedream_prompt_skill():
+    settings = Settings(
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
+        h3_provider="minimax",
+        h3_model="MiniMax-H3",
+        image_model="doubao-seedream-5-5-261028",
+    )
+    names = effective_skill_names(settings)
+    assert "seedream-prompt" in names
+    assert "cinematic-image-prompt" in names
+    runtime = FakeRuntime(
+        response=json.dumps({"prompt": "rewritten Seedream prompt"})
+    )
+    director = AgentDirector(settings, runtime=runtime)
+    assert "seedream-prompt" in runtime.installed
+    assert "cinematic-image-prompt" in runtime.installed
+    assert "seedream-prompt" in director.system_prompt
+    assert "cinematic-image-prompt" in director.system_prompt
+    assert "Seedream" in director.system_prompt
+
+    result = asyncio.run(
+        director.revise_image_prompt(
+            prompt="Base image prompt",
+            feedback="Fix the text",
+            kind="scene",
+        )
+    )
+    assert result == "rewritten Seedream prompt"
+    assert "@seedream-prompt" in runtime.calls[0][0]
+    assert "@cinematic-image-prompt" in runtime.calls[0][0]
+
+
+def test_project_context_exposes_structure_and_path_to_agent():
+    from realizer.agent import agent_session_scope
+
+    runtime = FakeRuntime(response="{}")
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=runtime,
+    )
+    assert "Project file structure" in director.system_prompt
+    assert "project.json" in director.system_prompt
+
+    with agent_session_scope("project-1", "session-1", "/tmp/project-1/project.json"):
+        prompt = director._message({"task": "example"}, use_skills=False)
+    assert '"project_path": "/tmp/project-1/project.json"' in prompt
+
+
+def test_edit_project_allows_explicit_shot_design_and_reference_changes():
+    content = json.dumps(
+        {
+            "reply": "已修改镜头设计。",
+            "changes": {
+                "shots": {
+                    "shot_8": {
+                        "shot_design": "新的镜头设计",
+                        "prompt_brief": "新的镜头提示",
+                        "scene_reference_shots": ["shot_2"],
+                    }
+                }
+            },
+        }
+    )
+    runtime = ScriptedRuntime([content])
+    director = AgentDirector(
+        Settings(agent_model="tokenhub/deepseek-v4-1-flash-261214", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_8", "beat": "A beat"}]},
+            "修改 shot_8 的设计层：调整 shot_design、prompt_brief，并把 scene_reference_shots 设为 shot_2",
+            [],
+        )
+    )
+
+    assert result["changes"]["shots"]["shot_8"] == {
+        "shot_design": "新的镜头设计",
+        "prompt_brief": "新的镜头提示",
+        "scene_reference_shots": ["shot_2"],
+    }
+    payload = json.loads(runtime.calls[0][0][runtime.calls[0][0].index("{") :])
+    assert "shot_design" in payload["edit_contract"]["design_fields"]
+
+
+def test_editor_agent_is_told_about_reference_frame_extraction_tool():
+    settings = Settings(
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
+        h3_provider="mock",
+    )
+    director = AgentDirector(settings, runtime=FakeRuntime(response="{}"))
+    assert "extract_reference_frame.py" in director.system_prompt
+    assert "new reference asset" in director.system_prompt
+    markdown = build_agent_markdown(settings, director.skill_names, editor=True)
+    assert "extract_reference_frame.py" in markdown
+    assert "action: shell" in markdown
+
+
+def test_agent_uses_image_labels_and_receives_scene_reference_shots():
+    settings = Settings(
+        agent_model="tokenhub/deepseek-v4-1-flash-261214",
+        h3_provider="mock",
+    )
+    director = AgentDirector(settings, runtime=FakeRuntime(response="{}"))
+    assert "`图1`" in director.system_prompt
+    assert "reference_image_ids" in director.system_prompt
+
+    from realizer.workflow.adapters import _shot_context
+
+    shot = ShotState(
+        id="shot_8",
+        scene_index=0,
+        scene_reference_shots=["shot_2"],
+    )
+    context = _shot_context(_script_plan_for_labels(), shot)
+    assert context["scene_reference_shots"] == ["shot_2"]
+
+
+def _script_plan_for_labels():
+    from realizer.scene import PlanScene, ScriptPlan
+
+    return ScriptPlan(
+        title="Labels",
+        logline="",
+        characters=[],
+        scenes=[
+            PlanScene(
+                heading="Room",
+                shots=[PlanShot(id="shot_8", beat="beat", continuity="hard_cut")],
+            )
+        ],
+    )
+
+
+def test_opencode_review_uses_shared_session_for_images(tmp_path):
+    candidate = tmp_path / "candidate.png"
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(candidate)
+    runtime = FakeRuntime(
+        response=json.dumps(
+            {"accepted": True, "score": 90, "issues": [], "feedback": None}
+        )
+    )
+    runtime.name = "opencode"
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"), runtime=runtime
+    )
+
+    review = asyncio.run(
+        director.review_image(
+            image_path=candidate,
+            prompt="front portrait",
+            references=[],
+            context={},
+            kind="character",
+            attempt=1,
+        )
+    )
+
+    assert review.accepted is True
+    assert runtime.calls
+    assert runtime.calls[0][1] == [candidate.resolve()]

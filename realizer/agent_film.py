@@ -1,16 +1,9 @@
 """Agent-driven screenplay film pipeline.
 
-Input is a screenplay text file.  The agent first plans characters, scenes and
-shots (``plan_scene``), then plans each shot's H3 prompt
-(``plan_shot``).  For every shot the configured video backend generates one
-take; technical inspection and an agent visual review decide acceptance.  A
-rejected shot is retried up to ``max_retries`` times (with prompt revision when
-the reviewer asks for it).  Accepted clips are chained through their last frames
-and finally mixed into ``master.mp4``.
-
-This module is intentionally separate from the interactive ``Engine`` (one
-world, one shot per turn) and reuses the Film Studio utilities for technical
-inspection and final audio/video mixing.
+``AgentFilmRunner`` is the automatic host of the shared film workflow engine.
+It owns provider lifetimes, the legacy command-line interface and the existing
+``report.json``/``shot-NNN`` output layout. The engine owns stage transitions,
+image retries, fixed keyframes, video review and acceptance policy.
 """
 
 from __future__ import annotations
@@ -19,27 +12,76 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Sequence
 
-from .agent import AgentDirector, AgentError
+from .agent import AgentDirector
 from .config import Settings
 from .film_mix import mix
-from .film_project import Project as FilmProject
+from .film_performance import analyze as analyze_performance
+from .film_project import Actor, Blocking, Project as FilmProject, Sound, Speech
 from .film_project import Shot as FilmShot
+from .film_references import (
+    ImageStageError,
+    KeyframePlan,
+    ReferenceAsset,
+    ReferencePlan,
+    keyframe_ratio,
+    keyframe_size,
+)
 from .h3 import H3Error, build_h3, clamp_plan
 from .media import MediaError, extract_last_frame
 from .scene import PlanShot, ScriptPlan, ShotReview
+from .seedream import SeedreamClient
 from .studio import ShotQualityReport, inspect_clip
+from .workflow.adapters import (
+    AgentImageReviewer,
+    AgentKeyframePlanner,
+    AgentReferencePlanner,
+    AgentScenePlanner,
+    AgentVideoReviewer,
+    InspectionAdapter,
+    MixAdapter,
+    RunStoreAdapter,
+    SeedreamImageGenerator,
+    VideoAdapter,
+)
+from .workflow.engine import WorkflowEngine
+from .workflow.models import (
+    ShotPlanResult,
+    ShotState,
+    VideoAttempt,
+    WorkflowPause,
+    WorkflowState,
+)
+from .workflow.policies import AutoPolicy, technical_pass as _technical_pass
 from .world import Character, DirectorDecision, ShotPlan, WorldState
 
 log = logging.getLogger(__name__)
 
+# Video backends that can generate between a first and a last frame (fl2va).
+_FL2VA_PROVIDERS = frozenset({"seedance", "sand", "minimax", "mock"})
+
 
 class AgentFilmError(RuntimeError):
     pass
+
+
+class AgentFilmPaused(AgentFilmError):
+    """An image stage exhausted its reviews; the run is paused, not failed."""
+
+    def __init__(self, message: str, *, pause: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.pause = pause
+
+
+def _provider_supports_fl2va(settings: Settings) -> bool:
+    """Return whether the configured provider supports first+last-frame video."""
+    return (settings.h3_provider or "").strip().lower() in _FL2VA_PROVIDERS
 
 
 def save_json(path: Path, payload: Any) -> None:
@@ -61,7 +103,22 @@ def _combine_feedback(current: str | None, extra: str) -> str:
     return current or extra
 
 
+def _review_policy(score_threshold: float) -> dict[str, Any]:
+    return {
+        "accept_score_min": score_threshold,
+        "verify_audio_content": False,
+        "verify_screen_text_exact": False,
+        "technical_gate_mandatory": True,
+        "note": (
+            "Accept only when the technical gate passed and the visual take "
+            "matches the shot brief. Ignore unreadable small screen text and "
+            "audio/dialogue content in this version; those are post-production."
+        ),
+    }
+
+
 def _technical_payload(report: ShotQualityReport) -> dict[str, Any]:
+    """Retain ProjectService's legacy technical-review serialization."""
     data = asdict(report)
     return {
         "name": data["name"],
@@ -78,36 +135,442 @@ def _technical_payload(report: ShotQualityReport) -> dict[str, Any]:
     }
 
 
-def _technical_pass(
-    report: ShotQualityReport, plan: ShotPlan, settings: Settings
-) -> bool:
-    ok = bool(report.passed)
-    if plan.first_frame and settings.h3_provider != "mock":
-        if report.seam_psnr_db is None:
-            ok = False
-        else:
-            ok = ok and report.seam_psnr_db >= settings.seam_psnr_warn
-    return ok
-
-
-def _review_policy(score_threshold: float) -> dict[str, Any]:
-    return {
-        "accept_score_min": score_threshold,
-        "verify_audio_content": False,
-        "verify_screen_text_exact": False,
-        "technical_gate_mandatory": True,
-        "note": (
-            "Accept only when the technical gate passed and the visual take "
-            "matches the shot brief. Ignore unreadable small screen text and "
-            "audio/dialogue content in this version; those are post-production."
-        ),
-    }
-
-
 async def _create_task(client: Any, plan: ShotPlan, *, seed: int, provider: str) -> str:
+    """Retain ProjectService's provider-specific H3 create boundary."""
     if provider in {"mock", "omni"}:
         return await client.create(plan, seed=seed)
     return await client.create(plan)
+
+
+def _check_reference_coverage(
+    plan: ScriptPlan, reference_plan: ReferencePlan
+) -> None:
+    """Require at least one reference for every script character and scene."""
+    expected_characters = {item.id for item in plan.characters}
+    planned_characters = {item.character_id for item in reference_plan.characters}
+    invented_characters = sorted(planned_characters - expected_characters)
+    if invented_characters:
+        raise AgentFilmError(
+            "reference plan contains invented character views: "
+            + ", ".join(invented_characters)
+        )
+    missing_characters = [
+        item.id for item in plan.characters if item.id not in planned_characters
+    ]
+    if missing_characters:
+        raise AgentFilmError(
+            "reference plan is missing required character views: "
+            + ", ".join(missing_characters)
+        )
+    expected_scenes = set(range(len(plan.scenes)))
+    planned_scenes = {item.scene_index for item in reference_plan.scenes}
+    invented_scenes = sorted(planned_scenes - expected_scenes)
+    if invented_scenes:
+        raise AgentFilmError(
+            "reference plan contains unexpected scene images: "
+            + ", ".join(str(index) for index in invented_scenes)
+        )
+    missing_scenes = [
+        str(index)
+        for index, _ in enumerate(plan.scenes)
+        if index not in planned_scenes
+    ]
+    if missing_scenes:
+        raise AgentFilmError(
+            "reference plan is missing required scene images: "
+            + ", ".join(missing_scenes)
+        )
+
+
+def _curate_keyframe_plan(
+    *,
+    shot: ShotState,
+    keyframe_plan: KeyframePlan,
+    references: list[ReferenceAsset],
+) -> KeyframePlan:
+    """Retain Agent selections and add the shot's required visual anchors."""
+    by_id = {asset.id: asset for asset in references}
+    selected_ids = list(dict.fromkeys(keyframe_plan.reference_image_ids))
+    unknown = [image_id for image_id in selected_ids if image_id not in by_id]
+    if unknown:
+        raise AgentFilmError(
+            f"shot {shot.id} names unknown keyframe reference id(s): "
+            + ", ".join(unknown)
+        )
+
+    required_owners = [("character", owner) for owner in shot.characters]
+    required_owners.append(("scene", str(shot.scene_index)))
+    for kind, owner in required_owners:
+        selected = [by_id[image_id] for image_id in selected_ids]
+        if any(asset.kind == kind and asset.owner == owner for asset in selected):
+            continue
+        required = next(
+            (
+                asset
+                for asset in references
+                if asset.kind == kind and asset.owner == owner
+            ),
+            None,
+        )
+        if required is None:
+            raise AgentFilmError(
+                f"shot {shot.id} has no {kind} reference for {owner!r}"
+            )
+        selected_ids.append(required.id)
+
+    keyframe_plan.reference_image_ids = selected_ids
+    return keyframe_plan
+
+
+class _AutomationReferencePlanner(AgentReferencePlanner):
+    async def plan_references(self, plan: ScriptPlan) -> ReferencePlan:
+        reference_plan = await super().plan_references(plan)
+        _check_reference_coverage(plan, reference_plan)
+        return reference_plan
+
+
+class _AutomationKeyframePlanner(AgentKeyframePlanner):
+    async def plan_keyframes(
+        self,
+        *,
+        shot: ShotState,
+        scene_plan: ScriptPlan,
+        references: Sequence[ReferenceAsset],
+        first_frame_source: str,
+    ) -> KeyframePlan:
+        plan = await super().plan_keyframes(
+            shot=shot,
+            scene_plan=scene_plan,
+            references=references,
+            first_frame_source=first_frame_source,
+        )
+        return _curate_keyframe_plan(
+            shot=shot, keyframe_plan=plan, references=list(references)
+        )
+
+
+def _legacy_shot_context(
+    scene_plan: ScriptPlan,
+    shot: ShotState,
+    *,
+    feedback: str | None,
+    first_frame: Path | None,
+    last_frame: Path | None,
+    previous: dict[str, Any] | None = None,
+    previous_shots: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    scene = scene_plan.scenes[shot.scene_index]
+    characters = {item.id: item for item in scene_plan.characters}
+    first_source = (
+        shot.keyframes.first_source if shot.keyframes is not None else "generated"
+    )
+    context: dict[str, Any] = {
+        "shot_id": shot.id,
+        "scene_heading": scene.heading,
+        "beat": shot.beat,
+        "characters": list(shot.characters),
+        "character_details": [
+            characters[character_id].model_dump(mode="json")
+            for character_id in shot.characters
+        ],
+        "scene": scene.model_dump(mode="json"),
+        "duration": shot.duration,
+        "dialogue": list(shot.dialogue),
+        "screen_text": list(shot.screen_text),
+        "shot_design": shot.shot_design,
+        "prompt_brief": shot.prompt_brief,
+        "continuity": shot.continuity,
+        "from_shot": shot.from_shot,
+        "first_frame_source": first_source,
+        "effective_video_mode": "fl2va",
+        "prompt_feedback": feedback,
+        "first_frame": str(first_frame) if first_frame is not None else None,
+        "last_frame": str(last_frame) if last_frame is not None else None,
+    }
+    if previous is not None:
+        context["previous_shot"] = previous
+    if previous_shots:
+        context["previous_shots"] = previous_shots
+    return context
+
+
+class _AutomationShotPlanner:
+    """Keep the legacy per-scene WorldState lifecycle around engine planning."""
+
+    def __init__(self, runner: Any, scene_plan: ScriptPlan) -> None:
+        self.runner = runner
+        self.scene_plan = scene_plan
+        self.world: WorldState | None = None
+        self.scene_index: int | None = None
+        self.carry_narrative = ""
+        self.previous_shot_id: str | None = None
+        self.selected_clips: dict[str, Path] = {}
+        self.decisions: dict[str, DirectorDecision] = {}
+
+    def _world_for(self, shot: ShotState, first_frame: Path | None) -> WorldState:
+        scene = self.scene_plan.scenes[shot.scene_index]
+        if self.world is None or self.scene_index != shot.scene_index:
+            self.world = WorldState(
+                location=scene.location or "unspecified location",
+                time_of_day=scene.time_of_day or "night",
+                weather=scene.weather or "clear",
+                objects=list(scene.objects),
+                narrative=self.carry_narrative,
+            )
+            self.world.continuity.style = (
+                self.runner.style or scene.style or self.world.continuity.style
+            )
+            self.world.characters = list(
+                self.runner._characters(self.scene_plan).values()
+            )
+            self.scene_index = shot.scene_index
+        reference = (
+            self.previous_shot_id
+            if shot.continuity == "continue_previous"
+            else shot.from_shot
+            if shot.continuity == "from_shot"
+            else None
+        )
+        base_clip = self.selected_clips.get(reference) if reference else None
+        continuity_frame = (
+            first_frame if shot.continuity != "hard_cut" else None
+        )
+        self.world.continuity.last_frame = (
+            str(continuity_frame) if continuity_frame is not None else None
+        )
+        self.world.continuity.last_clip = str(base_clip) if base_clip else None
+        return self.world
+
+    async def plan_shot(
+        self,
+        *,
+        shot: ShotState,
+        scene_plan: ScriptPlan,
+        first_frame: Path | None,
+        last_frame: Path | None,
+        feedback: str | None = None,
+        previous: dict[str, Any] | None = None,
+        previous_shots: list[dict[str, Any]] | None = None,
+    ) -> ShotPlanResult:
+        planned_shot = PlanShot.model_validate(
+            shot.model_dump(include=set(PlanShot.model_fields))
+        )
+        world = self._world_for(shot, first_frame)
+        context = _legacy_shot_context(
+            scene_plan,
+            shot,
+            feedback=feedback,
+            first_frame=first_frame,
+            last_frame=last_frame,
+            previous=previous,
+            previous_shots=previous_shots,
+        )
+        frames = (
+            [first_frame, last_frame]
+            if first_frame is not None and last_frame is not None
+            else None
+        )
+        decision, plan = await self.runner._plan_for_shot(
+            world,
+            planned_shot,
+            planned_shot.prompt_brief.strip() or planned_shot.beat,
+            context,
+            first_frame,
+            last_frame,
+            frames,
+        )
+        self.decisions[shot.id] = decision
+        return ShotPlanResult(
+            plan=plan,
+            storyboard_prompt=decision.storyboard_prompt or plan.prompt,
+        )
+
+    def accepted(self, shot_id: str, last_frame: Path, clip: Path) -> None:
+        assert self.world is not None
+        self.decisions[shot_id].patch.apply(self.world)
+        self.world.touch()
+        self.world.continuity.last_frame = str(last_frame)
+        self.world.continuity.last_clip = str(clip)
+        self.carry_narrative = self.world.narrative
+        self.selected_clips[shot_id] = clip
+        self.previous_shot_id = shot_id
+
+
+class _AutomationVideoReviewer(AgentVideoReviewer):
+    """Preserve automation's exact review inputs around the neutral attempt."""
+
+    _TECHNICAL_KEYS = (
+        "name",
+        "passed",
+        "video_duration_s",
+        "audio_duration_s",
+        "av_sync_drift_s",
+        "mean_luma",
+        "motion_score",
+        "seam_psnr_db",
+        "notes",
+        "lighting",
+        "has_audio",
+    )
+
+    async def review_video(
+        self,
+        *,
+        state: WorkflowState,
+        shot: ShotState,
+        attempt: VideoAttempt,
+    ) -> ShotReview:
+        if not attempt.clip:
+            raise ValueError("video review requires an attempt clip")
+        plan = attempt.plan or shot.plan
+        if plan is None:
+            raise ValueError(f"video review for {shot.id!r} requires a shot plan")
+        raw_technical = dict(attempt.technical)
+        performance = raw_technical.pop("performance", None)
+        feedback = raw_technical.pop("prompt_feedback", None)
+        first_frame = Path(plan.first_frame) if plan.first_frame else None
+        last_frame = Path(plan.last_frame) if plan.last_frame else None
+        context = _legacy_shot_context(
+            state.scene_plan,
+            shot,
+            feedback=feedback,
+            first_frame=first_frame,
+            last_frame=last_frame,
+        )
+        if performance is not None:
+            context["performance"] = performance
+        technical = {
+            key: raw_technical[key]
+            for key in self._TECHNICAL_KEYS
+            if key in raw_technical
+        }
+        return await self.director.review_shot(
+            video_path=Path(attempt.clip),
+            shot_context=context,
+            plan_prompt=plan.prompt,
+            storyboard_prompt=(
+                attempt.storyboard_prompt or shot.storyboard_prompt or plan.prompt
+            ),
+            technical=technical,
+            contact_sheet=Path(attempt.contact_sheet) if attempt.contact_sheet else None,
+            first_frame=first_frame,
+            policy=self.policy,
+            attempt=attempt.attempt,
+        )
+
+
+class _AutomationInspector(InspectionAdapter):
+    async def inspect(self, **kwargs: Any):
+        try:
+            result = await super().inspect(**kwargs)
+        except Exception as exc:
+            attempt = kwargs["attempt"]
+            raise MediaError(
+                f"inspection failed for attempt {attempt}: {exc}"
+            ) from exc
+        if not result.contact_sheet:
+            raise AgentFilmError("inspect_clip returned no contact sheet")
+        return result
+
+
+class _AutomationEngine(WorkflowEngine):
+    """Map neutral shot ids to automation's existing numbered directories."""
+
+    def __init__(self, ports: Any, policy: AutoPolicy) -> None:
+        self.shot_directories: dict[str, str] = {}
+        super().__init__(ports, policy)
+
+    def _shot_dir(self, shot: ShotState) -> Path:
+        directory = self.shot_directories.get(shot.id)
+        if directory is None:
+            return super()._shot_dir(shot)
+        return Path(self.ports.out_dir) / directory
+
+
+class _AutomationRunStore(RunStoreAdapter):
+    """Persist canonical state plus the legacy report's host-owned metadata."""
+
+    def __init__(self, out: Path, **kwargs: Any) -> None:
+        super().__init__(out, **kwargs)
+        self.shot_directories: dict[str, str] = {}
+        self.selected_last_frames: dict[str, str] = {}
+        self.shot_errors: dict[str, str] = {}
+        self.uncertain_attempts: dict[str, dict[int, bool]] = {}
+        self.timeline: dict[str, Any] | None = None
+        self.master: dict[str, Any] | None = None
+        self.sound_warning: str | None = None
+        self.error: str | None = None
+        self.master_validated = False
+        self.report: dict[str, Any] = {}
+
+    def save(
+        self,
+        state: WorkflowState,
+        *,
+        pause: WorkflowPause | dict[str, Any] | None = None,
+        error: str | None = None,
+        timeline: dict[str, Any] | None = None,
+        master: dict[str, Any] | None = None,
+        selected_last_frames: dict[str, str] | None = None,
+        shot_errors: dict[str, str] | None = None,
+        uncertain_attempts: dict[str, dict[int, bool]] | None = None,
+        sound_warning: str | None = None,
+    ) -> None:
+        if selected_last_frames:
+            self.selected_last_frames.update(selected_last_frames)
+        if shot_errors:
+            self.shot_errors.update(shot_errors)
+        if uncertain_attempts:
+            for shot_id, attempts in uncertain_attempts.items():
+                self.uncertain_attempts.setdefault(shot_id, {}).update(attempts)
+        if timeline is not None:
+            self.timeline = timeline
+        if master is not None:
+            self.master = master
+        if sound_warning is not None:
+            self.sound_warning = sound_warning
+        if error is not None:
+            self.error = error
+        terminal_pause = (pause or state.pause) if state.status == "paused" else None
+        persisted_state = state
+        if state.status == "complete" and not self.master_validated:
+            # WorkflowEngine.mix marks its stage complete before the host's
+            # master inspection. Do not publish a completed run prematurely.
+            persisted_state = state.model_copy(deep=True, update={"status": "running"})
+        super().save(
+            persisted_state,
+            pause=terminal_pause,
+            error=self.error,
+            timeline=self.timeline,
+            master=self.master,
+            selected_last_frames=self.selected_last_frames,
+            shot_errors=self.shot_errors,
+            uncertain_attempts=self.uncertain_attempts,
+            sound_warning=self.sound_warning,
+        )
+        self.report = json.loads((self.out / "report.json").read_text(encoding="utf-8"))
+        neutral_shots = {shot.id: shot for shot in state.shots}
+        for record in self.report["shots"]:
+            shot = neutral_shots[record["shot_id"]]
+            selection_ready = (
+                shot.status == "accepted" and shot.id in self.selected_last_frames
+            )
+            record["status"] = (
+                shot.status
+                if shot.status == "failed" or selection_ready
+                else "planning"
+            )
+            record["effective_video_mode"] = "fl2va"
+            if not selection_ready:
+                record.pop("selected_attempt", None)
+                record.pop("selected", None)
+        save_json(self.out / "report.json", self.report)
+        if state.scene_plan is not None:
+            save_json(self.out / "scene_plan.json", self.report["scene_plan"])
+        for shot in self.report["shots"]:
+            directory = self.shot_directories.get(shot["shot_id"])
+            if directory is not None:
+                save_json(self.out / directory / "shot.json", shot)
 
 
 class AgentFilmRunner:
@@ -120,32 +583,120 @@ class AgentFilmRunner:
         *,
         director: Any | None = None,
         h3: Any | None = None,
+        seedream: Any | None = None,
         max_retries: int = 2,
         score_threshold: float = 60.0,
         base_seed: int = 1101,
         max_shots: int = 10,
         style: str | None = None,
+        sound: bool = False,
+        music: str = "off",
+        performance: bool = False,
+        performance_model: Path | None = None,
     ) -> None:
         self.settings = settings
         self.out = Path(out)
         self.director = director
         self.h3 = h3
+        self.seedream = seedream
         self.max_retries = max(0, int(max_retries))
         self.score_threshold = float(score_threshold)
         self.base_seed = int(base_seed)
         self.max_shots = int(max_shots)
         self.style = style
+        self.sound = bool(sound or music != "off")
+        self.music = music
+        self.performance = bool(performance)
+        self.performance_model = Path(performance_model or "data/models/face.task")
         self._h3_owned = h3 is None
+        self._seedream_owned = seedream is None
         self.report: dict[str, Any] = {}
 
     def _save_report(self) -> None:
         save_json(self.out / "report.json", self.report)
 
     @staticmethod
-    def _save_shot(shot_dir: Path, record: dict[str, Any]) -> None:
-        save_json(shot_dir / "shot.json", record)
+    def _plan_shots(plan: ScriptPlan) -> list[PlanShot]:
+        return [shot for scene in plan.scenes for shot in scene.shots]
+
+    def _film_actors(self, plan: ScriptPlan) -> dict[str, Actor]:
+        actors: dict[str, Actor] = {}
+        for item in plan.characters:
+            actors[item.id] = Actor(
+                appearance=item.appearance or item.name or item.id,
+                costume=item.costume,
+            )
+        return actors
+
+    def _speech_lines(
+        self,
+        plan_shot: PlanShot,
+        actors: dict[str, Actor],
+        characters: list[Any],
+        duration: int,
+    ) -> list[Speech]:
+        lookup: dict[str, str] = {}
+        for item in characters:
+            lookup[item.id] = item.id
+            if item.name:
+                lookup[item.name] = item.id
+        lines: list[Speech] = []
+        start = 0.3
+        for raw in plan_shot.dialogue:
+            raw = str(raw or "").strip()
+            if not raw:
+                continue
+            match = re.match(r"^([^：:]{1,40})[：:]\s*(.+)$", raw)
+            speaker = match.group(1) if match else ""
+            text = match.group(2).strip() if match else raw
+            actor = next(
+                (actor_id for name, actor_id in lookup.items() if name and name in speaker),
+                None,
+            )
+            if actor is None and plan_shot.characters:
+                actor = plan_shot.characters[0]
+            if actor not in actors or not re.search(r"[一-鿿]", text):
+                continue
+            if start >= duration:
+                break
+            lines.append(Speech(actor=actor, text=text[:120], start=round(start, 2)))
+            start += max(1.0, len(text) / 4.5) + 0.2
+        return lines
+
+    def _build_film(
+        self, plan: ScriptPlan, selected_shots: list[FilmShot], *, with_sound: bool
+    ) -> FilmProject:
+        """Compatibility wrapper for the existing sound-project unit boundary."""
+        shots = [shot.model_copy(deep=True) for shot in selected_shots]
+        if not with_sound:
+            return FilmProject(
+                title=self.report.get("title") or plan.title or "Untitled",
+                seed=self.base_seed,
+                shots=shots,
+            )
+        actors = self._film_actors(plan)
+        plan_shots = self._plan_shots(plan)
+        for film_shot, plan_shot in zip(shots, plan_shots, strict=True):
+            film_shot.dialogue = self._speech_lines(
+                plan_shot, actors, plan.characters, film_shot.duration
+            )
+            if film_shot.dialogue:
+                film_shot.cast = {line.actor: Blocking() for line in film_shot.dialogue}
+        voices = {
+            item.id: (index * 17) % 174 for index, item in enumerate(plan.characters)
+        }
+        return FilmProject(
+            title=self.report.get("title") or plan.title or "Untitled",
+            seed=self.base_seed,
+            actors=actors,
+            shots=shots,
+            sound=Sound(voices=voices, music=self.music),
+            export_dialogue=True,
+            duck_music=self.music != "off",
+        )
 
     def _characters(self, plan: ScriptPlan) -> dict[str, Character]:
+        """Retain the Studio replan caller's character-description conversion."""
         characters: dict[str, Character] = {}
         for item in plan.characters:
             parts = [f"{item.name}（{item.gender or '未指定性别'}，{item.age or '年龄未指定'}）"]
@@ -165,17 +716,29 @@ class AgentFilmRunner:
         intent: str,
         shot_context: dict[str, Any],
         first_frame: Path | None,
+        last_frame: Path | None = None,
+        keyframe_paths: list[Path] | None = None,
     ) -> Any:
-        """Call plan_shot and enforce the shot-list continuity."""
+        """Retain the legacy Studio replan boundary used by ProjectService."""
         assert self.director is not None
+        has_keyframes = keyframe_paths is not None
+        if has_keyframes and (
+            first_frame is None or last_frame is None or len(keyframe_paths) != 2
+        ):
+            raise AgentFilmError(
+                f"shot {shot.id} fl2va planning requires first and last keyframes"
+            )
         feedback = shot_context.get("prompt_feedback")
         last_exc: BaseException | None = None
         for attempt in range(2):
             ctx = dict(shot_context)
             ctx["prompt_feedback"] = feedback
+            context: dict[str, Any] = {"shot_context": ctx}
+            if keyframe_paths is not None:
+                context["keyframe_paths"] = [str(path) for path in keyframe_paths]
             try:
                 decision: DirectorDecision = await self.director.plan_shot(
-                    world, intent, context={"shot_context": ctx}
+                    world, intent, context=context
                 )
             except Exception as exc:
                 last_exc = exc
@@ -187,109 +750,61 @@ class AgentFilmRunner:
                     f"{exc}. Return only valid JSON and follow the shot context.",
                 )
                 continue
-            plan: ShotPlan = clamp_plan(decision.plan, self.settings)
-            mismatch: str | None = None
-            if first_frame is not None:
-                if plan.mode != "i2v" or plan.first_frame is None:
-                    mismatch = (
-                        "Continuity mismatch: this shot must use mode i2v with the "
-                        "supplied first frame. Do not set hard_cut true."
-                    )
+
+            if has_keyframes:
+                plan = decision.plan.model_copy(
+                    update={
+                        "mode": "i2v",
+                        "first_frame": str(first_frame),
+                        "last_frame": str(last_frame),
+                        "hard_cut": shot.continuity == "hard_cut",
+                        "reference_images": [],
+                        "reference_videos": [],
+                        "reference_audios": [],
+                    }
+                )
+                if self.settings.h3_provider == "sand":
+                    plan.ratio = keyframe_ratio(self.settings)
+            elif first_frame is not None:
+                plan = decision.plan.model_copy(
+                    update={
+                        "mode": "i2v",
+                        "first_frame": str(first_frame),
+                        "hard_cut": False,
+                    }
+                )
             else:
-                if plan.mode != "t2v":
-                    mismatch = (
-                        "Continuity mismatch: this shot must use mode t2v with no "
-                        "first frame. Do not use i2v or reference assets."
-                    )
-            if mismatch:
-                last_exc = AgentFilmError(mismatch)
-                if attempt == 1:
-                    break
-                feedback = _combine_feedback(feedback, mismatch)
-                continue
-            if first_frame is not None:
+                plan = decision.plan.model_copy(
+                    update={"mode": "t2v", "first_frame": None, "hard_cut": True}
+                )
+            plan = clamp_plan(plan, self.settings)
+            if has_keyframes:
                 plan.mode = "i2v"
                 plan.first_frame = str(first_frame)
-                plan.hard_cut = False
-            else:
-                plan.mode = "t2v"
-                plan.first_frame = None
-                plan.hard_cut = True
+                plan.last_frame = str(last_frame)
+                plan.hard_cut = shot.continuity == "hard_cut"
+                if self.settings.h3_provider == "sand":
+                    plan.ratio = keyframe_ratio(self.settings)
             decision.plan = plan
             shot_context["prompt_feedback"] = feedback
             return decision, plan
         raise AgentFilmError(f"plan_shot failed for {shot.id}: {last_exc}") from last_exc
 
-    async def _generate_and_review(
+    def _paused_report(
         self,
-        *,
-        shot: PlanShot,
-        shot_context: dict[str, Any],
-        plan: ShotPlan,
-        storyboard_prompt: str,
-        attempt_no: int,
-        seed: int,
-        shot_dir: Path,
-        policy: dict[str, Any],
-    ) -> tuple[dict[str, Any], ShotQualityReport]:
-        assert self.h3 is not None
-        assert self.director is not None
-        provider = self.settings.h3_provider
-        task = await _create_task(self.h3, plan, seed=seed, provider=provider)
-        info = await self.h3.wait(task)
-        if info.status != "succeeded" or not info.url:
-            raise H3Error(info.error or f"task {task}: {info.status}")
-        clip = await self.h3.download(info.url, shot_dir / f"attempt-{attempt_no:02}.mp4")
-        try:
-            report = await asyncio.to_thread(
-                inspect_clip,
-                clip,
-                name=f"attempt-{attempt_no:02}",
-                contact_sheet_out=shot_dir / f"attempt-{attempt_no:02}.jpg",
-                anchor_first_frame=plan.first_frame,
-                min_seam_psnr=self.settings.seam_psnr_warn,
-                allow_silent=True,
-                allow_static=shot.allow_static,
-            )
-        except Exception as exc:
-            raise MediaError(f"inspection failed for attempt {attempt_no}: {exc}") from exc
-        technical = _technical_payload(report)
-        technical_pass = _technical_pass(report, plan, self.settings)
-        contact_sheet = Path(report.contact_sheet_path) if report.contact_sheet_path else None
-        if contact_sheet is None:
-            raise AgentFilmError("inspect_clip returned no contact sheet")
-        first_frame = Path(plan.first_frame) if plan.first_frame else None
-        review: ShotReview = await self.director.review_shot(
-            video_path=clip,
-            shot_context=shot_context,
-            plan_prompt=plan.prompt,
-            storyboard_prompt=storyboard_prompt,
-            technical=technical,
-            contact_sheet=contact_sheet,
-            first_frame=first_frame,
-            policy=policy,
-            attempt=attempt_no,
-        )
-        accepted = bool(
-            technical_pass
-            and review.accepted
-            and review.score >= self.score_threshold
-        )
-        attempt = {
-            "attempt": attempt_no,
-            "seed": seed,
-            "task": task,
-            "clip": str(clip),
-            "contact_sheet": str(contact_sheet),
-            "plan": plan.model_dump(mode="json"),
-            "storyboard_prompt": storyboard_prompt,
-            "prompt_feedback": shot_context.get("prompt_feedback"),
-            "technical": technical,
-            "technical_pass": technical_pass,
-            "review": review.model_dump(mode="json"),
-            "accepted": accepted,
-        }
-        return attempt, report
+        store: _AutomationRunStore,
+        state: WorkflowState,
+        pause: WorkflowPause,
+        current_shot: ShotState | None,
+    ) -> dict[str, Any]:
+        shot_errors: dict[str, str] = {}
+        if current_shot is not None:
+            current_shot.status = "failed"
+            message = pause.error or f"{pause.stage} image stage paused"
+            shot_errors[current_shot.id] = f"AgentFilmPaused: {message}"
+        store.save(state, pause=pause, shot_errors=shot_errors)
+        self.report = store.report
+        return self.report
 
     async def run(self, script: str, *, title: str | None = None) -> dict[str, Any]:
         if not script.strip():
@@ -306,11 +821,58 @@ class AgentFilmRunner:
             "created_at": time.time(),
             "shots": [],
             "scene_plan": None,
+            "references": None,
         }
         self._save_report()
+        created_at = self.report["created_at"]
+        state = WorkflowState(project_id=self.out.name, title=title or "Untitled")
+        store = _AutomationRunStore(
+            self.out,
+            provider=self.settings.h3_provider,
+            script=script,
+            created_at=created_at,
+        )
+        store.report = self.report
+        current_shot: ShotState | None = None
         try:
+            if not _provider_supports_fl2va(self.settings):
+                raise AgentFilmError(
+                    f"provider {self.settings.h3_provider!r} does not support "
+                    "fl2va (first and last frame) generation; use seedance, "
+                    "sand, minimax, or mock"
+                )
             if self.director is None:
                 self.director = AgentDirector(self.settings)
+            if self.seedream is None:
+                self.seedream = SeedreamClient(self.settings)
+
+            ports = SimpleNamespace(
+                scene_planner=AgentScenePlanner(self.director),
+                reference_planner=_AutomationReferencePlanner(self.director),
+                image_generator=SeedreamImageGenerator(self.seedream),
+                image_reviewer=AgentImageReviewer(self.director),
+                keyframe_planner=_AutomationKeyframePlanner(self.director),
+                shot_planner=None,
+                video_generator=None,
+                video_reviewer=_AutomationVideoReviewer(
+                    self.director, policy=_review_policy(self.score_threshold)
+                ),
+                technical_inspector=_AutomationInspector(
+                    self.settings,
+                    performance=self.performance,
+                    performance_model=self.performance_model,
+                    inspector=inspect_clip,
+                    performance_analyzer=analyze_performance,
+                ),
+                mixer=None,
+                store=store,
+                out_dir=self.out,
+                threshold=self.score_threshold,
+                keyframe_size=keyframe_size(self.settings),
+                base_seed=self.base_seed,
+                max_retries=self.max_retries,
+            )
+            engine = _AutomationEngine(ports, AutoPolicy())
             constraints = {
                 "max_shots": self.max_shots,
                 "min_duration_s": 4,
@@ -321,29 +883,154 @@ class AgentFilmRunner:
                     "audio are handled in post-production"
                 ),
             }
-            plan: ScriptPlan = await self.director.plan_scene(
-                script, constraints=constraints
-            )
-            self.report["title"] = title or plan.title or "Untitled"
-            self.report["scene_plan"] = plan.model_dump(mode="json")
-            save_json(self.out / "scene_plan.json", self.report["scene_plan"])
-            self.report["status"] = "running"
-            self._save_report()
+            await engine.plan_scene(state, script, constraints=constraints)
+            result = await engine.prepare_references(state)
+            if result.pause is not None:
+                return self._paused_report(store, state, result.pause, None)
+
+            shot_planner = _AutomationShotPlanner(self, state.scene_plan)
+            ports.shot_planner = shot_planner
             if self.h3 is None:
                 self.h3 = build_h3(self.settings)
-            selected_reports, selected_shots = await self._produce(plan)
-            film = FilmProject(
-                title=self.report["title"],
-                seed=self.base_seed,
-                shots=selected_shots,
+            ports.video_generator = VideoAdapter(self.settings, client=self.h3)
+            timelines: list[dict[str, Any]] = []
+
+            def record_mix(*args: Any) -> dict[str, Any]:
+                timeline = mix(*args)
+                timelines.append(timeline)
+                return timeline
+
+            mix_adapter = MixAdapter(
+                sound=self.sound,
+                music=self.music,
+                base_seed=self.base_seed,
+                mixer=record_mix,
             )
-            master = self.out / "master.mp4"
+            ports.mixer = mix_adapter
+
+            shot_index = 0
+            for scene_index, scene in enumerate(state.scene_plan.scenes):
+                for planned_shot in scene.shots:
+                    shot_index += 1
+                    current_shot = ShotState(
+                        **planned_shot.model_dump(), scene_index=scene_index
+                    )
+                    state.shots.append(current_shot)
+                    directory = f"shot-{shot_index:03}"
+                    engine.shot_directories[current_shot.id] = directory
+                    store.shot_directories[current_shot.id] = directory
+                    (self.out / directory).mkdir()
+                    store.save(state)
+
+                    result = await engine.generate_keyframes(
+                        state, current_shot.id, "first_last"
+                    )
+                    if result.pause is not None:
+                        return self._paused_report(
+                            store, state, result.pause, current_shot
+                        )
+                    await engine.plan_shot(state, current_shot.id)
+                    prompt_feedback: str | None = None
+
+                    while True:
+                        try:
+                            await engine.generate_video(state, current_shot.id)
+                        except H3Error as exc:
+                            attempt = current_shot.attempts[-1]
+                            uncertain = bool(getattr(exc, "uncertain", False))
+                            store.save(
+                                state,
+                                uncertain_attempts={
+                                    current_shot.id: {attempt.attempt: uncertain}
+                                },
+                            )
+                            if uncertain:
+                                raise AgentFilmError(
+                                    f"shot {current_shot.id}: H3 task uncertain; "
+                                    "stopping to avoid duplicate generation"
+                                ) from exc
+                            if attempt.attempt > self.max_retries:
+                                raise AgentFilmError(
+                                    f"shot {current_shot.id}: H3 failed after "
+                                    f"{attempt.attempt} attempts: {exc}"
+                                ) from exc
+                            prompt_feedback = None
+                            continue
+                        except MediaError as exc:
+                            attempt = current_shot.attempts[-1]
+                            store.save(state)
+                            if attempt.attempt > self.max_retries:
+                                raise AgentFilmError(
+                                    f"shot {current_shot.id}: inspection failed after "
+                                    f"{attempt.attempt} attempts: {exc}"
+                                ) from exc
+                            prompt_feedback = None
+                            continue
+
+                        attempt = current_shot.attempts[-1]
+                        attempt.technical["prompt_feedback"] = prompt_feedback
+                        store.save(state)
+                        await engine.review_video(state, current_shot.id)
+                        if current_shot.selected_attempt is not None:
+                            selected = next(
+                                item
+                                for item in current_shot.attempts
+                                if item.attempt == current_shot.selected_attempt
+                            )
+                            selected_clip = Path(selected.clip)
+                            last_frame = await asyncio.to_thread(
+                                extract_last_frame,
+                                selected_clip,
+                                self.out / directory / "selected-last.jpg",
+                            )
+                            shot_planner.accepted(
+                                current_shot.id, last_frame, selected_clip
+                            )
+                            store.save(
+                                state,
+                                selected_last_frames={
+                                    current_shot.id: str(last_frame)
+                                },
+                            )
+                            break
+                        if state.status == "failed":
+                            review = current_shot.attempts[-1].review
+                            raise AgentFilmError(
+                                f"shot {current_shot.id}: no accepted take after "
+                                f"{len(current_shot.attempts)} attempts; "
+                                f"review={review.issues if review else None}"
+                            )
+                        review = current_shot.attempts[-1].review
+                        if review is not None and review.needs_prompt_revision:
+                            prompt_feedback = (
+                                review.prompt_feedback
+                                or "; ".join(review.issues)
+                                or "Revise the prompt to address the review issues."
+                            )
+                            await engine.plan_shot(state, current_shot.id)
+                        else:
+                            prompt_feedback = None
+
+            current_shot = None
             try:
-                timeline = await asyncio.to_thread(
-                    mix, film, selected_reports, master
-                )
+                await engine.mix(state)
             except Exception as exc:
-                raise AgentFilmError(f"master mix failed: {exc}") from exc
+                if not self.sound:
+                    raise AgentFilmError(f"master mix failed: {exc}") from exc
+                store.sound_warning = (
+                    "local sound post-production failed; used original audio: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                log.warning("sound post-production failed; retrying without it: %s", exc)
+                mix_adapter.sound = False
+                try:
+                    await engine.mix(state)
+                except Exception as fallback_exc:
+                    raise AgentFilmError(
+                        f"master mix failed: {fallback_exc}"
+                    ) from fallback_exc
+
+            master = self.out / "master.mp4"
             try:
                 final = await asyncio.to_thread(
                     inspect_clip,
@@ -354,301 +1041,49 @@ class AgentFilmRunner:
                 )
             except Exception as exc:
                 raise AgentFilmError(f"master inspection failed: {exc}") from exc
-            self.report["timeline"] = timeline
-            self.report["master"] = asdict(final)
+            timeline = timelines[-1]
+            store.save(state, timeline=timeline, master=asdict(final))
             if not final.passed or abs(
                 final.video_duration_s - timeline["frames"] / 24
             ) > 1 / 24:
                 raise AgentFilmError("master validation failed")
-            self.report["status"] = "complete"
-            self._save_report()
+            store.master_validated = True
+            store.save(state)
+            self.report = store.report
             return self.report
+        except AgentFilmPaused as exc:
+            state.status = "paused"
+            pause = WorkflowPause.model_validate(exc.pause)
+            return self._paused_report(store, state, pause, current_shot)
         except Exception as exc:
-            self.report["status"] = "failed"
-            self.report["error"] = f"{type(exc).__name__}: {exc}"
-            self._save_report()
-            raise
+            final_exc = (
+                AgentFilmError(str(exc))
+                if isinstance(exc, ImageStageError)
+                and not isinstance(exc, AgentFilmError)
+                else exc
+            )
+            state.status = "failed"
+            error = f"{type(final_exc).__name__}: {final_exc}"
+            shot_errors: dict[str, str] = {}
+            if current_shot is not None:
+                current_shot.status = "failed"
+                shot_errors[current_shot.id] = error
+            store.save(state, error=error, shot_errors=shot_errors)
+            self.report = store.report
+            if final_exc is exc:
+                raise
+            raise final_exc from exc
         finally:
             if self.h3 is not None and self._h3_owned:
                 try:
                     await self.h3.aclose()
                 except Exception:
                     log.exception("failed to close H3 client")
-
-    async def _produce(
-        self, plan: ScriptPlan
-    ) -> tuple[list[ShotQualityReport], list[FilmShot]]:
-        assert self.director is not None
-        characters = self._characters(plan)
-        last_frames: dict[str, Path] = {}
-        last_clips: dict[str, Path] = {}
-        previous_shot_id: str | None = None
-        selected_reports: list[ShotQualityReport] = []
-        selected_shots: list[FilmShot] = []
-        carry_narrative = ""
-        shot_index = 0
-        policy = _review_policy(self.score_threshold)
-        self.report["scenes"] = [
-            {
-                "heading": scene.heading,
-                "location": scene.location,
-                "shots": [shot.id for shot in scene.shots],
-            }
-            for scene in plan.scenes
-        ]
-        for scene_index, scene in enumerate(plan.scenes):
-            world = WorldState(
-                location=scene.location or "unspecified location",
-                time_of_day=scene.time_of_day or "night",
-                weather=scene.weather or "clear",
-                objects=list(scene.objects),
-                narrative=carry_narrative,
-            )
-            world.continuity.style = (
-                self.style or scene.style or world.continuity.style
-            )
-            world.characters = list(characters.values())
-            for shot in scene.shots:
-                shot_index += 1
-                if shot.continuity == "hard_cut":
-                    first_frame: Path | None = None
-                    base_clip: Path | None = None
-                elif shot.continuity == "continue_previous":
-                    first_frame = (
-                        last_frames.get(previous_shot_id)
-                        if previous_shot_id
-                        else None
-                    )
-                    base_clip = (
-                        last_clips.get(previous_shot_id)
-                        if previous_shot_id
-                        else None
-                    )
-                else:
-                    ref = shot.from_shot
-                    if ref not in last_frames:
-                        raise AgentFilmError(
-                            f"shot {shot.id} cannot continue from {ref!r}: "
-                            "that shot has no accepted last frame"
-                        )
-                    first_frame = last_frames[ref]
-                    base_clip = last_clips[ref]
-                effective_continuity = shot.continuity
-                continuity_note = None
-                if shot.continuity == "continue_previous" and first_frame is None:
-                    effective_continuity = "hard_cut"
-                    continuity_note = (
-                        "No previous accepted frame; treated as a hard cut."
-                    )
-                world.continuity.last_frame = (
-                    str(first_frame) if first_frame is not None else None
-                )
-                world.continuity.last_clip = (
-                    str(base_clip) if base_clip is not None else None
-                )
-                shot_context: dict[str, Any] = {
-                    "shot_id": shot.id,
-                    "scene_heading": scene.heading,
-                    "beat": shot.beat,
-                    "characters": list(shot.characters),
-                    "duration": shot.duration,
-                    "dialogue": list(shot.dialogue),
-                    "screen_text": list(shot.screen_text),
-                    "shot_design": shot.shot_design,
-                    "prompt_brief": shot.prompt_brief,
-                    "continuity": effective_continuity,
-                    "from_shot": shot.from_shot,
-                    "prompt_feedback": None,
-                }
-                if continuity_note:
-                    shot_context["continuity_note"] = continuity_note
-                intent = shot.prompt_brief.strip() or shot.beat
-                shot_dir = self.out / f"shot-{shot_index:03}"
-                shot_dir.mkdir()
-                shot_record: dict[str, Any] = {
-                    "shot_id": shot.id,
-                    "scene_index": scene_index,
-                    "scene_heading": scene.heading,
-                    "beat": shot.beat,
-                    "characters": list(shot.characters),
-                    "dialogue": list(shot.dialogue),
-                    "screen_text": list(shot.screen_text),
-                    "shot_design": shot.shot_design,
-                    "prompt_brief": shot.prompt_brief,
-                    "planned_continuity": shot.continuity,
-                    "continuity": effective_continuity,
-                    "from_shot": shot.from_shot,
-                    "first_frame": str(first_frame) if first_frame else None,
-                    "status": "planning",
-                    "plan": None,
-                    "storyboard_prompt": None,
-                    "attempts": [],
-                }
-                if continuity_note:
-                    shot_record["continuity_note"] = continuity_note
-                self.report["shots"].append(shot_record)
-                self._save_report()
-                self._save_shot(shot_dir, shot_record)
-                log.info(
-                    "shot %s/%s: %s (%s)",
-                    shot_index,
-                    sum(len(item.shots) for item in plan.scenes),
-                    shot.id,
-                    effective_continuity,
-                )
+            if self.seedream is not None and self._seedream_owned:
                 try:
-                    decision, current_plan = await self._plan_for_shot(
-                        world, shot, intent, shot_context, first_frame
-                    )
-                    current_storyboard = (
-                        decision.storyboard_prompt or current_plan.prompt
-                    )
-                    shot_record["plan"] = current_plan.model_dump(mode="json")
-                    shot_record["storyboard_prompt"] = current_storyboard
-                    self._save_report()
-                    self._save_shot(shot_dir, shot_record)
-                    selected: tuple[dict[str, Any], ShotQualityReport] | None = None
-                    pending_feedback: str | None = None
-                    for attempt_no in range(1, self.max_retries + 2):
-                        if attempt_no > 1 and pending_feedback is not None:
-                            shot_context["prompt_feedback"] = pending_feedback
-                            decision, current_plan = await self._plan_for_shot(
-                                world, shot, intent, shot_context, first_frame
-                            )
-                            current_storyboard = (
-                                decision.storyboard_prompt or current_plan.prompt
-                            )
-                            shot_record["plan"] = current_plan.model_dump(mode="json")
-                            shot_record["storyboard_prompt"] = current_storyboard
-                            pending_feedback = None
-                            self._save_report()
-                            self._save_shot(shot_dir, shot_record)
-                        seed = self.base_seed + (shot_index - 1) * 100 + attempt_no
-                        attempt_base = {
-                            "attempt": attempt_no,
-                            "seed": seed,
-                            "plan": current_plan.model_dump(mode="json"),
-                            "storyboard_prompt": current_storyboard,
-                            "clip": None,
-                            "contact_sheet": None,
-                            "technical": None,
-                            "technical_pass": False,
-                            "review": None,
-                            "accepted": False,
-                        }
-                        try:
-                            attempt, report_obj = await self._generate_and_review(
-                                shot=shot,
-                                shot_context=shot_context,
-                                plan=current_plan,
-                                storyboard_prompt=current_storyboard,
-                                attempt_no=attempt_no,
-                                seed=seed,
-                                shot_dir=shot_dir,
-                                policy=policy,
-                            )
-                        except H3Error as exc:
-                            attempt = {
-                                **attempt_base,
-                                "error": str(exc),
-                                "uncertain": bool(getattr(exc, "uncertain", False)),
-                            }
-                            shot_record["attempts"].append(attempt)
-                            self._save_report()
-                            self._save_shot(shot_dir, shot_record)
-                            if getattr(exc, "uncertain", False):
-                                raise AgentFilmError(
-                                    f"shot {shot.id}: H3 task uncertain; "
-                                    "stopping to avoid duplicate generation"
-                                ) from exc
-                            if attempt_no > self.max_retries:
-                                raise AgentFilmError(
-                                    f"shot {shot.id}: H3 failed after "
-                                    f"{attempt_no} attempts: {exc}"
-                                ) from exc
-                            pending_feedback = None
-                            continue
-                        except MediaError as exc:
-                            attempt = {**attempt_base, "error": str(exc)}
-                            shot_record["attempts"].append(attempt)
-                            self._save_report()
-                            self._save_shot(shot_dir, shot_record)
-                            if attempt_no > self.max_retries:
-                                raise AgentFilmError(
-                                    f"shot {shot.id}: inspection failed after "
-                                    f"{attempt_no} attempts: {exc}"
-                                ) from exc
-                            pending_feedback = None
-                            continue
-                        shot_record["attempts"].append(attempt)
-                        self._save_report()
-                        self._save_shot(shot_dir, shot_record)
-                        if attempt["accepted"]:
-                            selected = (attempt, report_obj)
-                            break
-                        if attempt_no > self.max_retries:
-                            review = attempt.get("review") or {}
-                            raise AgentFilmError(
-                                f"shot {shot.id}: no accepted take after "
-                                f"{attempt_no} attempts; "
-                                f"review={review.get('issues')}"
-                            )
-                        review = attempt.get("review") or {}
-                        if review.get("needs_prompt_revision"):
-                            pending_feedback = (
-                                review.get("prompt_feedback")
-                                or "; ".join(review.get("issues") or [])
-                                or "Revise the prompt to address the review issues."
-                            )
-                        else:
-                            pending_feedback = None
-                    if selected is None:
-                        raise AgentFilmError(f"shot {shot.id}: no selected take")
-                    selected_attempt, selected_report = selected
-                    clip_path = Path(selected_attempt["clip"])
-                    last_frame = await asyncio.to_thread(
-                        extract_last_frame, clip_path, shot_dir / "selected-last.jpg"
-                    )
-                    shot_record["status"] = "accepted"
-                    shot_record["plan"] = selected_attempt["plan"]
-                    shot_record["storyboard_prompt"] = selected_attempt[
-                        "storyboard_prompt"
-                    ]
-                    shot_record["last_frame"] = str(last_frame)
-                    shot_record["selected_attempt"] = selected_attempt["attempt"]
-                    shot_record["selected"] = {
-                        "attempt": selected_attempt["attempt"],
-                        "seed": selected_attempt["seed"],
-                        "clip": str(clip_path),
-                        "last_frame": str(last_frame),
-                        "plan": selected_attempt["plan"],
-                        "storyboard_prompt": selected_attempt["storyboard_prompt"],
-                    }
-                    last_frames[shot.id] = last_frame
-                    last_clips[shot.id] = clip_path
-                    previous_shot_id = shot.id
-                    selected_reports.append(selected_report)
-                    selected_shots.append(
-                        FilmShot(
-                            prompt=selected_attempt["plan"]["prompt"],
-                            duration=selected_attempt["plan"]["duration"],
-                            original_db=0,
-                        )
-                    )
-                    decision.patch.apply(world)
-                    world.touch()
-                    world.continuity.last_frame = str(last_frame)
-                    world.continuity.last_clip = str(clip_path)
-                    carry_narrative = world.narrative
-                    self._save_report()
-                    self._save_shot(shot_dir, shot_record)
-                except Exception as exc:
-                    shot_record["status"] = "failed"
-                    shot_record["error"] = f"{type(exc).__name__}: {exc}"
-                    self._save_report()
-                    self._save_shot(shot_dir, shot_record)
-                    raise
-        return selected_reports, selected_shots
+                    await self.seedream.aclose()
+                except Exception:
+                    log.exception("failed to close Seedream client")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -666,7 +1101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--provider",
-        choices=["mock", "omni", "minimax", "sand"],
+        choices=["mock", "omni", "minimax", "sand", "seedance"],
         default=None,
         help="override REALIZER_H3_PROVIDER",
     )
@@ -676,6 +1111,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-shots", type=int, default=10)
     parser.add_argument("--style", default=None)
     parser.add_argument("--title", default=None)
+    parser.add_argument(
+        "--sound",
+        action="store_true",
+        help="synthesize local Chinese dialogue and optionally music before final mix",
+    )
+    parser.add_argument(
+        "--music",
+        choices=["off", "warm", "bright", "mystery"],
+        default="off",
+        help="local instrumental underscore for the sound post-production stage",
+    )
+    parser.add_argument(
+        "--performance",
+        action="store_true",
+        help="run local facial-performance analysis on every generated take",
+    )
+    parser.add_argument(
+        "--performance-model",
+        type=Path,
+        default=Path("data/models/face.task"),
+        help="MediaPipe Face Landmarker model for --performance",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     script_path: Path = args.script
@@ -704,6 +1161,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_seed=args.seed,
         max_shots=args.max_shots,
         style=args.style,
+        sound=args.sound,
+        music=args.music,
+        performance=args.performance,
+        performance_model=args.performance_model,
     )
     try:
         report = asyncio.run(runner.run(script, title=args.title))
@@ -712,11 +1173,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (out / "report.json").is_file():
             print(f"report: {out / 'report.json'}")
         return 1
-    print(f"status: {report['status']}")
+    status = report.get("status")
+    print(f"status: {status}")
     print(f"shots: {len(report['shots'])}")
-    print(f"master: {out / 'master.mp4'}")
+    if status == "complete":
+        print(f"master: {out / 'master.mp4'}")
+    elif status == "paused":
+        pause = report.get("pause") or {}
+        print(
+            f"pause: stage={pause.get('stage')} owner={pause.get('owner')} "
+            f"attempts={pause.get('attempts')}"
+        )
     print(f"report: {out / 'report.json'}")
-    return 0
+    return 0 if status == "complete" else 1
 
 
 if __name__ == "__main__":

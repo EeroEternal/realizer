@@ -10,7 +10,17 @@
       },
       "models": {
         "deepseek-v4-1-flash-261214": {
-          "name": "deepseek-v4-1-flash-261214"
+          "name": "deepseek-v4-1-flash-261214",
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "attachment": true
         }
       }
     }

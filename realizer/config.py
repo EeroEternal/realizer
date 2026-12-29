@@ -51,7 +51,7 @@ class Settings(BaseModel):
     """Runtime configuration. See `.env.example` for the variable names."""
 
     # --- H3 realizer -------------------------------------------------------
-    h3_provider: str = Field(default="minimax", description="minimax | sand | omni | mock")
+    h3_provider: str = Field(default="minimax", description="minimax | sand | omni | seedance | mock")
     h3_api_key: str = ""
     h3_base_url: str = "https://api.minimax.cn/v2"
     h3_model: str = "MiniMax-H3"
@@ -82,6 +82,16 @@ class Settings(BaseModel):
     sand_poll_interval: float = 10.0
     # Only sent when true; the endpoint rejects unknown create fields.
     sand_enhance_prompt: bool = False
+
+    # --- TokenHub Seedance 2.6 Flash ---------------------------------------
+    # TokenHub's Ark-compatible durable task API. The image/video model uses
+    # the same TokenHub account key as the LLM; a dedicated key can override.
+    seedance_api_key: str = ""
+    seedance_base_url: str = "https://ai-tokenhub.com/api/v3"
+    seedance_model: str = "doubao-seedance-2-6-flash-261215"
+    seedance_poll_interval: float = 10.0
+    seedance_generate_audio: bool = True
+    seedance_watermark: bool = False
 
     # --- Local vLLM-Omni H3 endpoint ----------------------------------------
     omni_base_url: str = "http://127.0.0.1:8003"
@@ -122,6 +132,8 @@ class Settings(BaseModel):
     # so project-local opencode.json, .opencode/agents and .opencode/skills load.
     agent_workdir: str = ""
     agent_timeout: float = 300.0
+    # Maximum agent/tool steps for one OpenCode turn.
+    agent_steps: int = 64
     # OpenCode private server for each call instead of the shared background service.
     agent_standalone: bool = True
     # Comma-separated skills installed into the runtime on director startup.
@@ -132,6 +144,13 @@ class Settings(BaseModel):
     # Optional label for the image-generation model advertised in the system
     # prompt. Empty means the vision-capable agent LLM is the image model.
     image_model: str = ""
+
+    # --- Seedream image generation (actor reference views) -----------------
+    # TokenHub serves Seedream under /api/v3; the key falls back to the LLM key.
+    image_base_url: str = "https://ai-tokenhub.com/api/v3"
+    image_api_key: str = ""
+    image_size: str = "2K"
+    auto_generate_references: bool = True
 
     # --- Storage / loop ----------------------------------------------------
     data_dir: str = "data"
@@ -181,6 +200,18 @@ class Settings(BaseModel):
             sand_model=_env("REALIZER_SAND_MODEL", default="magi-2"),
             sand_poll_interval=_env_float("REALIZER_SAND_POLL_INTERVAL", 10.0),
             sand_enhance_prompt=_env_bool("REALIZER_SAND_ENHANCE_PROMPT", False),
+            seedance_api_key=_env("REALIZER_SEEDANCE_API_KEY", "SEEDANCE_API_KEY"),
+            seedance_base_url=_env(
+                "REALIZER_SEEDANCE_BASE_URL",
+                default="https://ai-tokenhub.com/api/v3",
+            ),
+            seedance_model=_env(
+                "REALIZER_SEEDANCE_MODEL",
+                default="doubao-seedance-2-6-flash-261215",
+            ),
+            seedance_poll_interval=_env_float("REALIZER_SEEDANCE_POLL_INTERVAL", 10.0),
+            seedance_generate_audio=_env_bool("REALIZER_SEEDANCE_GENERATE_AUDIO", True),
+            seedance_watermark=_env_bool("REALIZER_SEEDANCE_WATERMARK", False),
             omni_base_url=_env("REALIZER_OMNI_BASE_URL", default="http://127.0.0.1:8003"),
             omni_steps=_env_int("REALIZER_OMNI_STEPS", 4),
             omni_flow_shift=_env_float("REALIZER_OMNI_FLOW_SHIFT", 6.0),
@@ -200,6 +231,7 @@ class Settings(BaseModel):
             agent_cli=_env("REALIZER_AGENT_CLI", default="opencode"),
             agent_workdir=_env("REALIZER_AGENT_WORKDIR"),
             agent_timeout=_env_float("REALIZER_AGENT_TIMEOUT", 300.0),
+            agent_steps=_env_int("REALIZER_AGENT_STEPS", 64),
             agent_standalone=_env_bool("REALIZER_AGENT_STANDALONE", True),
             agent_skills=_env(
                 "REALIZER_AGENT_SKILLS",
@@ -207,6 +239,12 @@ class Settings(BaseModel):
             ),
             agent_command=_env("REALIZER_AGENT_COMMAND"),
             image_model=_env("REALIZER_IMAGE_MODEL"),
+            image_base_url=_env(
+                "REALIZER_IMAGE_BASE_URL", default="https://ai-tokenhub.com/api/v3"
+            ),
+            image_api_key=_env("REALIZER_IMAGE_API_KEY"),
+            image_size=_env("REALIZER_IMAGE_SIZE", default="2K"),
+            auto_generate_references=_env_bool("REALIZER_AUTO_GENERATE_REFERENCES", True),
             data_dir=_env("REALIZER_DATA_DIR", default="data"),
             max_pending_shots=_env_int("REALIZER_MAX_PENDING_SHOTS", 1),
             budget_usd=_env_float("REALIZER_BUDGET_USD", 0.0),
