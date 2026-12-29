@@ -34,6 +34,7 @@ from fast_dit import (
     compute_h3_x0_pred,
     compute_plan_digest,
     fuse_minimax_h3_lora,
+    gather_vae_tiles,
     parse_attention_biases,
     parse_layer_controls,
     parse_prompt_schedule,
@@ -101,13 +102,9 @@ def parallel_vae_decode(local_vae: AutoencoderKLMiniMaxH3, latents: torch.Tensor
     cw0, cw1 = (w0 - iw0) * sw, (w1 - iw0) * sw
     crop = tile_out[:, :, :, ch0:ch1, cw0:cw1].contiguous()
 
-    gathered = [torch.empty_like(crop) for _ in range(world_size)] if rank == 0 else None
-    dist.gather(crop, gathered, dst=0)
-    if rank != 0:
-        return None
-    row0 = torch.cat(gathered[0:4], dim=-1)
-    row1 = torch.cat(gathered[4:8], dim=-1)
-    return torch.cat([row0, row1], dim=-2)
+    heights = [(b - a) * sh for a, b in zip(h_splits, h_splits[1:])]
+    widths = [(b - a) * sw for a, b in zip(w_splits, w_splits[1:])]
+    return gather_vae_tiles(crop, rank, heights, widths)
 
 
 class DistributedVAEProxy(torch.nn.Module):

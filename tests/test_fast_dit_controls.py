@@ -618,3 +618,31 @@ def test_phase5_spatial_region_keyframes_interpolate_across_video_time():
     assert float(out[0, 16].mean()) == pytest.approx(0.0)
     assert float(out[0, 19].mean()) == pytest.approx(1.0)
 
+
+
+@pytest.mark.parametrize("height,width", [(30, 54), (48, 84), (31, 53)])
+def test_distributed_vae_gathers_equal_sizes_without_losing_edges(monkeypatch, height, width):
+    from fast_dit import gather_vae_tiles
+
+    full = torch.arange(height * width).reshape(1, 1, 1, height, width)
+    heights = [height // 2, height - height // 2]
+    widths = [width * (i + 1) // 4 - width * i // 4 for i in range(4)]
+    tiles = [tile.contiguous() for row in full.split(heights, -2) for tile in row.split(widths, -1)]
+    received = {}
+
+    def gather(tile, output, dst):
+        assert dst == 0
+        assert tile.shape[-2:] == (max(heights), max(widths))
+        received[rank] = tile
+        if output is not None:
+            assert rank == 0
+            for idx, slot in enumerate(output):
+                slot.copy_(received[idx])
+
+    monkeypatch.setattr(torch.distributed, "gather", gather)
+    for rank in reversed(range(8)):
+        result = gather_vae_tiles(tiles[rank], rank, heights, widths)
+        if rank:
+            assert result is None
+        else:
+            torch.testing.assert_close(result, full)
