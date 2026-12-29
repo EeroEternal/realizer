@@ -138,6 +138,27 @@ def finish(video, source, dest, crop, output, start, audio):
     ffmpeg(*args, "-movflags", "+faststart", dest)
 
 
+def export_shot(video, source, target, crop, output, count, start, audio):
+    dest = video.with_name("final.mp4")
+    if probe(video)[:2] != (target, count):
+        raise ValueError("IC returned unexpected dimensions or frame count")
+    finish(
+        video,
+        source,
+        dest,
+        None if output == crop == target else crop,
+        output,
+        start,
+        audio,
+    )
+    final, n, _, track = probe(dest)
+    if final != output or n != count or (track is None) != (audio is None):
+        raise ValueError("IC export failed video or audio verification")
+    if track and abs(float(track["duration"]) - count / 24) > 1 / 24:
+        raise ValueError("IC export audio length differs from video")
+    return dest
+
+
 def refine(
     source,
     out,
@@ -148,6 +169,8 @@ def refine(
     seed=0,
     caption="",
     vae="standard",
+    vae_engine="auto",
+    save_latent=False,
 ):
     source, out, root, weights = (
         Path(p).resolve() for p in (source, out, root, weights)
@@ -156,6 +179,11 @@ def refine(
         raise FileExistsError(out)
     if out.suffix.lower() != ".mp4":
         raise ValueError("use an MP4 output")
+    latent = out.with_suffix(".latent.pt")
+    if save_latent and (latent.exists() or latent.is_symlink()):
+        raise FileExistsError(latent)
+    if vae_engine != "auto" and vae != "fast":
+        raise ValueError("--vae-engine requires --vae fast")
     ids = devices.split(",")
     if (
         len(ids) not in (1, 2, 4, 7, 8)
@@ -170,9 +198,7 @@ def refine(
     canvas, fitted, target, crop, output = framing(size, resolution)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-        draft, video, dest = (
-            Path(tmp) / name for name in ("draft.mkv", "ic.mp4", "final.mp4")
-        )
+        draft, video = (Path(tmp) / name for name in ("draft.mkv", "ic.mp4"))
         prepare(source, draft, canvas, fitted)
         if probe(draft)[:2] != (canvas, count):
             raise ValueError("draft dimensions or frame count changed")
@@ -186,6 +212,9 @@ def refine(
                 "--local-addr=127.0.0.1",
                 f"--nproc-per-node={len(ids)}",
             ]
+        if vae_engine == "ref-chunked":
+            cmd.append(str(Path(__file__).resolve().with_name("film_sol_worker.py")))
+            vae_engine = "ref"
         cmd += [
             str(root / "infer.py"),
             "--weights",
@@ -206,6 +235,10 @@ def refine(
             str(seed),
             f"--caption={caption}",
         ]
+        if save_latent:
+            cmd.append("--save-latent")
+        if vae == "fast":
+            cmd.extend(["--vae-engine", vae_engine])
         if resolution == "768p":
             cmd += ["--lq", str(canvas[1])]
         sp.run(
@@ -215,29 +248,25 @@ def refine(
             check=True,
             stdout=sys.stderr,
         )
-        if probe(video)[:2] != (target, count):
-            raise ValueError("IC returned unexpected dimensions or frame count")
-        finish(
-            video,
-            source,
-            dest,
-            None if output == crop == target else crop,
-            output,
-            start,
-            audio,
-        )
-        final, n, _, track = probe(dest)
-        if final != output or n != count or (track is None) != (audio is None):
-            raise ValueError("IC export failed video or audio verification")
-        if track and abs(float(track["duration"]) - count / 24) > 1 / 24:
-            raise ValueError("IC export audio length differs from video")
-        out.hardlink_to(dest)
+        dest = export_shot(video, source, target, crop, output, count, start, audio)
+        if save_latent:
+            saved = video.with_suffix(".latent.pt")
+            if not saved.is_file() or not saved.stat().st_size:
+                raise ValueError("IC did not export a latent")
+            latent.hardlink_to(saved)
+        try:
+            out.hardlink_to(dest)
+        except BaseException:
+            if save_latent:
+                latent.unlink()
+            raise
     return {
         "model": "Open-H3-Regenerate-2K-IC",
         "sampler": "up3",
         "frames": count,
         "size": output,
         "audio": audio is not None,
+        **({"latent": str(latent)} if save_latent else {}),
     }
 
 
@@ -249,6 +278,10 @@ def main():
     cli.add_argument("--devices", default="0")
     cli.add_argument("--resolution", choices=["768p", "2k"], default="2k")
     cli.add_argument("--vae", choices=["standard", "fast"], default="standard")
+    cli.add_argument(
+        "--vae-engine", choices=["auto", "ref", "ref-chunked", "fast"], default="auto"
+    )
+    cli.add_argument("--save-latent", action="store_true")
     cli.add_argument("--caption", default="")
     cli.add_argument("--seed", type=int, default=0)
     print(json.dumps(refine(**vars(cli.parse_args()))))

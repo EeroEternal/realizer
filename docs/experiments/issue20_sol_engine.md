@@ -72,3 +72,33 @@ python -m realizer.film_sol shot.mp4 \
 | IC 2K 画布 | 0.533 | 1.553 |
 
 每版先用 FFmpeg area 缩放到 640×384，使用相同 Blender 参考和连续初始化投影评估。门内运动评估覆盖 117 个帧间区间、406,693 个参考采样点。首轮仅上采样采用边缘复制，本轮采用黑边填充，且两档的草稿画布不同，不能把所有差异都归因于 IC。建筑偏差有小幅增加。第 13 帧侧脸仍软，2K 画布没有明显恢复远景五官。建议先以 768p 做镜头复核，再按交付需要选择高分辨率。不要将单个镜头的数值用作全片门槛。
+
+## 同一份 IC latent 的解码对照
+
+沿用上面的北平院门镜头和种子，在每种分辨率分别保存一次 up3 的最终归一化 BF16 latent。每个解码器各用一张 RTX 6000D，CUDA 能力为 12.0。固定版本的 FastVAE 在该卡自动选择 PyTorch 参考实现。本次显式选择 ref，未测试融合 CUDA 内核。需要上述 IC 权重仓库同一版本的 `infer/ref2va_ic/fast_vae/` 和 `vae_fast/fast_h3_vae_v2_24l.safetensors`，权重 SHA256 为 `b7527bf0dbac4b4ffc37e106478e5caabc96894f29cd1ebfe38cea0b44982eb0`。
+
+| 交付尺寸 | 解码器 | 解码秒数 | 峰值分配 GiB | 对标准版 RGB PSNR | 建筑误差 px | 光流误差 px/帧 |
+|---|---|---:|---:|---:|---:|---:|
+| 1280×768 | 标准 | 44.55 | 13.00 | — | 0.516 | 1.570 |
+| 1280×768 | 24 层 ref | 7.57 | 31.70 | 39.08 dB | 0.521 | 1.571 |
+| 1280×768 | 24 层 ref，分批 | 7.33 | 23.73 | 39.08 dB | 未测 | 未测 |
+| 2400×1440 | 标准 | 163.82 | 21.40 | — | 0.533 | 1.553 |
+| 2400×1440 | 24 层 ref，分批 | 22.80 | 66.77 | 41.55 dB | 0.535 | 1.554 |
+
+每行一次独立进程计时，包含输出转 CPU，排除加载权重、写片、裁边和音频处理。PSNR 使用写片前 124 帧完整画布的 RGB 均方误差。运动指标在裁边交付后按上节流程测量。768p 的两种 ref 结果相互比较为 62.38 dB，最大绝对差为 4/255。分批只切分前馈网络的时间维，每批两个 latent 时间位置，保留所有注意力窗口和全局令牌。快速版改变像素且占用更多显存，不能从此实验推断人脸清晰度或全流程加速比。默认仍使用标准解码。
+
+### 一次出片和独立复测
+
+```bash
+realizer-sol shot.mp4 --out preview.mp4 --save-latent \
+  --root "$SOL_IC_ROOT" --weights "$SOL_IC_WEIGHTS" \
+  --devices 0,1,2,3,4,5,6,7 --resolution 2k --seed 4181 \
+  --vae fast --vae-engine ref-chunked
+
+realizer-sol-decode shot.mp4 --latent preview.latent.pt --out comparison.mp4 \
+  --root "$SOL_IC_ROOT" --weights "$SOL_IC_WEIGHTS" --engine standard
+```
+
+一次出片的 ref-chunked 选项仅在独立 IC 工作进程里替换 FastVAE 类，不修改上游文件。加载后要求 768p 至少剩余 27 GiB、2K 至少剩余 72 GiB，显存不足时直接报错。普通 ref 和 auto 仍遵循上游的显存估计和标准解码回退逻辑，检查日志中的实际解码器。
+
+独立复测也可指定 `--engine ref --ff-chunk 2`。传入生成该 latent 的同一个原始镜头，供裁边、帧数和音轨恢复。上游文件未记录原始画幅、音轨或镜头标识，无法识别误配。此处复用的是 IC 去噪后的最终结果，草稿编码和 IC 去噪仍在首次运行时执行。
