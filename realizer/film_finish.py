@@ -103,7 +103,76 @@ class TemporalDetail:
         return detail
 
 
-def finish(source, out, weights, height=1080, strength=0.55, device="cuda"):
+class DetailTrack:
+    """One moving crop with its own temporal history, in source pixel coordinates."""
+
+    def __init__(self, keys, size, count, radius):
+        points = np.asarray(keys, dtype=np.float64)
+        if (
+            points.ndim != 2
+            or points.shape[1] != 3
+            or len(points) < 2
+            or not np.isfinite(points).all()
+            or np.any(np.diff(points[:, 0]) <= 0)
+            or np.any(points[:, 0] % 1)
+            or points[0, 0] < 0
+            or points[-1, 0] >= count
+            or np.any(points[:, 1:] < radius)
+            or np.any(points[:, 1:] > np.array(size) - radius)
+        ):
+            raise ValueError(
+                "expected increasing [frame, x, y] keys with the full crop inside the shot"
+            )
+        self.keys = points
+        self.radius = radius
+        y, x = np.mgrid[-radius:radius, -radius:radius]
+        t = np.clip((1 - np.hypot(x, y) / radius) / 0.4, 0, 1)
+        self.mask = (t * t * (3 - 2 * t)).astype(np.float32)[:, :, None]
+        self.temporal = TemporalDetail()
+
+    def region(self, index):
+        times = self.keys[:, 0]
+        if not times[0] <= index <= times[-1]:
+            return None
+        r = self.radius
+        x, y = (round(np.interp(index, times, axis)) for axis in self.keys[:, 1:].T)
+        return np.s_[y - r : y + r, x - r : x + r]
+
+    def apply(self, index, frame, output, model, strength, coverage):
+        region = self.region(index)
+        if region is None:
+            return
+        patch = frame[region]
+        base = patch.astype(np.float32)
+        clean = restore(patch, model, patch.shape[1::-1])
+        # Limit haloing and keep colour changes out of the sharpening pass.
+        luma = cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY)
+        band = luma - cv2.GaussianBlur(luma, (0, 0), 2.4)
+        correction = np.clip(clean - base + band[:, :, None] * 0.85, -16, 16)
+        residual = self.temporal.blend(base, correction)
+        fade = min(
+            1, (index - self.keys[0, 0] + 1) / 3, (self.keys[-1, 0] - index + 1) / 3
+        )
+        # Overlapping crops compete by feather weight, never double-sharpen.
+        weight = fade * self.mask
+        active = weight[:, :, 0] > coverage[region]
+        result = base + strength * weight * residual
+        output[region][active] = np.clip(result[active].round(), 0, 255).astype(
+            np.uint8
+        )
+        np.maximum(coverage[region], weight[:, :, 0], out=coverage[region])
+
+
+def finish(
+    source,
+    out,
+    weights,
+    height=1080,
+    strength=0.55,
+    device="cuda",
+    tracks=None,
+    radius=112,
+):
     if out.exists():
         raise FileExistsError(out)
     if not 0 <= strength <= 1 or height not in (1080, 1440):
@@ -123,6 +192,12 @@ def finish(source, out, weights, height=1080, strength=0.55, device="cuda"):
     temporal = TemporalDetail()
     out.parent.mkdir(exist_ok=True, parents=True)
     try:
+        if tracks is not None:
+            if not tracks or radius < 16 or size != (int(cap.get(3)), int(cap.get(4))):
+                raise ValueError(
+                    "tracked finish needs tracks, radius >=16 and native resolution"
+                )
+            regions = [DetailTrack(keys, size, count, radius) for keys in tracks]
         with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
             dest = Path(tmp) / "result.mp4"
             args = [
@@ -164,10 +239,19 @@ def finish(source, out, weights, height=1080, strength=0.55, device="cuda"):
             ]
             with sp.Popen(args, stdin=sp.PIPE) as proc:
                 try:
-                    for _ in range(count):
+                    for index in range(count):
                         ok, frame = cap.read()
                         if not ok:
                             raise ValueError("truncated source")
+                        if tracks is not None:
+                            result = frame.copy()
+                            coverage = np.zeros(frame.shape[:2], np.float32)
+                            for track in regions:
+                                track.apply(
+                                    index, frame, result, model, strength, coverage
+                                )
+                            proc.stdin.write(result.tobytes())
+                            continue
                         base = cv2.resize(
                             frame, size, interpolation=cv2.INTER_LANCZOS4
                         ).astype(np.float32)
@@ -201,7 +285,9 @@ def finish(source, out, weights, height=1080, strength=0.55, device="cuda"):
         "height": height,
         "frames": count,
         "fps": fps,
-        "cuts": temporal.cuts,
+        "cuts": temporal.cuts
+        if tracks is None
+        else sum(t.temporal.cuts for t in regions),
         "strength": strength,
         "model": "realesr-general-x4v3",
     }
@@ -215,7 +301,18 @@ def main():
     cli.add_argument("--height", type=int, choices=[1080, 1440], default=1080)
     cli.add_argument("--strength", type=float, default=0.55)
     cli.add_argument("--device", default="cuda")
-    print(json.dumps(finish(**vars(cli.parse_args()))))
+    cli.add_argument(
+        "--tracks",
+        type=Path,
+        help="JSON array of [[frame,x,y], ...] tracks at native resolution",
+    )
+    cli.add_argument("--radius", type=int, default=112)
+    args = cli.parse_args()
+    if args.tracks is not None:
+        args.tracks = json.loads(args.tracks.read_text())
+        if not isinstance(args.tracks, list):
+            cli.error("expected a JSON array of tracks")
+    print(json.dumps(finish(**vars(args))))
 
 
 if __name__ == "__main__":
