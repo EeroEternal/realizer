@@ -76,6 +76,31 @@ def extract_last_frame(video: str | Path, out: str | Path) -> Path:
     return out
 
 
+def extract_frame_at(video: str | Path, out: str | Path, at: float) -> Path:
+    """Write a full-resolution frame at ``at`` seconds."""
+    video = Path(video)
+    out = Path(out)
+    if not video.exists():
+        raise MediaError(f"video not found: {video}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _run(
+        [
+            "-ss",
+            f"{max(0.0, float(at)):.3f}",
+            "-i",
+            str(video),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(out),
+        ]
+    )
+    if not out.exists() or out.stat().st_size == 0:
+        raise MediaError(f"no frame extracted from {video} at {at}")
+    return out
+
+
 def extract_first_frame(video: str | Path, out: str | Path) -> Path:
     """Write the first frame of `video` to `out` as JPEG."""
     video = Path(video)

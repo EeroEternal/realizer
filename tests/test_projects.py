@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from realizer.workflow import KeyframeSet
+
 from realizer.projects import (
     NewShot,
     Project,
@@ -914,3 +916,294 @@ def test_redact_absolute_paths_removes_unc_and_unquoted_whitespace_paths():
     assert "unquoted secret.jpg" not in redacted
     assert "retry later" in redacted
     assert redacted.count("<path>") == 3
+
+
+def test_apply_keyframe_prompt_edit_preserves_keyframe_media():
+    project = Project.model_validate(_project_payload())
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_last",
+        first_frame="shots/shot_1/first.png",
+        last_frame="shots/shot_1/last.png",
+        first_source="generated",
+        last_source="generated",
+        first_prompt="Old first prompt",
+        last_prompt="Old last prompt",
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_1": {
+                    "keyframes": {"first_prompt": "New first prompt"}
+                }
+            }
+        ),
+    )
+
+    assert result.shots[0].keyframes is not None
+    assert result.shots[0].keyframes.first_prompt == "New first prompt"
+    assert result.shots[0].keyframes.last_prompt == "Old last prompt"
+    assert result.shots[0].keyframes.first_frame == "shots/shot_1/first.png"
+    assert result.shots[0].keyframes.last_frame == "shots/shot_1/last.png"
+    assert diff_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_1": {
+                    "keyframes": {"first_prompt": "New first prompt"}
+                }
+            }
+        ),
+    ) == [
+        {
+            "path": "shots.shot_1.keyframes.first_prompt",
+            "before": "Old first prompt",
+            "after": "New first prompt",
+        }
+    ]
+
+
+def test_apply_keyframe_prompt_edit_rejects_missing_or_reused_keyframes():
+    project = Project.model_validate(_project_payload())
+    with pytest.raises(ProjectValidationError, match="no keyframes"):
+        apply_changes(
+            project,
+            ProjectChanges(
+                shots={"shot_1": {"keyframes": {"first_prompt": "New"}}}
+            ),
+        )
+
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="previous.png",
+        last_frame=None,
+        first_source="previous",
+        last_source="none",
+        first_prompt=None,
+        last_prompt=None,
+    )
+    with pytest.raises(ProjectValidationError, match="reused"):
+        apply_changes(
+            project,
+            ProjectChanges(
+                shots={"shot_1": {"keyframes": {"first_prompt": "New"}}}
+            ),
+        )
+    with pytest.raises(ProjectValidationError, match="no last keyframe"):
+        apply_changes(
+            project,
+            ProjectChanges(
+                shots={"shot_1": {"keyframes": {"last_prompt": "New"}}}
+            ),
+        )
+
+
+def test_apply_keyframe_prompt_edit_ignores_null_unchanged_fields():
+    project = Project.model_validate(_project_payload())
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_last",
+        first_frame="shots/shot_1/first.png",
+        last_frame="shots/shot_1/last.png",
+        first_source="generated",
+        last_source="generated",
+        first_prompt="Old first prompt",
+        last_prompt="Old last prompt",
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_1": {
+                    "keyframes": {
+                        "first_prompt": "New first prompt",
+                        "last_prompt": None,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert result.shots[0].keyframes.first_prompt == "New first prompt"
+    assert result.shots[0].keyframes.last_prompt == "Old last prompt"
+
+
+def test_apply_keyframe_prompt_edit_ignores_blank_unchanged_fields():
+    project = Project.model_validate(_project_payload())
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_1/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="Old first prompt",
+        last_prompt=None,
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_1": {
+                    "keyframes": {
+                        "first_prompt": "New first prompt",
+                        "last_prompt": "",
+                    }
+                }
+            }
+        ),
+    )
+
+    assert result.shots[0].keyframes.first_prompt == "New first prompt"
+    assert result.shots[0].keyframes.last_prompt is None
+
+
+def test_apply_keyframe_reference_edit_accepts_scene_shot_reference():
+    project = Project.model_validate(_project_payload())
+    project.shots[1].scene_reference_shots = ["shot_1"]
+    project.shots[1].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_2/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="First prompt",
+        last_prompt=None,
+        reference_image_ids=["scene:0:wide"],
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_2": {
+                    "keyframes": {
+                        "reference_image_ids": ["shot:shot_1:first"]
+                    }
+                }
+            }
+        ),
+    )
+
+    assert result.shots[1].keyframes.reference_image_ids == ["shot:shot_1:first"]
+
+
+def test_apply_keyframe_reference_edit_rejects_unknown_ids():
+    project = Project.model_validate(_project_payload())
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_1/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="First prompt",
+        last_prompt=None,
+        reference_image_ids=[],
+    )
+    with pytest.raises(ProjectValidationError, match="unknown"):
+        apply_changes(
+            project,
+            ProjectChanges(
+                shots={
+                    "shot_1": {
+                        "keyframes": {
+                            "reference_image_ids": ["shot:missing:first"]
+                        }
+                    }
+                }
+            ),
+        )
+
+
+def test_apply_keyframe_reference_edit_accepts_an_earlier_shot_last_frame():
+    project = Project.model_validate(_project_payload())
+    project.shots[1].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_2/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="First prompt",
+        last_prompt=None,
+        reference_image_ids=[],
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_2": {
+                    "keyframes": {"reference_image_ids": ["shot:shot_1:last"]}
+                }
+            }
+        ),
+    )
+    assert result.shots[1].keyframes.reference_image_ids == ["shot:shot_1:last"]
+
+
+def test_scene_reference_change_preserves_explicit_keyframe_reference_edit():
+    project = Project.model_validate(_project_payload())
+    project.shots[1].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_2/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="First prompt",
+        last_prompt=None,
+        reference_image_ids=["scene:0:wide"],
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_2": {
+                    "scene_reference_shots": ["shot_1"],
+                    "keyframes": {
+                        "reference_image_ids": ["shot:shot_1:last"]
+                    },
+                }
+            }
+        ),
+    )
+
+    assert result.shots[1].keyframes is not None
+    assert result.shots[1].keyframes.reference_image_ids == ["shot:shot_1:last"]
+    assert result.shots[1].scene_reference_shots == ["shot_1"]
+
+
+def test_explicit_keyframe_edit_survives_design_and_scene_reference_changes():
+    project = Project.model_validate(_project_payload())
+    project.shots[1].keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_2/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="Old prompt",
+        last_prompt=None,
+        reference_image_ids=["scene:0:wide"],
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(
+            shots={
+                "shot_2": {
+                    "shot_design": "New design",
+                    "prompt_brief": "New brief",
+                    "scene_reference_shots": ["shot_1"],
+                    "keyframes": {
+                        "first_prompt": "New prompt",
+                        "reference_image_ids": ["shot:shot_1:last"],
+                    },
+                }
+            }
+        ),
+    )
+
+    assert result.shots[1].keyframes is not None
+    assert result.shots[1].keyframes.first_prompt == "New prompt"
+    assert result.shots[1].keyframes.reference_image_ids == ["shot:shot_1:last"]

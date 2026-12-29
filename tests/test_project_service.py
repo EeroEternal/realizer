@@ -4,14 +4,25 @@ import asyncio
 import json
 import logging
 import threading
+from io import BytesIO
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 import realizer.project_service as project_service_module
 from realizer import taskboard
 from realizer.agent import AgentDirector
 from realizer.config import Settings
+from realizer.film_references import (
+    CharacterReferencePlan,
+    ImageReview,
+    KeyframePlan,
+    ReferenceAsset,
+    ReferenceImageSpec,
+    ReferencePlan,
+    SceneReferencePlan,
+)
 from realizer.h3 import TaskInfo
 from realizer.project_service import ProjectService
 from realizer.project_store import ProjectStore
@@ -23,10 +34,16 @@ from realizer.projects import (
     ProjectJob,
     ProjectMaster,
     ProjectNotFound,
+    ProjectScene,
+    ProjectScenePlan,
+    ProjectShot,
     ProjectValidationError,
+    ShotPromptPlan,
 )
 from realizer.scene import PlanCharacter, PlanScene, PlanShot, ScriptPlan, ShotReview
+from realizer.workflow import KeyframeSet
 from realizer.studio import ShotQualityReport
+from realizer.workflow.engine import WorkflowEngine
 from realizer.world import DirectorDecision, ShotPlan
 
 
@@ -81,7 +98,7 @@ class FakeDirector:
             raise self.review_error
         return self.review
 
-    async def edit_project(self, project, message, history):
+    async def edit_project(self, project, message, history, **kwargs):
         self.edit_calls.append((project, message, history))
         if self.edit_error is not None:
             raise self.edit_error
@@ -320,6 +337,39 @@ def write_selected_frame(
     return frame
 
 
+def write_reference_view(
+    service: ProjectService,
+    project_id: str,
+    actor: str,
+    view_id: str,
+    *,
+    stale: bool = False,
+) -> Path:
+    """Give an actor view a current image so H3 generation can consume it."""
+    project = service.get_project(project_id)
+    views = project.references.actor_views.get(actor)
+    assert views, f"{actor} has no reference gallery"
+    view = next((item for item in views if item.id == view_id), None)
+    assert view is not None, f"{actor} has no {view_id} view"
+    relative = view.image or f"references/{actor}-{view_id}.png"
+    view.image = relative
+    view.source = "imported"
+    view.stale = stale
+    view.error = None
+    path = service.store.media_path(project_id, relative)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(f"{actor} {view_id} reference".encode())
+    service.store.save(project)
+    return path
+
+
+def add_front_reference(
+    service: ProjectService, project_id: str, actor: str = "wang"
+) -> Path:
+    """Create a current front reference for reference-routed shots."""
+    return write_reference_view(service, project_id, actor, "front")
+
+
 @pytest.fixture
 def fake_last_frame(monkeypatch):
     def extract(clip, out):
@@ -477,6 +527,10 @@ def test_plan_scene_flattens_script_plan_and_uses_runner_constraints(tmp_path):
     assert result.scene_plan.title == "Planned film"
     assert result.scene_plan.logline == "A logline"
     assert [character.id for character in result.scene_plan.characters] == ["wang"]
+    views = result.references.actor_views["wang"]
+    assert [view.id for view in views] == ["front", "side", "back", "closeup"]
+    assert "Wang" in views[0].prompt
+    assert "short hair" in views[0].prompt
     assert len(result.scene_plan.scenes) == 1
     scene = result.scene_plan.scenes[0]
     assert scene.model_dump() == {
@@ -955,6 +1009,7 @@ def test_generate_refuses_symlinked_shot_output_directory(tmp_path):
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
         directory = store.project_dir(project.id)
         (directory / "shots").mkdir()
         outside = tmp_path / "outside-media"
@@ -981,6 +1036,7 @@ def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         planned = await service.plan_shot(project.id, "shot_1")
+        front = add_front_reference(service, project.id)
         expected_revision = planned.shots[0].state_revision
 
         result = await service.generate(project.id, "shot_1", seed=4242)
@@ -1002,12 +1058,18 @@ def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path
         assert attempt.review == director.review.model_dump(mode="json")
         assert attempt.accepted is False
         assert attempt.error is None
+        assert attempt.generation_mode == "ref2va"
+        assert attempt.reference_images == ["references/wang-front.png"]
         assert len(h3.plans) == 1
         assert h3.seeds == [4242]
         assert h3.wait_calls == 1
-        assert h3.plans[0].mode == "t2v"
+        assert h3.plans[0].mode == "r2v"
         assert h3.plans[0].first_frame is None
         assert h3.plans[0].hard_cut is True
+        assert h3.plans[0].reference_images == [str(front)]
+        assert h3.plans[0].prompt.endswith(
+            "Reference images: 1 = wang (front)"
+        )
         assert len(director.review_calls) == 1
         review_call = director.review_calls[0]
         assert review_call["attempt"] == 1
@@ -1016,6 +1078,76 @@ def test_generate_appends_reviewed_attempt_without_auto_accept_or_retry(tmp_path
         assert service.get_project(project.id).model_dump() == result.model_dump()
 
     asyncio.run(scenario())
+
+
+def test_review_shot_receives_character_reference_paths(tmp_path):
+    async def scenario():
+        service, _, director, _ = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        front = write_reference_view(service, project.id, "wang", "front")
+        side = write_reference_view(service, project.id, "wang", "side")
+        await service.plan_shot(project.id, "shot_1")
+
+        await service.generate(project.id, "shot_1")
+
+        assert len(director.review_calls) == 1
+        assert director.review_calls[0]["reference_images"] == [front, side]
+
+    asyncio.run(scenario())
+
+
+def test_agent_review_payload_includes_reference_image_paths(tmp_path):
+    class ReviewRuntime:
+        name = "review-test"
+
+        def __init__(self):
+            self.prompts = []
+
+        def install(self, skill_names):
+            self.skill_names = list(skill_names)
+
+        async def run(self, prompt, *, files=(), timeout=300.0):
+            assert files == ()
+            self.prompts.append(prompt)
+            return json.dumps(
+                {
+                    "accepted": True,
+                    "score": 88,
+                    "issues": [],
+                    "needs_prompt_revision": False,
+                    "prompt_feedback": None,
+                }
+            )
+
+    clip = tmp_path / "clip.mp4"
+    front = tmp_path / "front.png"
+    side = tmp_path / "side.png"
+    for path in (clip, front, side):
+        path.write_bytes(path.name.encode())
+    runtime = ReviewRuntime()
+    director = AgentDirector(
+        Settings(h3_provider="mock", data_dir=str(tmp_path / "data")),
+        runtime=runtime,
+    )
+
+    review = asyncio.run(
+        director.review_shot(
+            video_path=clip,
+            shot_context={"shot_id": "shot_1"},
+            plan_prompt="prompt",
+            storyboard_prompt="storyboard",
+            technical={"passed": True},
+            reference_images=[front, side],
+        )
+    )
+
+    assert review.accepted is True
+    payload = json.loads(runtime.prompts[0].split("\n\n", 1)[1])
+    assert payload["reference_image_paths"] == [
+        str(front.resolve()),
+        str(side.resolve()),
+    ]
 
 
 def test_remove_then_readd_shot_never_overwrites_retained_attempt(tmp_path):
@@ -1082,14 +1214,18 @@ def test_generate_uses_exact_recorded_source_frame_for_i2v(tmp_path):
         assert recorded_plan.effective_continuity == "continue_previous"
         assert recorded_plan.first_frame_source == "shot_1"
         assert recorded_plan.first_frame_attempt == 2
+        add_front_reference(service, project.id)
 
         result = await service.generate(project.id, "shot_2")
 
         assert result.shots[1].status == "reviewed"
+        assert result.shots[1].attempts[0].generation_mode == "fl2va"
+        assert result.shots[1].attempts[0].reference_images == []
         assert len(h3.plans) == 1
         assert h3.plans[0].mode == "i2v"
         assert h3.plans[0].hard_cut is False
         assert h3.plans[0].first_frame == str(expected_frame)
+        assert h3.plans[0].reference_images == []
         assert len(inspections) == 1
         assert inspections[0][1]["anchor_first_frame"] == str(expected_frame)
         assert len(director.review_calls) == 1
@@ -1097,6 +1233,297 @@ def test_generate_uses_exact_recorded_source_frame_for_i2v(tmp_path):
         assert review_call["first_frame"] == expected_frame
         assert review_call["shot_context"]["continuity"] == "continue_previous"
         assert review_call["shot_context"]["from_shot"] is None
+
+    asyncio.run(scenario())
+
+
+def test_shot_generation_uses_ref2va_for_character_hard_cut(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        front = write_reference_view(service, project.id, "wang", "front")
+        side = write_reference_view(service, project.id, "wang", "side")
+
+        planned = await service.plan_shot(project.id, "shot_1")
+        # The planner's mode stays advisory; H3 routing is computed at generate time.
+        assert planned.shots[0].plan.mode == "t2v"
+
+        result = await service.generate(project.id, "shot_1", seed=4242)
+
+        assert len(h3.plans) == 1
+        plan = h3.plans[0]
+        assert plan.mode == "r2v"
+        assert plan.first_frame is None
+        assert plan.reference_images == [str(front), str(side)]
+        assert plan.prompt.endswith("Reference images: 1-2 = wang (front, side)")
+        assert result.shots[0].plan.prompt == planned.shots[0].plan.prompt
+        attempt = result.shots[0].attempts[0]
+        assert attempt.generation_mode == "ref2va"
+        assert attempt.reference_images == [
+            "references/wang-front.png",
+            "references/wang-side.png",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_shot_generation_keeps_fl2va_for_continue_previous(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        expected_frame = write_selected_frame(store, planned, "shot_1")
+        service.store.save(planned)
+        add_front_reference(service, project.id)
+
+        await service.plan_shot(project.id, "shot_2")
+        result = await service.generate(project.id, "shot_2")
+
+        plan = h3.plans[0]
+        assert plan.mode == "i2v"
+        assert plan.first_frame == str(expected_frame)
+        assert plan.reference_images == []
+        attempt = result.shots[1].attempts[0]
+        assert attempt.generation_mode == "fl2va"
+        assert attempt.reference_images == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("shot_id", "continuity"),
+    [("shot_2", "continue_previous"), ("shot_3", "from_shot")],
+)
+@pytest.mark.parametrize(
+    "with_characters", [False, True], ids=["without-characters", "with-characters"]
+)
+def test_source_less_continuity_plan_requires_replan_before_reference_routing(
+    tmp_path, shot_id, continuity, with_characters
+):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_selected_frame(store, planned, "shot_1")
+        store.save(planned)
+        if with_characters:
+            add_front_reference(service, project.id)
+        else:
+            current = service.get_project(project.id)
+            shot = next(item for item in current.shots if item.id == shot_id)
+            shot.characters = []
+            store.save(current)
+
+        await service.plan_shot(project.id, shot_id)
+        planned = service.get_project(project.id)
+        shot = next(item for item in planned.shots if item.id == shot_id)
+        shot.plan.effective_continuity = continuity
+        shot.plan.mode = "i2v"
+        shot.plan.hard_cut = False
+        shot.plan.first_frame_source = None
+        shot.plan.first_frame_attempt = None
+        store.save(planned)
+
+        with pytest.raises(ProjectConflict, match="inconsistent continuity; re-plan"):
+            await service.generate(project.id, shot_id)
+
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_explicit_reference_first_frame_keeps_fl2va(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        add_front_reference(service, project.id)
+        explicit = write_reference_view(service, project.id, "wang", "side")
+
+        loaded = service.get_project(project.id)
+        loaded.shots[0].reference_first_frame = "references/wang-side.png"
+        service.store.save(loaded)
+        await service.plan_shot(project.id, "shot_1")
+
+        result = await service.generate(project.id, "shot_1")
+
+        plan = h3.plans[0]
+        assert plan.mode == "i2v"
+        assert plan.first_frame == str(explicit)
+        assert plan.reference_images == []
+        attempt = result.shots[0].attempts[0]
+        assert attempt.generation_mode == "fl2va"
+        assert attempt.reference_images == []
+
+    asyncio.run(scenario())
+
+
+def test_stale_reference_first_frame_is_rejected(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        add_front_reference(service, project.id)
+        stale_side = write_reference_view(
+            service, project.id, "wang", "side", stale=True
+        )
+        loaded = service.get_project(project.id)
+        loaded.shots[0].reference_first_frame = "references/wang-side.png"
+        service.store.save(loaded)
+        await service.plan_shot(project.id, "shot_1")
+        assert stale_side.is_file()
+
+        with pytest.raises(ProjectValidationError, match="stale.*wang.*side"):
+            await service.generate(project.id, "shot_1")
+        with pytest.raises(ProjectValidationError, match="stale.*wang.*side"):
+            service.start_generate(project.id, "shot_1")
+
+        assert h3.plans == []
+        assert service.get_project(project.id).active_job is None
+
+    asyncio.run(scenario())
+
+
+def test_shot_generation_uses_t2va_without_characters_and_first_frame(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        current = service.get_project(project.id)
+        service.apply_changes(
+            project.id,
+            {"shots": {"shot_1": {"characters": []}}},
+            current.revision,
+        )
+
+        await service.plan_shot(project.id, "shot_1")
+        result = await service.generate(project.id, "shot_1")
+
+        plan = h3.plans[0]
+        assert plan.mode == "t2v"
+        assert plan.first_frame is None
+        assert plan.reference_images == []
+        attempt = result.shots[0].attempts[0]
+        assert attempt.generation_mode == "t2va"
+        assert attempt.reference_images == []
+
+    asyncio.run(scenario())
+
+
+def test_fl2va_does_not_require_front_reference(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        expected_frame = write_selected_frame(store, planned, "shot_1")
+        service.store.save(planned)
+
+        # No actor reference views are present; shot_2 is a continuation
+        # with an accepted predecessor frame, so generation is fl2va.
+        await service.plan_shot(project.id, "shot_2")
+        result = await service.generate(project.id, "shot_2")
+        plan = h3.plans[0]
+        assert plan.mode == "i2v"
+        assert plan.first_frame == str(expected_frame)
+        assert result.shots[1].attempts[0].generation_mode == "fl2va"
+
+    asyncio.run(scenario())
+
+
+def test_missing_front_reference_blocks_generation(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+
+        with pytest.raises(ProjectValidationError, match="front reference.*wang"):
+            await service.generate(project.id, "shot_1")
+        with pytest.raises(ProjectValidationError, match="front reference.*wang"):
+            service.start_generate(project.id, "shot_1")
+        assert h3.plans == []
+        assert service.get_project(project.id).active_job is None
+
+        write_reference_view(service, project.id, "wang", "front", stale=True)
+        with pytest.raises(ProjectValidationError, match="stale"):
+            await service.generate(project.id, "shot_1")
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_stale_views_are_not_sent_to_h3(tmp_path):
+    async def scenario():
+        service, _, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        front = write_reference_view(service, project.id, "wang", "front")
+        write_reference_view(service, project.id, "wang", "side", stale=True)
+        back = write_reference_view(service, project.id, "wang", "back")
+        closeup = write_reference_view(service, project.id, "wang", "closeup")
+
+        await service.plan_shot(project.id, "shot_1")
+        result = await service.generate(project.id, "shot_1")
+
+        plan = h3.plans[0]
+        assert plan.reference_images == [str(front), str(back), str(closeup)]
+        assert plan.prompt.endswith(
+            "Reference images: 1-3 = wang (front, back, closeup)"
+        )
+        attempt = result.shots[0].attempts[0]
+        assert attempt.generation_mode == "ref2va"
+        assert attempt.reference_images == [
+            "references/wang-front.png",
+            "references/wang-back.png",
+            "references/wang-closeup.png",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_more_than_12_references_is_rejected(tmp_path):
+    async def scenario():
+        characters = [
+            PlanCharacter(id=f"actor_{index}") for index in range(4)
+        ]
+        director = FakeDirector()
+        director.plan = ScriptPlan(
+            title="Many references",
+            characters=characters,
+            scenes=[
+                PlanScene(
+                    heading="ROOM - NIGHT",
+                    shots=[
+                        PlanShot(
+                            id="shot_1",
+                            beat="Four characters together",
+                            characters=[character.id for character in characters],
+                            duration=6,
+                            continuity="hard_cut",
+                        )
+                    ],
+                )
+            ],
+        )
+        service, _, _, h3 = make_generation_service(tmp_path, director=director)
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        for character in characters:
+            for view_id in ("front", "side", "back", "closeup"):
+                write_reference_view(
+                    service, project.id, character.id, view_id
+                )
+        await service.plan_shot(project.id, "shot_1")
+
+        with pytest.raises(ProjectValidationError, match="12"):
+            await service.generate(project.id, "shot_1")
+        assert h3.plans == []
 
     asyncio.run(scenario())
 
@@ -1148,6 +1575,7 @@ def test_generate_job_with_invalid_recorded_source_requires_replan(
         else:
             selected_last.unlink()
         service.store.save(planned)
+        add_front_reference(service, project.id)
 
         started = service.start_generate(project.id, "shot_2")
         finished = await service.wait_for_job(project.id, timeout=1)
@@ -1171,6 +1599,7 @@ def test_generate_h3_failure_fails_job_without_retry(tmp_path):
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         service.start_generate(project.id, "shot_1")
         finished = await service.wait_for_job(project.id, timeout=1)
@@ -1194,6 +1623,7 @@ def test_generate_review_failure_retains_saved_media_and_technical(tmp_path):
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         planned = await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         service.start_generate(project.id, "shot_1")
         finished = await service.wait_for_job(project.id, timeout=1)
@@ -1230,6 +1660,7 @@ def test_start_generate_enforces_one_active_job_per_project(tmp_path):
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         started = service.start_generate(project.id, "shot_1")
         await asyncio.wait_for(h3.wait_started.wait(), timeout=1)
@@ -1266,6 +1697,8 @@ def test_generate_h3_is_serialized_globally(tmp_path):
         await service1.plan_shot(project1.id, "shot_1")
         await service2.plan_scene(project2.id)
         await service2.plan_shot(project2.id, "shot_1")
+        add_front_reference(service1, project1.id)
+        add_front_reference(service2, project2.id)
 
         service1.start_generate(project1.id, "shot_1")
         await asyncio.wait_for(h3.wait_started.wait(), timeout=1)
@@ -1710,6 +2143,7 @@ def test_direct_generate_review_failure_bumps_revision_and_retains_attempt(tmp_p
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         planned = await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         with pytest.raises(RuntimeError, match="review offline"):
             await service.generate(project.id, "shot_1")
@@ -1738,6 +2172,7 @@ def test_direct_generate_redacts_absolute_paths_in_attempt_error(tmp_path):
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         with pytest.raises(RuntimeError, match="review failed"):
             await service.generate(project.id, "shot_1")
@@ -2443,6 +2878,7 @@ def test_generate_cancellation_removes_partial_download_and_marks_failed(tmp_pat
         project = service.create_project("Film", "Screenplay")
         await service.plan_scene(project.id)
         await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
 
         with pytest.raises(asyncio.CancelledError):
             await service.generate(project.id, "shot_1")
@@ -2530,33 +2966,11 @@ def test_chat_returns_preview_without_applying_and_uses_sanitized_snapshot(tmp_p
         snapshot, message, history = director.edit_calls[0]
         assert message == "Rename it and widen the first shot"
         assert history == []
-        assert set(snapshot) == {"title", "script", "scene_plan", "shots"}
+        assert set(snapshot) == {"id", "title", "revision", "path"}
+        assert snapshot["id"] == project.id
         assert snapshot["title"] == "Film"
-        assert snapshot["script"] == "Screenplay"
-        assert snapshot["scene_plan"]["characters"][0]["id"] == "wang"
-        shot_snapshot = snapshot["shots"][0]
-        assert shot_snapshot["id"] == "shot_1"
-        assert shot_snapshot["shot_design"] == "close-up"
-        assert shot_snapshot["plan"] == {
-            "prompt": "prompt: read the letter",
-            "mode": "t2v",
-            "duration": 6,
-            "ratio": "16:9",
-            "resolution": "768P",
-            "hard_cut": True,
-            "rationale": "fake rationale",
-        }
-        for forbidden in (
-            "attempts",
-            "selected_attempt",
-            "status",
-            "state_revision",
-            "plan_stale",
-            "stale",
-            "continuity_warning",
-        ):
-            assert forbidden not in shot_snapshot
-        assert "attempt-01.mp4" not in json.dumps(snapshot)
+        assert snapshot["path"].endswith("/project.json")
+        assert snapshot["revision"] == before["revision"]
 
         saved = store.load(project.id)
         assert saved.revision == before["revision"]
@@ -2840,3 +3254,1740 @@ def test_chat_sends_only_twenty_most_recent_messages(tmp_path):
         assert store.load(project.id).revision == 0
 
     asyncio.run(scenario())
+
+
+def test_studio_generate_uses_performance_in_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def scenario():
+        service, _, director, _ = make_generation_service(tmp_path)
+        service.performance = True
+        model = tmp_path / "face.task"
+        model.write_text("model", encoding="utf-8")
+        service.performance_model = model
+        seen = []
+
+        def fake_analyze(video, face_model):
+            seen.append((Path(video), Path(face_model)))
+            return {
+                "status": "ok",
+                "samples": [],
+                "motion": {},
+                "lip_timing": {"status": "no_dialogue"},
+            }
+
+        monkeypatch.setattr(
+            project_service_module, "analyze_performance", fake_analyze
+        )
+        project = service.create_project("Film", "Screenplay")
+        await service.plan_scene(project.id)
+        await service.plan_shot(project.id, "shot_1")
+        add_front_reference(service, project.id)
+        result = await service.generate(project.id, "shot_1")
+        attempt = result.shots[0].attempts[0]
+        assert attempt.performance["status"] == "ok"
+        assert len(seen) == 1
+        assert director.review_calls[-1]["shot_context"]["performance"]["status"] == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_scene_reference_shot_routes_characterless_hard_cut_to_ref2va(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Film", "Screenplay")
+        planned = await service.plan_scene(project.id)
+        accept_shot(planned, "shot_1")
+        write_attempt_media(store, planned, planned.shots[0].attempts[0])
+        source_frame = write_selected_frame(store, planned, "shot_1")
+        service.store.save(planned)
+
+        current = service.get_project(project.id)
+        service.apply_changes(
+            project.id,
+            {
+                "shots": {
+                    "shot_2": {
+                        "characters": [],
+                        "continuity": "hard_cut",
+                        "from_shot": None,
+                        "scene_reference_shots": ["shot_1"],
+                    }
+                }
+            },
+            current.revision,
+        )
+        await service.plan_shot(project.id, "shot_2")
+        current = service.get_project(project.id)
+        shot = next(item for item in current.shots if item.id == "shot_2")
+        shot.plan.mode = "r2v"
+        service.store.save(current)
+        result = await service.generate(project.id, "shot_2")
+
+        plan = h3.plans[0]
+        assert plan.mode == "r2v"
+        assert plan.reference_images == [str(source_frame)]
+        assert plan.prompt.endswith("Reference images: 1 = shot_1 (scene reference)")
+        attempt = result.shots[1].attempts[0]
+        assert attempt.generation_mode == "ref2va"
+        assert attempt.reference_images == [
+            str(source_frame.relative_to(store.project_dir(project.id)))
+        ]
+
+    asyncio.run(scenario())
+
+
+class WorkflowDirector(FakeDirector):
+    """Agent boundary with the reference/keyframe operations used by Studio."""
+
+    def __init__(self):
+        super().__init__()
+        self.reference_calls = 0
+        self.keyframe_calls: list[dict] = []
+        self.image_review_calls: list[dict] = []
+        self.rejected_image_kinds: set[str] = set()
+
+    async def plan_references(self, plan):
+        self.reference_calls += 1
+        return ReferencePlan(
+            characters=[
+                CharacterReferencePlan(
+                    character_id="wang",
+                    views=[
+                        ReferenceImageSpec(id="front", prompt="Wang front"),
+                        ReferenceImageSpec(
+                            id="side",
+                            prompt="Wang side",
+                            reference_ids=["character:wang:front"],
+                        ),
+                    ],
+                )
+            ],
+            scenes=[
+                SceneReferencePlan(
+                    scene_index=0,
+                    images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+                )
+            ],
+        )
+
+    async def review_image(self, **kwargs):
+        self.image_review_calls.append(kwargs)
+        accepted = kwargs["kind"] not in self.rejected_image_kinds
+        return ImageReview(
+            accepted=accepted,
+            score=95 if accepted else 20,
+            issues=[] if accepted else ["wrong likeness"],
+            feedback=None if accepted else "try again",
+        )
+
+    async def plan_keyframes(
+        self, *, shot, shot_context, references, first_frame_source
+    ):
+        self.keyframe_calls.append(
+            {
+                "shot_id": shot.id,
+                "references": references,
+                "first_frame_source": first_frame_source,
+            }
+        )
+        return KeyframePlan(
+            first_frame_prompt=f"{shot.id} first",
+            last_frame_prompt=f"{shot.id} last",
+            reference_image_ids=["character:wang:front"],
+        )
+
+
+class WorkflowSeedream:
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.closed = False
+
+    async def generate(self, prompt, *, images=None, size=None):
+        self.calls.append(
+            {"prompt": prompt, "images": list(images or []), "size": size}
+        )
+        output = BytesIO()
+        Image.new("RGB", (32, 32), "navy").save(output, format="PNG")
+        return output.getvalue()
+
+    async def aclose(self):
+        self.closed = True
+
+
+def make_workflow_service(tmp_path: Path):
+    settings = Settings(
+        h3_provider="mock",
+        data_dir=str(tmp_path / "data"),
+        image_model="doubao-seedream-5-5-261028",
+        auto_generate_references=True,
+    )
+    store = ProjectStore(settings, repo_root=tmp_path)
+    director = WorkflowDirector()
+    seedream = WorkflowSeedream()
+    h3 = FakeH3()
+    service = ProjectService(
+        settings,
+        store=store,
+        director=director,
+        seedream_factory=lambda settings: seedream,
+        h3_factory=lambda settings: h3,
+        inspector=fake_inspect,
+    )
+    return service, store, director, seedream, h3
+
+
+async def make_referenced_project(tmp_path: Path):
+    service, store, director, seedream, h3 = make_workflow_service(tmp_path)
+    project = service.create_project("Workflow film", "A screenplay")
+    await service.plan_scene(project.id)
+    job = await service.wait_for_job(project.id, timeout=5)
+    assert job.kind == "references"
+    assert job.status == "succeeded"
+    return service, store, director, seedream, h3, project.id
+
+
+def test_plan_scene_auto_references_stops_at_review_gate(tmp_path):
+    async def scenario():
+        service, _, director, _, h3, project_id = await make_referenced_project(
+            tmp_path
+        )
+        saved = service.get_project(project_id)
+
+        assert saved.workflow_status == "awaiting_user"
+        assert saved.workflow_gate is not None
+        assert saved.workflow_gate.stage == "references_reviewed"
+        assert saved.workflow_gate.actions == ["retry", "edit", "continue"]
+        assert saved.reference_plan is not None
+        assert [asset.id for asset in saved.reference_assets] == [
+            "character:wang:front",
+            "character:wang:side",
+            "scene:0:wide",
+        ]
+        assert director.reference_calls == 1
+        assert director.keyframe_calls == []
+        assert h3.plans == []
+        assert saved.active_job is None
+        assert saved.last_job.kind == "references"
+        assert saved.last_job.status == "succeeded"
+        assert all(shot.keyframes is None for shot in saved.shots)
+
+    asyncio.run(scenario())
+
+
+def test_scene_only_project_auto_runs_references_to_gate(tmp_path):
+    async def scenario():
+        service, _, director, _, _, = make_workflow_service(tmp_path)
+        director.plan = ScriptPlan(
+            title="Scene only",
+            characters=[],
+            scenes=[
+                PlanScene(
+                    heading="EMPTY ROOM - NIGHT",
+                    shots=[
+                        PlanShot(
+                            id="shot_1",
+                            beat="The empty room",
+                            characters=[],
+                            continuity="hard_cut",
+                        )
+                    ],
+                )
+            ],
+        )
+
+        async def scene_references(plan):
+            return ReferencePlan(
+                scenes=[
+                    SceneReferencePlan(
+                        scene_index=0,
+                        images=[ReferenceImageSpec(id="wide", prompt="Empty room")],
+                    )
+                ]
+            )
+
+        director.plan_references = scene_references
+        project = service.create_project("Scene only", "An empty room")
+        service.start_plan_scene(project.id)
+        planned = await service.wait_for_job(project.id, timeout=5)
+        assert planned.kind in {"plan_scene", "references"}
+        if service.get_project(project.id).active_job is not None:
+            await service.wait_for_job(project.id, timeout=5)
+
+        saved = service.get_project(project.id)
+        assert saved.last_job.kind == "references"
+        assert saved.last_job.status == "succeeded"
+        assert saved.workflow_status == "awaiting_user"
+        assert saved.workflow_gate.stage == "references_reviewed"
+        assert [asset.id for asset in saved.reference_assets] == ["scene:0:wide"]
+
+    asyncio.run(scenario())
+
+
+def test_reference_gate_does_not_require_keyframe_planner(tmp_path):
+    async def scenario():
+        service, _, director, _, _ = make_workflow_service(tmp_path)
+        director.plan_keyframes = None
+        project = service.create_project("Workflow film", "A screenplay")
+
+        await service.plan_scene(project.id)
+        finished = await service.wait_for_job(project.id, timeout=5)
+
+        assert finished.kind == "references"
+        assert finished.status == "succeeded"
+        saved = service.get_project(project.id)
+        assert saved.workflow_status == "awaiting_user"
+        assert saved.workflow_gate.stage == "references_reviewed"
+
+    asyncio.run(scenario())
+
+
+def test_keyframes_first_last_is_one_explicit_shot_gate(tmp_path):
+    async def scenario():
+        service, _, director, seedream, h3, project_id = (
+            await make_referenced_project(tmp_path)
+        )
+        reference_calls = len(seedream.calls)
+
+        started = service.start_keyframes(project_id, "shot_1", "first_last")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert started.kind == "keyframes"
+        assert started.shot_id == "shot_1"
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        shot = saved.shots[0]
+        assert shot.keyframes is not None
+        assert shot.keyframes.mode == "first_last"
+        assert shot.keyframes.first_frame is not None
+        assert shot.keyframes.last_frame is not None
+        assert shot.workflow_status == "keyframes_reviewed"
+        assert saved.workflow_status == "awaiting_user"
+        assert saved.workflow_gate.stage == "keyframes_reviewed"
+        assert saved.workflow_gate.shot_id == "shot_1"
+        assert [call["shot_id"] for call in director.keyframe_calls] == ["shot_1"]
+        assert len(seedream.calls) == reference_calls + 2
+        assert h3.plans == []
+        assert saved.last_job.kind == "keyframes"
+
+    asyncio.run(scenario())
+
+
+def test_existing_scene_reference_is_reused_for_keyframes(tmp_path):
+    async def scenario():
+        service, store, director, seedream, _, project_id = (
+            await make_referenced_project(tmp_path)
+        )
+        project = service.get_project(project_id)
+        project.references.scenes["0"] = "references/imported-scene.png"
+        project.reference_plan.scenes = [
+            SceneReferencePlan(
+                scene_index=0,
+                images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+            )
+        ]
+        scene_path = store.media_path(project.id, "references/imported-scene.png")
+        scene_path.parent.mkdir(parents=True, exist_ok=True)
+        scene_path.write_bytes(b"imported scene")
+        store.save(project)
+
+        plan_keyframes = director.plan_keyframes
+
+        async def with_scene_reference(**kwargs):
+            plan = await plan_keyframes(**kwargs)
+            plan.reference_image_ids.append("scene:0:wide")
+            return plan
+
+        director.plan_keyframes = with_scene_reference
+        calls = len(seedream.calls)
+
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        assert len(seedream.calls) == calls + 1
+        assert scene_path in seedream.calls[-1]["images"]
+        assert service.get_project(project_id).references.scenes["0"] == (
+            "references/imported-scene.png"
+        )
+
+    asyncio.run(scenario())
+
+
+def give_canonical_scene(service, store, director, project_id: str) -> str:
+    project = service.get_project(project_id)
+    relative = "references/old-scene.png"
+    project.references.scenes["0"] = relative
+    project.reference_plan.scenes = [
+        SceneReferencePlan(
+            scene_index=0,
+            images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+        )
+    ]
+    project.reference_assets.append(
+        ReferenceAsset(
+            id="scene:0:wide",
+            kind="scene",
+            owner="0",
+            prompt="Room wide",
+            path=relative,
+            review=ImageReview(accepted=True, score=95),
+            attempts=[{"attempt": 1, "image_path": relative}],
+        )
+    )
+    old_path = store.media_path(project_id, relative)
+    old_path.parent.mkdir(parents=True, exist_ok=True)
+    old_path.write_bytes(b"old scene")
+    store.save(project)
+
+    plan_references = director.plan_references
+
+    async def with_scene(script_plan):
+        plan = await plan_references(script_plan)
+        plan.scenes = [
+            SceneReferencePlan(
+                scene_index=0,
+                images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+            )
+        ]
+        return plan
+
+    director.plan_references = with_scene
+    return relative
+
+
+def test_scene_reference_replacement_remains_authoritative(tmp_path):
+    async def scenario():
+        service, store, director, _, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        old_relative = give_canonical_scene(service, store, director, project_id)
+        image = BytesIO()
+        Image.new("RGB", (32, 32), "green").save(image, format="PNG")
+        replaced = service.save_reference(
+            project_id,
+            kind="scene",
+            target="0",
+            image_bytes=image.getvalue(),
+        )
+        new_relative = replaced.references.scenes["0"]
+        assert new_relative != old_relative
+
+        service.start_references(project_id)
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        assert saved.references.scenes["0"] == new_relative
+        asset = next(item for item in saved.reference_assets if item.id == "scene:0:wide")
+        assert asset.path == new_relative
+
+    asyncio.run(scenario())
+
+
+def test_scene_reference_deletion_does_not_resurrect_old_asset(tmp_path):
+    async def scenario():
+        service, store, director, seedream, _, project_id = (
+            await make_referenced_project(tmp_path)
+        )
+        old_relative = give_canonical_scene(service, store, director, project_id)
+        service.delete_reference(project_id, kind="scene", target="0")
+        assert "0" not in service.get_project(project_id).references.scenes
+        calls = len(seedream.calls)
+
+        service.start_references(project_id)
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        assert len(seedream.calls) == calls + 1
+        assert seedream.calls[-1]["prompt"] == "Room wide"
+        saved = service.get_project(project_id)
+        assert saved.references.scenes["0"] != old_relative
+        asset = next(item for item in saved.reference_assets if item.id == "scene:0:wide")
+        assert asset.path == saved.references.scenes["0"]
+
+    asyncio.run(scenario())
+
+
+def test_continuous_first_only_reuses_generated_predecessor_last(tmp_path):
+    async def scenario():
+        service, _, _, seedream, h3, project_id = await make_referenced_project(
+            tmp_path
+        )
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        reference_calls = len(seedream.calls)
+
+        service.start_keyframes(project_id, "shot_2", "first_only")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        first = saved.shots[0]
+        second = saved.shots[1]
+        assert second.keyframes.mode == "first_only"
+        assert second.keyframes.first_source == "previous"
+        assert second.keyframes.first_frame == first.keyframes.last_frame
+        assert second.keyframes.last_frame is None
+        assert len(seedream.calls) == reference_calls
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_continuous_first_only_falls_back_to_accepted_video_last(tmp_path):
+    async def scenario():
+        service, store, _, _, _, project_id = await make_referenced_project(tmp_path)
+        project = service.get_project(project_id)
+        accept_shot(project, "shot_1")
+        frame = write_selected_frame(store, project, "shot_1")
+        project.shots[0].attempts[0].technical["last_frame"] = (
+            project.shots[0].selected_frame
+        )
+        store.save(project)
+
+        service.start_keyframes(project_id, "shot_2", "first_only")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        second = service.get_project(project_id).shots[1]
+        assert second.keyframes.first_source == "previous_video"
+        assert second.keyframes.first_frame == project.shots[0].selected_frame
+        assert second.keyframes.last_frame is None
+        assert frame.is_file()
+
+    asyncio.run(scenario())
+
+
+def test_continuous_first_only_missing_source_pauses_without_generation(tmp_path):
+    async def scenario():
+        service, _, _, seedream, h3, project_id = await make_referenced_project(
+            tmp_path
+        )
+        before = len(seedream.calls)
+
+        service.start_keyframes(project_id, "shot_2", "first_only")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        assert saved.workflow_status == "paused"
+        assert saved.workflow_gate.pause is True
+        assert saved.workflow_gate.shot_id == "shot_2"
+        assert "accepted video last frame" in saved.workflow_pause.error
+        assert len(seedream.calls) == before
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_new_flow_plan_generate_and_accept_require_explicit_commands(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, _, director, _, h3, project_id = await make_referenced_project(
+            tmp_path
+        )
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        assert director.shot_calls == []
+        assert h3.plans == []
+
+        service.start_plan_shot(project_id, "shot_1")
+        planned_job = await service.wait_for_job(project_id, timeout=5)
+        assert planned_job.status == "succeeded"
+        assert len(director.shot_calls) == 1
+        assert h3.plans == []
+        planned = service.get_project(project_id)
+        assert planned.shots[0].workflow_status == "prompt_ready"
+        assert planned.workflow_gate is None
+
+        service.start_generate(project_id, "shot_1")
+        generated_job = await service.wait_for_job(project_id, timeout=5)
+        assert generated_job.status == "succeeded"
+        generated = service.get_project(project_id)
+        attempt = generated.shots[0].attempts[-1]
+        assert len(h3.plans) == 1
+        assert h3.plans[0].first_frame is not None
+        assert h3.plans[0].last_frame is not None
+        assert attempt.accepted is False
+        assert generated.shots[0].workflow_status == "video_reviewed"
+        assert generated.workflow_gate.stage == "video_acceptance"
+
+        accepted = await service.accept(project_id, "shot_1")
+        assert accepted.revision == generated.revision + 1
+        assert accepted.shots[0].selected_attempt == attempt.attempt
+        assert accepted.shots[0].attempts[-1].accepted is True
+        assert accepted.shots[0].workflow_status == "accepted"
+        assert accepted.workflow_gate is None
+
+        def fake_mix(film, reports, out_path):
+            Path(out_path).write_bytes(b"workflow master")
+            return {"clip": str(out_path)}
+
+        service.mixer = fake_mix
+        accepted.shots = accepted.shots[:1]
+        service.store.save(accepted)
+        service.start_mix(project_id)
+        mixed_job = await service.wait_for_job(project_id, timeout=5)
+        assert mixed_job.status == "succeeded"
+        mixed = service.get_project(project_id)
+        assert mixed.status == "complete"
+        assert mixed.workflow_status == "complete"
+        assert mixed.master is not None
+        assert len(h3.plans) == 1
+
+    asyncio.run(scenario())
+
+
+def test_new_flow_accept_cleans_partial_last_frame_on_extract_failure(
+    tmp_path, monkeypatch
+):
+    async def scenario():
+        service, store, _, _, _, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_generate(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+
+        def fail_after_partial_write(clip, out):
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            Path(out).write_bytes(b"partial frame")
+            raise RuntimeError("simulated extraction failure")
+
+        monkeypatch.setattr(
+            project_service_module, "extract_last_frame", fail_after_partial_write
+        )
+        with pytest.raises(RuntimeError, match="simulated extraction failure"):
+            await service.accept(project_id, "shot_1")
+
+        frame = store.project_dir(project_id) / "shots/shot_1/attempt-01-last.jpg"
+        assert not frame.exists()
+        saved = service.get_project(project_id)
+        assert saved.shots[0].attempts[-1].accepted is False
+        assert saved.shots[0].selected_attempt is None
+        assert saved.workflow_gate.stage == "video_acceptance"
+
+    asyncio.run(scenario())
+
+
+def test_imported_replacement_overrides_generated_reference_asset(tmp_path):
+    async def scenario():
+        service, store, _, seedream, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        project = service.get_project(project_id)
+        front = next(
+            view for view in project.references.actor_views["wang"] if view.id == "front"
+        )
+        front.image = "references/imported-front.png"
+        front.source = "imported"
+        imported = store.media_path(project.id, front.image)
+        imported.parent.mkdir(parents=True, exist_ok=True)
+        imported.write_bytes(b"imported front")
+        store.save(project)
+        calls = len(seedream.calls)
+
+        service.start_references(project_id)
+        await service.wait_for_job(project_id, timeout=5)
+        assert len(seedream.calls) == calls
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        assert imported in seedream.calls[-1]["images"]
+        saved = service.get_project(project_id)
+        asset = next(
+            item for item in saved.reference_assets if item.id == "character:wang:front"
+        )
+        assert asset.path == "references/imported-front.png"
+        assert next(
+            view for view in saved.references.actor_views["wang"] if view.id == "front"
+        ).source == "imported"
+
+    asyncio.run(scenario())
+
+
+def test_import_reference_invalidates_new_keyframe_flow(tmp_path):
+    async def scenario():
+        service, _, _, _, _, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_keyframes(project_id, "shot_2", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        dependent = service.get_project(project_id)
+        dependent.shots[1].characters = []
+        service.store.save(dependent)
+
+        image = BytesIO()
+        Image.new("RGB", (32, 32), "green").save(image, format="PNG")
+        replaced = service.import_reference_view(
+            project_id, "wang", "front", image.getvalue()
+        )
+
+        shot = replaced.shots[0]
+        assert shot.keyframes is None
+        assert shot.plan is None
+        assert shot.workflow_status == "needs_keyframes"
+        assert shot.stale is True
+        assert next(
+            view for view in replaced.references.actor_views["wang"] if view.id == "front"
+        ).source == "imported"
+        assert replaced.shots[1].keyframes is None
+        assert replaced.shots[1].workflow_status == "needs_keyframes"
+
+    asyncio.run(scenario())
+
+
+def test_stale_generated_reference_is_not_reused_as_accepted(tmp_path):
+    async def scenario():
+        service, _, _, seedream, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        project = service.get_project(project_id)
+        front = next(
+            view for view in project.references.actor_views["wang"] if view.id == "front"
+        )
+        front.stale = True
+        service.store.save(project)
+        calls = len(seedream.calls)
+
+        service.start_references(project_id)
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        assert len(seedream.calls) == calls + 1
+        saved = service.get_project(project_id)
+        assert saved.workflow_status == "awaiting_user"
+        assert next(
+            view for view in saved.references.actor_views["wang"] if view.id == "front"
+        ).stale is False
+
+    asyncio.run(scenario())
+
+
+def test_reference_edit_retry_targets_one_asset_and_preserves_others(tmp_path):
+    async def scenario():
+        service, _, _, seedream, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        before = service.get_project(project_id)
+        other = next(
+            asset
+            for asset in before.reference_assets
+            if asset.id == "character:wang:side"
+        ).model_copy(deep=True)
+        imported = before.references.actor_views["wang"][2]
+        imported.image = "references/imported-back.png"
+        imported.source = "imported"
+        imported_path = service.store.media_path(project_id, imported.image)
+        imported_path.parent.mkdir(parents=True, exist_ok=True)
+        imported_path.write_bytes(b"imported")
+        service.store.save(before)
+        calls = len(seedream.calls)
+
+        service.update_workflow_reference_prompt(
+            project_id, "character:wang:front", "Edited Wang front"
+        )
+        service.start_retry_reference(project_id, "character:wang:front")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        front = next(
+            asset
+            for asset in saved.reference_assets
+            if asset.id == "character:wang:front"
+        )
+        assert front.prompt == "Edited Wang front"
+        assert len(front.attempts) == 1
+        assert next(
+            asset for asset in saved.reference_assets if asset.id == other.id
+        ) == other
+        assert len(seedream.calls) == calls + 1
+        assert seedream.calls[-1]["prompt"] == "Edited Wang front"
+        assert saved.references.actor_views["wang"][2].image == imported.image
+        assert saved.references.actor_views["wang"][2].source == "imported"
+
+    asyncio.run(scenario())
+
+
+def test_keyframe_retry_after_pause_starts_fresh_and_preserves_last(tmp_path):
+    async def scenario():
+        service, _, director, seedream, _, project_id = (
+            await make_referenced_project(tmp_path)
+        )
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        last_before = service.get_project(project_id).shots[0].keyframes.last_frame
+
+        director.rejected_image_kinds.add("first_frame")
+        service.start_retry_keyframe(project_id, "shot_1", "first")
+        paused_job = await service.wait_for_job(project_id, timeout=5)
+        assert paused_job.status == "succeeded"
+        paused = service.get_project(project_id)
+        assert paused.workflow_status == "paused"
+        assert paused.workflow_pause.attempts == 3
+
+        director.rejected_image_kinds.clear()
+        service.update_keyframe_prompt(
+            project_id, "shot_1", "first", "Edited first keyframe"
+        )
+        service.start_retry_keyframe(project_id, "shot_1", "first")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        saved = service.get_project(project_id)
+        keyframes = saved.shots[0].keyframes
+        assert saved.workflow_status == "awaiting_user"
+        assert keyframes.first_prompt.endswith("Edited first keyframe")
+        assert keyframes.last_frame == last_before
+        first_attempts = [
+            record for record in keyframes.attempts if record.get("frame") == "first"
+        ]
+        assert len(first_attempts) == 1
+        assert first_attempts[0]["prompt"].endswith("Edited first keyframe")
+        assert len(seedream.calls) == 9
+
+    asyncio.run(scenario())
+
+
+def test_new_flow_edits_invalidate_prompt_or_keyframes_by_scope(tmp_path):
+    async def scenario():
+        service, _, _, _, _, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        planned = service.get_project(project_id)
+        keyframes = planned.shots[0].keyframes.model_copy(deep=True)
+
+        prompt_edited = service.apply_changes(
+            project_id,
+            {"shots": {"shot_1": {"plan": {"prompt": "Edited video prompt"}}}},
+            planned.revision,
+        )
+
+        assert prompt_edited.shots[0].keyframes == keyframes
+        assert prompt_edited.shots[0].workflow_status == "prompt_ready"
+        assert prompt_edited.shots[0].plan_stale is False
+        assert prompt_edited.shots[0].selected_attempt is None
+
+        design_edited = service.apply_changes(
+            project_id,
+            {"shots": {"shot_1": {"beat": "A redesigned beat"}}},
+            prompt_edited.revision,
+        )
+
+        assert design_edited.shots[0].keyframes is None
+        assert design_edited.shots[0].workflow_status == "needs_keyframes"
+        assert design_edited.shots[0].plan is None
+        assert design_edited.shots[0].stale is True
+        assert design_edited.workflow_gate is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("generation_mode", "plan_mode"),
+    [("t2va", "t2v"), ("ref2va", "r2v"), ("fl2va", "i2v")],
+)
+def test_legacy_accepted_routes_remain_mixable(
+    tmp_path, generation_mode, plan_mode, monkeypatch
+):
+    async def scenario():
+        service, store, _, _ = make_generation_service(tmp_path)
+        project = service.create_project("Legacy film", "A screenplay")
+        planned = await service.plan_scene(project.id)
+        planned.scene_plan.characters = []
+        for shot in planned.shots:
+            shot.characters = []
+            shot.plan = ShotPromptPlan(
+                prompt=f"legacy {shot.id}",
+                mode=plan_mode,
+                effective_continuity=shot.continuity,
+            )
+            accept_shot(planned, shot.id)
+            shot.attempts[0].generation_mode = generation_mode
+            write_attempt_media(store, planned, shot.attempts[0])
+            write_selected_frame(store, planned, shot.id)
+        store.save(planned)
+
+        def fake_mix(film, reports, out_path):
+            Path(out_path).write_bytes(b"legacy master")
+            return {"clip": str(out_path)}
+
+        service.mixer = fake_mix
+        engine_calls = []
+        engine_mix = WorkflowEngine.mix
+
+        async def record_engine_mix(engine, state):
+            engine_calls.append(state.project_id)
+            return await engine_mix(engine, state)
+
+        monkeypatch.setattr(WorkflowEngine, "mix", record_engine_mix)
+        service.start_mix(project.id)
+        finished = await service.wait_for_job(project.id, timeout=5)
+
+        assert finished.status == "succeeded"
+        mixed = service.get_project(project.id)
+        assert mixed.status == "complete"
+        assert engine_calls == [project.id]
+        assert mixed.master is not None
+        assert [shot.attempts[0].generation_mode for shot in mixed.shots] == [
+            generation_mode
+        ] * 3
+        assert all(shot.keyframes is None for shot in mixed.shots)
+
+    asyncio.run(scenario())
+
+
+def test_studio_two_shot_workflow_is_manual_at_every_gate(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, store, director, _, h3 = make_workflow_service(tmp_path)
+        director.plan.scenes[0].shots = director.plan.scenes[0].shots[:2]
+        project = service.create_project("Two-shot Studio film", "A screenplay")
+        await service.plan_scene(project.id)
+        reference_job = await service.wait_for_job(project.id, timeout=5)
+
+        def assert_gate_has_no_video(saved):
+            assert saved.master is None
+            assert saved.active_job is None
+            assert saved.last_job.kind in {"references", "keyframes"}
+            assert h3.plans == []
+            assert all(shot.attempts == [] for shot in saved.shots)
+
+        assert reference_job.kind == "references"
+        assert reference_job.status == "succeeded"
+        referenced = service.get_project(project.id)
+        assert referenced.workflow_gate.stage == "references_reviewed"
+        assert all(shot.keyframes is None for shot in referenced.shots)
+        assert director.keyframe_calls == []
+        assert_gate_has_no_video(referenced)
+
+        side_before = next(
+            asset.model_copy(deep=True)
+            for asset in referenced.reference_assets
+            if asset.id == "character:wang:side"
+        )
+        service.update_workflow_reference_prompt(
+            project.id, "character:wang:front", "Edited front reference"
+        )
+        service.start_retry_reference(project.id, "character:wang:front")
+        assert (await service.wait_for_job(project.id, timeout=5)).status == "succeeded"
+        retried = service.get_project(project.id)
+        assert retried.workflow_gate.stage == "references_reviewed"
+        assert next(
+            asset for asset in retried.reference_assets if asset.id == "character:wang:side"
+        ) == side_before
+        assert_gate_has_no_video(retried)
+
+        service.start_keyframes(project.id, "shot_1", "first_last")
+        first_frames_job = await service.wait_for_job(project.id, timeout=5)
+        assert first_frames_job.status == "succeeded"
+        first_frames = service.get_project(project.id)
+        assert first_frames.workflow_gate.stage == "keyframes_reviewed"
+        assert first_frames.workflow_gate.shot_id == "shot_1"
+        assert_gate_has_no_video(first_frames)
+
+        last_before = first_frames.shots[0].keyframes.last_frame
+        service.update_keyframe_prompt(
+            project.id, "shot_1", "first", "Edited first keyframe"
+        )
+        service.start_retry_keyframe(project.id, "shot_1", "first")
+        assert (await service.wait_for_job(project.id, timeout=5)).status == "succeeded"
+        retried_frames = service.get_project(project.id)
+        assert retried_frames.shots[0].keyframes.first_prompt.endswith(
+            "Edited first keyframe"
+        )
+        assert retried_frames.shots[0].keyframes.last_frame == last_before
+        assert_gate_has_no_video(retried_frames)
+
+        service.start_keyframes(project.id, "shot_2", "first_only")
+        second_frames_job = await service.wait_for_job(project.id, timeout=5)
+        assert second_frames_job.status == "succeeded"
+        second_frames = service.get_project(project.id)
+        assert second_frames.workflow_gate.stage == "keyframes_reviewed"
+        assert second_frames.workflow_gate.shot_id == "shot_2"
+        assert second_frames.shots[1].keyframes.first_source == "previous"
+        assert second_frames.shots[1].keyframes.first_frame == (
+            second_frames.shots[0].keyframes.last_frame
+        )
+        assert second_frames.shots[1].keyframes.last_frame is None
+        assert_gate_has_no_video(second_frames)
+
+        for index, shot_id in enumerate(("shot_1", "shot_2")):
+            service.start_plan_shot(project.id, shot_id)
+            prompt_job = await service.wait_for_job(project.id, timeout=5)
+            assert prompt_job.status == "succeeded"
+            prompted = service.get_project(project.id)
+            assert prompted.shots[index].workflow_status == "prompt_ready"
+            assert prompted.master is None
+            assert len(h3.plans) == index
+            assert sum(len(shot.attempts) for shot in prompted.shots) == index
+
+            service.start_generate(project.id, shot_id)
+            generate_job = await service.wait_for_job(project.id, timeout=5)
+            assert generate_job.status == "succeeded"
+            generated = service.get_project(project.id)
+            attempt = generated.shots[index].attempts[-1]
+            assert len(h3.plans) == index + 1
+            assert attempt.accepted is False
+            assert generated.shots[index].selected_attempt is None
+            assert generated.workflow_gate.stage == "video_acceptance"
+            assert generated.master is None
+
+            accepted = await service.accept(project.id, shot_id)
+            assert accepted.shots[index].attempts[-1].accepted is True
+            assert accepted.shots[index].selected_attempt == attempt.attempt
+            assert accepted.shots[index].workflow_status == "accepted"
+            assert accepted.master is None
+            assert len(h3.plans) == index + 1
+
+        assert h3.plans[0].first_frame is not None
+        assert h3.plans[0].last_frame is not None
+        assert h3.plans[1].first_frame == str(
+            store.project_dir(project.id)
+            / second_frames.shots[0].keyframes.last_frame
+        )
+        assert h3.plans[1].last_frame is None
+
+        def fake_mix(film, reports, out_path):
+            Path(out_path).write_bytes(b"two-shot Studio master")
+            return {"clip": str(out_path)}
+
+        service.mixer = fake_mix
+        service.start_mix(project.id)
+        mix_job = await service.wait_for_job(project.id, timeout=5)
+        assert mix_job.status == "succeeded"
+        mixed = service.get_project(project.id)
+        assert mixed.status == "complete"
+        assert mixed.workflow_status == "complete"
+        assert mixed.master is not None
+        assert len(h3.plans) == 2
+        assert len(director.shot_calls) == 2
+        assert store.project_dir(project.id).joinpath("master.mp4").is_file()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_project_json_without_workflow_fields_remains_mixable(tmp_path):
+    async def scenario():
+        service, store, _, h3 = make_generation_service(tmp_path)
+        project = service.create_project("Legacy JSON film", "A screenplay")
+        planned = await service.plan_scene(project.id)
+        planned.shots = planned.shots[:1]
+        shot = planned.shots[0]
+        shot.plan = ShotPromptPlan(
+            prompt="legacy first-frame prompt",
+            mode="i2v",
+            effective_continuity="hard_cut",
+        )
+        accept_shot(planned, shot.id)
+        shot.attempts[0].generation_mode = "fl2va"
+        write_attempt_media(store, planned, shot.attempts[0])
+        write_selected_frame(store, planned, shot.id)
+        store.save(planned)
+
+        project_file = store.project_dir(project.id) / "project.json"
+        legacy_json = json.loads(project_file.read_text(encoding="utf-8"))
+        for field in (
+            "reference_plan",
+            "reference_assets",
+            "workflow_status",
+            "workflow_gate",
+            "workflow_pause",
+        ):
+            legacy_json.pop(field, None)
+        for field in ("keyframes", "workflow_status", "workflow_gate"):
+            legacy_json["shots"][0].pop(field, None)
+        for field in ("task", "plan", "storyboard_prompt", "error"):
+            legacy_json["shots"][0]["attempts"][0].pop(field, None)
+        project_file.write_text(json.dumps(legacy_json), encoding="utf-8")
+
+        legacy = service.get_project(project.id)
+        assert legacy.reference_plan is None
+        assert legacy.reference_assets == []
+        assert legacy.workflow_status == "running"
+        assert legacy.shots[0].keyframes is None
+        assert legacy.shots[0].workflow_status == "needs_keyframes"
+        assert legacy.shots[0].selected_attempt == 1
+        assert legacy.shots[0].attempts[0].accepted is True
+        assert legacy.shots[0].attempts[0].generation_mode == "fl2va"
+        assert legacy.shots[0].attempts[0].plan is None
+
+        def fake_mix(film, reports, out_path):
+            Path(out_path).write_bytes(b"legacy JSON master")
+            return {"clip": str(out_path)}
+
+        service.mixer = fake_mix
+        service.start_mix(project.id)
+        mix_job = await service.wait_for_job(project.id, timeout=5)
+        assert mix_job.status == "succeeded"
+        mixed = service.get_project(project.id)
+        assert mixed.status == "complete"
+        assert mixed.master is not None
+        assert mixed.shots[0].attempts[0].accepted is True
+        assert mixed.shots[0].attempts[0].generation_mode == "fl2va"
+        assert mixed.shots[0].keyframes is None
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_failed_keyframe_retry_preserves_accepted_video_revision_and_success_bumps_once(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, _, director, _, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        service.start_keyframes(project_id, "shot_1", "first_last")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_generate(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        accepted = await service.accept(project_id, "shot_1")
+        before = accepted.shots[0]
+        selected = before.attempts[before.selected_attempt - 1]
+        assert before.selected_attempt == selected.attempt
+        assert selected.state_revision == before.state_revision
+
+        director.rejected_image_kinds.add("last_frame")
+        service.start_retry_keyframe(project_id, "shot_1", "last")
+        paused_job = await service.wait_for_job(project_id, timeout=5)
+
+        assert paused_job.status == "succeeded"
+        paused = service.get_project(project_id)
+        failed = paused.shots[0]
+        retained = failed.attempts[before.selected_attempt - 1]
+        assert paused.workflow_status == "paused"
+        assert failed.state_revision == before.state_revision
+        assert failed.selected_attempt == before.selected_attempt
+        assert failed.status == "accepted"
+        assert failed.stale is False
+        assert retained.accepted is True
+        assert retained.state_revision == failed.state_revision
+
+        director.rejected_image_kinds.clear()
+        service.start_retry_keyframe(project_id, "shot_1", "last")
+        replaced_job = await service.wait_for_job(project_id, timeout=5)
+
+        assert replaced_job.status == "succeeded"
+        replaced = service.get_project(project_id).shots[0]
+        assert replaced.state_revision == before.state_revision + 1
+        assert replaced.selected_attempt is None
+        assert replaced.stale is True
+
+    asyncio.run(scenario())
+
+
+def test_successful_reference_retry_only_regenerates_target_until_explicit_resume(
+    tmp_path,
+):
+    async def scenario():
+        service, _, director, seedream, _ = make_workflow_service(tmp_path)
+
+        async def three_views(plan):
+            director.reference_calls += 1
+            return ReferencePlan(
+                characters=[
+                    CharacterReferencePlan(
+                        character_id="wang",
+                        views=[
+                            ReferenceImageSpec(id="front", prompt="Wang front"),
+                            ReferenceImageSpec(
+                                id="side",
+                                prompt="Wang side",
+                                reference_ids=["character:wang:front"],
+                            ),
+                            ReferenceImageSpec(
+                                id="back",
+                                prompt="Wang back",
+                                reference_ids=["character:wang:side"],
+                            ),
+                        ],
+                    )
+                ],
+                scenes=[
+                    SceneReferencePlan(
+                        scene_index=0,
+                        images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+                    )
+                ],
+            )
+
+        director.plan_references = three_views
+        review_image = director.review_image
+        reject_side = True
+
+        async def sometimes_reject_side(**kwargs):
+            if reject_side and kwargs["context"].get("view_id") == "side":
+                return ImageReview(accepted=False, score=10, feedback="fix side")
+            return await review_image(**kwargs)
+
+        director.review_image = sometimes_reject_side
+        project = service.create_project("Reference recovery", "A screenplay")
+        await service.plan_scene(project.id)
+        await service.wait_for_job(project.id, timeout=5)
+        paused = service.get_project(project.id)
+        assert paused.workflow_status == "paused"
+        assert [asset.id for asset in paused.reference_assets] == [
+            "character:wang:front"
+        ]
+        assert director.reference_calls == 1
+
+        service.update_workflow_reference_prompt(
+            project.id, "character:wang:back", "Edited unattempted back"
+        )
+        reject_side = False
+        service.start_retry_reference(project.id, "character:wang:side")
+        finished = await service.wait_for_job(project.id, timeout=5)
+
+        assert finished.status == "succeeded"
+        recovered = service.get_project(project.id)
+        assert recovered.workflow_status == "running"
+        assert recovered.workflow_gate is None
+        assert [asset.id for asset in recovered.reference_assets] == [
+            "character:wang:front",
+            "character:wang:side",
+        ]
+        assert seedream.calls[-1]["prompt"] == "Wang side"
+        prompts = [call["prompt"] for call in seedream.calls]
+        assert "Wang back" not in prompts
+        assert "Room wide" not in prompts
+
+        service.start_references(project.id)
+        finished = await service.wait_for_job(project.id, timeout=5)
+        assert finished.status == "succeeded"
+        recovered = service.get_project(project.id)
+        assert recovered.workflow_status == "awaiting_user"
+        assert recovered.workflow_gate.stage == "references_reviewed"
+        assert [asset.id for asset in recovered.reference_assets] == [
+            "character:wang:front",
+            "character:wang:side",
+            "character:wang:back",
+            "scene:0:wide",
+        ]
+        assert next(
+            asset
+            for asset in recovered.reference_assets
+            if asset.id == "character:wang:back"
+        ).prompt == "Edited unattempted back"
+        assert director.reference_calls == 1
+        assert seedream.calls[-2]["prompt"] == "Edited unattempted back"
+        assert seedream.calls[-1]["prompt"] == "Room wide"
+
+    asyncio.run(scenario())
+
+
+def test_prompt_and_storyboard_edits_generate_exact_saved_prompt_with_fixed_frames(
+    tmp_path, fake_last_frame
+):
+    async def scenario():
+        service, _, _, _, h3, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_generate(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        accepted = await service.accept(project_id, "shot_1")
+        before = accepted.shots[0]
+        original_frames = before.keyframes.model_copy(deep=True)
+        exact_prompt = "USER EDIT: hold the exact saved framing, then pan left"
+
+        prompt_edited = service.apply_changes(
+            project_id,
+            {"shots": {"shot_1": {"plan": {"prompt": exact_prompt}}}},
+            accepted.revision,
+        )
+
+        edited = prompt_edited.shots[0]
+        assert edited.keyframes == original_frames
+        assert edited.plan.prompt == exact_prompt
+        assert edited.plan_stale is False
+        assert edited.workflow_status == "prompt_ready"
+        assert edited.state_revision == before.state_revision + 1
+        assert edited.selected_attempt is None
+        assert edited.stale is True
+
+        storyboard_edited = service.apply_changes(
+            project_id,
+            {"shots": {"shot_1": {"storyboard_prompt": "Exact saved storyboard"}}},
+            prompt_edited.revision,
+        )
+        service.start_generate(project_id, "shot_1")
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        generated = service.get_project(project_id).shots[0]
+        assert h3.plans[-1].prompt == exact_prompt
+        assert generated.attempts[-1].plan.prompt == exact_prompt
+        assert generated.attempts[-1].storyboard_prompt == "Exact saved storyboard"
+        assert generated.keyframes == original_frames
+        assert generated.plan_stale is False
+        assert storyboard_edited.shots[0].plan_stale is False
+
+    asyncio.run(scenario())
+
+
+def test_new_flow_h3_is_serialized_across_projects(tmp_path):
+    async def scenario():
+        h3 = FakeH3()
+        h3.wait_started = asyncio.Event()
+        h3.wait_release = asyncio.Event()
+        service1, _, _, seedream1, _ = make_workflow_service(tmp_path / "one")
+        service2, _, _, seedream2, _ = make_workflow_service(tmp_path / "two")
+        for service, seedream in ((service1, seedream1), (service2, seedream2)):
+            service.h3_factory = lambda settings, shared=h3: shared
+            service.seedream_factory = lambda settings, client=seedream: client
+        project1 = service1.create_project("One", "Screenplay")
+        project2 = service2.create_project("Two", "Screenplay")
+        for service, project in ((service1, project1), (service2, project2)):
+            await service.plan_scene(project.id)
+            await service.wait_for_job(project.id, timeout=5)
+            service.start_keyframes(project.id, "shot_1", "first_only")
+            await service.wait_for_job(project.id, timeout=5)
+            service.start_plan_shot(project.id, "shot_1")
+            await service.wait_for_job(project.id, timeout=5)
+
+        service1.start_generate(project1.id, "shot_1")
+        await asyncio.wait_for(h3.wait_started.wait(), timeout=1)
+        service2.start_generate(project2.id, "shot_1")
+        try:
+            await asyncio.sleep(0.05)
+            assert len(h3.plans) == 1
+            assert h3.active == 1
+            assert h3.download_calls == 0
+        finally:
+            h3.wait_release.set()
+            finished = await asyncio.gather(
+                service1.wait_for_job(project1.id, timeout=5),
+                service2.wait_for_job(project2.id, timeout=5),
+            )
+
+        assert [job.status for job in finished] == ["succeeded", "succeeded"]
+        assert len(h3.plans) == 2
+        assert h3.max_active == 1
+        assert h3.max_download_active == 1
+
+    asyncio.run(scenario())
+
+
+def test_new_flow_remove_then_readd_shot_never_overwrites_retained_attempt(tmp_path):
+    async def scenario():
+        service, store, _, _, _, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_generate(project_id, "shot_1")
+        initial_job = await service.wait_for_job(project_id, timeout=5)
+        assert initial_job.status == "succeeded"
+        initial_attempt = next(
+            item for item in service.get_project(project_id).shots if item.id == "shot_1"
+        ).attempts[0]
+        retained = store.project_dir(project_id) / initial_attempt.clip
+        assert retained.name == "attempt-01.mp4"
+        retained.write_bytes(b"retained original new-flow take")
+        current = service.get_project(project_id)
+        current.shots = [
+            shot for shot in current.shots if shot.id == "shot_1"
+        ]
+        store.save(current)
+
+        removed = service.apply_changes(
+            project_id, ProjectChanges(remove_shots=["shot_1"]), current.revision
+        )
+        readded = service.apply_changes(
+            project_id,
+            ProjectChanges(
+                add_shots=[
+                    {
+                        "id": "shot_1",
+                        "scene_index": 0,
+                        "beat": "Replacement new-flow design",
+                        "duration": 6,
+                        "continuity": "hard_cut",
+                        "prompt_brief": "new take",
+                    }
+                ]
+            ),
+            removed.revision,
+        )
+        assert readded.shots[-1].attempts == []
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_generate(project_id, "shot_1", seed=4242)
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        shot = next(
+            item for item in service.get_project(project_id).shots if item.id == "shot_1"
+        )
+        assert service._get_h3().seeds[-1] == 4242
+        assert shot.attempts[0].attempt == 2
+        assert shot.attempts[0].clip == str(
+            Path(initial_attempt.clip).with_name("attempt-02.mp4")
+        )
+        assert retained.read_bytes() == b"retained original new-flow take"
+        assert (store.project_dir(project_id) / shot.attempts[0].clip).is_file()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", ["character", "scene"])
+def test_studio_reference_plan_requires_character_and_scene_coverage(
+    tmp_path, missing
+):
+    async def scenario():
+        service, _, director, _, _ = make_workflow_service(tmp_path)
+
+        async def incomplete_plan(plan):
+            characters = []
+            scenes = []
+            if missing == "scene":
+                characters = [
+                    CharacterReferencePlan(
+                        character_id="wang",
+                        views=[ReferenceImageSpec(id="front", prompt="Wang front")],
+                    )
+                ]
+            else:
+                scenes = [
+                    SceneReferencePlan(
+                        scene_index=0,
+                        images=[ReferenceImageSpec(id="wide", prompt="Room wide")],
+                    )
+                ]
+            return ReferencePlan(characters=characters, scenes=scenes)
+
+        director.plan_references = incomplete_plan
+        project = service.create_project("Incomplete references", "A screenplay")
+        await service.plan_scene(project.id)
+        finished = await service.wait_for_job(project.id, timeout=5)
+
+        assert finished.status == "failed"
+        assert f"missing required {missing}" in finished.error
+
+    asyncio.run(scenario())
+
+
+def test_studio_reference_coverage_accepts_legacy_character_and_scene_assets(tmp_path):
+    async def scenario():
+        service, store, director, seedream, _ = make_workflow_service(tmp_path)
+        service.settings.auto_generate_references = False
+
+        async def no_new_assets(plan):
+            return ReferencePlan()
+
+        director.plan_references = no_new_assets
+        project = service.create_project("Legacy references", "A screenplay")
+        await service.plan_scene(project.id)
+        planned = service.get_project(project.id)
+        front = next(
+            view
+            for view in planned.references.actor_views["wang"]
+            if view.id == "front"
+        )
+        front.image = "references/legacy-front.png"
+        front.source = "imported"
+        planned.references.scenes["0"] = "references/legacy-room.png"
+        for relative in (front.image, planned.references.scenes["0"]):
+            path = store.media_path(project.id, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"legacy accepted image")
+        store.save(planned)
+
+        service.start_references(project.id)
+        finished = await service.wait_for_job(project.id, timeout=5)
+
+        assert finished.status == "succeeded"
+        recovered = service.get_project(project.id)
+        assert recovered.workflow_gate.stage == "references_reviewed"
+        assert seedream.calls == []
+        assert {asset.id for asset in recovered.reference_assets} >= {
+            "character:wang:front",
+            "scene:0:wide",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_custom_director_without_keyframe_planner_fails_before_queue(tmp_path):
+    async def scenario():
+        service, _, director, _, _, project_id = await make_referenced_project(
+            tmp_path
+        )
+        director.plan_keyframes = None
+
+        with pytest.raises(ProjectValidationError, match="plan_keyframes"):
+            service.start_keyframes(project_id, "shot_1", "first_last")
+        assert service.get_project(project_id).active_job is None
+
+    asyncio.run(scenario())
+
+
+def test_reference_retry_completion_rechecks_required_coverage(tmp_path):
+    async def scenario():
+        service, _, director, _, _ = make_workflow_service(tmp_path)
+
+        async def missing_scene(plan):
+            return ReferencePlan(
+                characters=[
+                    CharacterReferencePlan(
+                        character_id="wang",
+                        views=[ReferenceImageSpec(id="front", prompt="Wang front")],
+                    )
+                ]
+            )
+
+        director.plan_references = missing_scene
+        project = service.create_project("Retry coverage", "A screenplay")
+        await service.plan_scene(project.id)
+        initial = await service.wait_for_job(project.id, timeout=5)
+        assert initial.status == "failed"
+        assert "missing required scene" in initial.error
+
+        service.start_retry_reference(project.id, "character:wang:front")
+        retried = await service.wait_for_job(project.id, timeout=5)
+
+        assert retried.status == "failed"
+        assert "missing required scene" in retried.error
+        saved = service.get_project(project.id)
+        assert saved.workflow_status == "failed"
+        assert saved.workflow_gate is None
+        assert [asset.id for asset in saved.reference_assets] == [
+            "character:wang:front"
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_mixed_raw_and_safe_attempt_media_use_one_attempt_and_seed_number(tmp_path):
+    async def scenario():
+        service, store, _, _, h3, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        planned = service.get_project(project_id)
+        shot = planned.shots[0]
+        raw_retained = store.project_dir(project_id) / "shots/shot_1/attempt-05.mp4"
+        safe_retained = (
+            store.project_dir(project_id) / shot.keyframes.first_frame
+        ).parent / "attempt-02.mp4"
+        for path, payload in (
+            (raw_retained, b"raw attempt five"),
+            (safe_retained, b"safe attempt two"),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+
+        service.start_generate(project_id, "shot_1", seed=9000)
+        finished = await service.wait_for_job(project_id, timeout=5)
+
+        assert finished.status == "succeeded"
+        generated = service.get_project(project_id).shots[0]
+        attempt = generated.attempts[-1]
+        assert attempt.attempt == 6
+        assert attempt.seed == 9000
+        assert h3.seeds[-1] == 9000
+        assert Path(attempt.clip).name == "attempt-06.mp4"
+        assert raw_retained.read_bytes() == b"raw attempt five"
+        assert safe_retained.read_bytes() == b"safe attempt two"
+
+    asyncio.run(scenario())
+
+
+def test_clearing_new_flow_plan_requires_prompt_and_blocks_generation(tmp_path):
+    async def scenario():
+        service, _, _, _, h3, project_id = await make_referenced_project(tmp_path)
+        service.start_keyframes(project_id, "shot_1", "first_only")
+        await service.wait_for_job(project_id, timeout=5)
+        service.start_plan_shot(project_id, "shot_1")
+        await service.wait_for_job(project_id, timeout=5)
+        planned = service.get_project(project_id)
+
+        cleared = service.apply_changes(
+            project_id,
+            {"shots": {"shot_1": {"plan": None}}},
+            planned.revision,
+        )
+
+        shot = cleared.shots[0]
+        assert shot.plan is None
+        assert shot.keyframes is not None
+        assert shot.plan_stale is True
+        assert shot.workflow_status == "needs_prompt"
+        assert shot.status == "needs_plan"
+        assert shot.selected_attempt is None
+        with pytest.raises(ProjectValidationError, match="needs a current plan"):
+            service.start_generate(project_id, "shot_1")
+        assert h3.plans == []
+
+    asyncio.run(scenario())
+
+
+def test_delete_workflow_reference_removes_plan_legacy_and_keyframe_refs(tmp_path):
+    async def scenario():
+        service, store, director, seedream, h3 = make_workflow_service(tmp_path)
+        project = service.create_project("Delete reference", "A screenplay")
+        await service.plan_scene(project.id)
+        await service.wait_for_job(project.id, timeout=5)
+        saved = store.load(project.id)
+        assert any(asset.id == "scene:0:wide" for asset in saved.reference_assets)
+        shot = saved.shots[0]
+        shot.keyframes = KeyframeSet(
+            mode="first_only",
+            first_frame="shots/shot_1/first.png",
+            last_frame=None,
+            first_source="generated",
+            last_source="none",
+            first_prompt="First prompt",
+            last_prompt=None,
+            reference_image_ids=["scene:0:wide"],
+        )
+        store.save(saved)
+
+        service.delete_workflow_reference(project.id, "scene:0:wide")
+        result = store.load(project.id)
+
+        assert all(asset.id != "scene:0:wide" for asset in result.reference_assets)
+        assert all(
+            image.id != "wide"
+            for scene in (result.reference_plan.scenes if result.reference_plan else [])
+            for image in scene.images
+        )
+        assert "0" not in result.references.scenes
+        assert "scene:0:wide" not in result.shots[0].keyframes.reference_image_ids
+
+    asyncio.run(scenario())
+
+
+def test_chat_persists_the_project_agent_session_id(tmp_path):
+    async def scenario():
+        service, store, director = make_service(tmp_path)
+        project = service.create_project("Session project", "A screenplay")
+        director.edit_result = {"reply": "ok", "changes": {}}
+        director.session_id = lambda project_id: "session-123"
+
+        await service.chat(project.id, "hello")
+
+        saved = store.load(project.id)
+        assert saved.agent_session_id == "session-123"
+
+    asyncio.run(scenario())
+
+
+def test_extract_reference_frame_creates_project_asset(tmp_path, monkeypatch):
+    service, store, _director = make_service(tmp_path)
+    project = service.create_project("Frame reference", "A screenplay")
+    project.scene_plan = ProjectScenePlan(
+        title="Frame reference",
+        scenes=[ProjectScene(heading="A scene")],
+    )
+    project.shots = [
+        ProjectShot(id="shot_7", scene_index=0, beat="A beat")
+    ]
+    project.shots[0].attempts = [
+        ProjectAttempt(
+            attempt=7,
+            seed=1,
+            clip="shots/shot_7/attempt-07.mp4",
+            accepted=True,
+        )
+    ]
+    clip = store.media_path(project.id, "shots/shot_7/attempt-07.mp4")
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"video")
+    store.save(project)
+    calls = []
+
+    def fake_extract(video, out, at):
+        calls.append((Path(video), Path(out), at))
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"jpeg")
+        return Path(out)
+
+    monkeypatch.setattr(
+        "realizer.project_service.extract_frame_at", fake_extract
+    )
+    saved, asset = service.extract_reference_frame(
+        project.id,
+        "shot_7",
+        attempt=7,
+        at=5.9,
+        asset_id="scene:shot_7:phone_down",
+        prompt="Phone just placed on the desk",
+    )
+
+    assert asset.id == "scene:shot_7:phone_down"
+    assert asset.kind == "scene"
+    assert asset.owner == "shot_7"
+    assert asset.path.startswith("references/extracted-")
+    assert calls[0][2] == 5.9
+    assert store.media_path(project.id, asset.path).is_file()
+    reloaded = store.load(project.id)
+    assert any(item.id == asset.id for item in reloaded.reference_assets)
+
+
+def test_project_sync_keeps_extracted_shot_reference_assets(tmp_path):
+    service, store, _director = make_service(tmp_path)
+    project = service.create_project("Custom refs", "A screenplay")
+    store.save(project)
+    state = service._workflow.load(project.id)
+    state.references = [
+        ReferenceAsset(
+            id="frame:shot_7:phone_placed",
+            kind="scene",
+            owner="shot_7",
+            prompt="Extracted phone frame",
+            path="/tmp/phone.jpg",
+            review=ImageReview(accepted=True, score=100),
+            attempts=[],
+        ),
+        ReferenceAsset(
+            id="shot:shot_1:first",
+            kind="scene",
+            owner="shot_1",
+            prompt="Synthetic first frame",
+            path="/tmp/first.jpg",
+            review=ImageReview(accepted=True, score=100),
+            attempts=[],
+        ),
+    ]
+
+    projected = service._workflow.project(state, project)
+
+    ids = [asset.id for asset in projected.reference_assets]
+    assert "frame:shot_7:phone_placed" in ids
+    assert "shot:shot_1:first" not in ids
+
+
+def test_reference_namespaces_distinguish_synthetic_and_extracted_frames():
+    from realizer.reference_ids import (
+        extracted_frame_reference_id,
+        is_extracted_frame_reference,
+        is_synthetic_shot_reference,
+        shot_frame_reference_id,
+    )
+
+    assert is_synthetic_shot_reference("shot:shot_7:first")
+    assert is_synthetic_shot_reference("shot:shot_7:last")
+    assert not is_synthetic_shot_reference("frame:shot_7:phone_placed")
+    assert is_extracted_frame_reference("frame:shot_7:phone_placed")
+    assert extracted_frame_reference_id("shot_7", "phone placed") == (
+        "frame:shot_7:phone-placed"
+    )
+    assert shot_frame_reference_id("shot_7", "first") == "shot:shot_7:first"

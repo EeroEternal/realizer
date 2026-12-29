@@ -8,8 +8,10 @@ state in project.json.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -18,11 +20,13 @@ import uuid
 from dataclasses import asdict, dataclass
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 from pydantic import ValidationError
 
-from .agent import AgentDirector
+from .agent import AgentDirector, agent_session_scope
 from .agent_film import (
     AgentFilmRunner,
     _create_task,
@@ -34,6 +38,8 @@ from .config import Settings
 from .film_edit import Finish as EditFinish
 from .film_edit import finish as render_edit
 from .film_mix import mix as mix_film
+from .film_performance import analyze as analyze_performance
+from .film_references import ImageReview, ReferenceAsset, _safe_id, keyframe_size
 from .film_project import Actor as FilmActor
 from .film_project import ColorGrade as FilmColorGrade
 from .film_project import Speech as FilmDialogue
@@ -42,8 +48,13 @@ from .film_project import Shot as FilmShot
 from .film_project import Sound as FilmSound
 from .film_sound import soundtrack as build_sound
 from .h3 import H3Error, build_h3, clamp_plan
-from .media import extract_last_frame
+from .media import extract_frame_at, extract_last_frame
 from .project_store import ProjectStore, _atomic_write_json
+from .reference_ids import (
+    extracted_frame_reference_id,
+    is_synthetic_shot_reference,
+    shot_frame_reference_id,
+)
 from .task_import import import_task as import_task_from_report
 from .projects import (
     ChatMessage,
@@ -65,15 +76,112 @@ from .projects import (
     diff_changes,
     redact_absolute_paths,
 )
-from .scene import PlanShot
+from .reference_views import (
+    DEFAULT_REFERENCE_VIEWS,
+    MAX_REFERENCE_IMAGES,
+    ReferenceView,
+    ensure_actor_views,
+    ensure_project_reference_views,
+    reference_image_views,
+    reference_manifest,
+)
+from .scene import PlanShot, ShotReview
+from .seedream import SeedreamClient
 from .studio import ShotQualityReport, inspect_clip
+from .workflow.adapters import (
+    AgentImageReviewer,
+    AgentKeyframePlanner,
+    AgentReferencePlanner,
+    AgentScenePlanner,
+    AgentShotPlanner,
+    AgentVideoReviewer,
+    InspectionAdapter,
+    SeedreamImageGenerator,
+    VideoAdapter,
+    _legacy_assets,
+    _project_scene_plan,
+    _script_plan,
+    _shot_design,
+    _shot_design_from_neutral,
+)
+from .workflow.engine import WorkflowEngine
+from .workflow.models import (
+    KeyframeMode,
+    KeyframeSet,
+    ShotState,
+    VideoAttempt,
+    WorkflowPause,
+    WorkflowState,
+)
+from .workflow.policies import StudioPolicy
 from .world import ShotPlan, WorldState
 
 log = logging.getLogger(__name__)
 
 _CONTINUITY_WARNING = "No previous accepted frame; treated as a hard cut."
 _CHAT_HISTORY_LIMIT = 20
-_H3_GENERATION_LOCK = asyncio.Lock()
+_CHAT_HISTORY_CHARS = 2000
+_H3_GENERATION_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = WeakKeyDictionary()
+
+
+def _h3_generation_lock() -> asyncio.Lock:
+    """Share one provider lock across every ProjectService on this event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _H3_GENERATION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _H3_GENERATION_LOCKS[loop] = lock
+    return lock
+
+
+_MAX_REFERENCE_BYTES = 8 * 1024 * 1024
+_MAX_REFERENCE_PIXELS = 16_000_000
+_REFERENCE_VIEW_ORDER = {
+    view_id: index for index, view_id in enumerate(DEFAULT_REFERENCE_VIEWS)
+}
+
+
+def _reference_image_extension(image_bytes: bytes) -> str:
+    """Validate an uploaded reference image and return its media suffix."""
+    if not image_bytes or len(image_bytes) > _MAX_REFERENCE_BYTES:
+        raise ProjectValidationError("reference image must be non-empty and <= 8 MiB")
+    from io import BytesIO
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in {"PNG", "JPEG"}:
+                raise ProjectValidationError("reference image must be PNG or JPEG")
+            if img.width * img.height > _MAX_REFERENCE_PIXELS:
+                raise ProjectValidationError("reference image exceeds 16 MP")
+    except ProjectValidationError:
+        raise
+    except Exception as exc:
+        raise ProjectValidationError(f"invalid reference image: {exc}") from exc
+    return "png" if fmt == "PNG" else "jpg"
+
+
+def _safe_media_name(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", value).strip("_") or "item"
+
+
+def _reference_image_stem(actor_key: str) -> str:
+    """Return a readable, collision-resistant media stem for an actor key.
+
+    Names that are already safe and unambiguous keep their readable form (so
+    ``wang`` still maps to ``wang-...``); names that lose information to
+    sanitization get a short stable digest of the original key. This keeps CJK
+    ids and ambiguous names such as ``"Li Na"`` / ``"Li_Na"`` on distinct
+    paths instead of both collapsing to ``item`` / ``Li_Na``.
+    """
+    safe = _safe_media_name(actor_key)
+    if safe != actor_key:
+        digest = hashlib.sha256(actor_key.encode("utf-8")).hexdigest()[:10]
+        return f"{safe}-{digest}"
+    return safe
 
 
 @dataclass
@@ -86,6 +194,678 @@ class _MixTransaction:
     recovery_path: Path
 
 
+@dataclass(frozen=True)
+class GenerationInputs:
+    """Resolved H3 inputs for one shot, computed when generation starts.
+
+    ``mode`` is the effective Omni task name (``fl2va``/``ref2va``/``t2va``),
+    not the advisory ``ShotPromptPlan.mode``.
+    """
+
+    mode: str
+    first_frame: Path | None
+    reference_images: list[Path]
+    reference_manifest: str
+
+
+class _LockedVideoGenerator:
+    """Serialize the new-flow provider create/wait/download port like legacy."""
+
+    def __init__(self, delegate: Any) -> None:
+        self.delegate = delegate
+
+    async def generate_video(self, **kwargs: Any) -> Any:
+        async with _h3_generation_lock():
+            return await self.delegate.generate_video(**kwargs)
+
+
+class _StudioMixPort:
+    """Adapt the shared mixer command to Studio's transactional master pipeline."""
+
+    def __init__(self, operation: Callable[[], Awaitable[Project]]) -> None:
+        self.operation = operation
+
+    async def mix(self, *, state: WorkflowState, out_path: Path) -> None:
+        del state, out_path  # Studio owns sound settings and atomic staging paths.
+        await self.operation()
+
+
+_WORKFLOW_PATH_RECORD_KEYS = {
+    "accepted_path",
+    "clip_path",
+    "contact_sheet_path",
+    "image_path",
+    "last_frame",
+    "selected_frame",
+    "selected_last_frame",
+}
+
+
+def _absolute_workflow_path(project_dir: Path, value: str | None) -> str | None:
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = project_dir / path
+    return str(path.resolve())
+
+
+def _stored_workflow_path(project_dir: Path, value: str | None) -> str | None:
+    if not value:
+        return None
+    path = Path(value)
+    try:
+        return path.resolve().relative_to(project_dir.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _workflow_records(
+    value: Any, converter: Callable[[str], str | None]
+) -> Any:
+    """Convert only known media fields in attempt/technical dictionaries."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                converter(item)
+                if key in _WORKFLOW_PATH_RECORD_KEYS
+                and isinstance(item, str)
+                and item
+                else _workflow_records(item, converter)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_workflow_records(item, converter) for item in value]
+    return value
+
+
+def _absolute_shot_plan(project_dir: Path, plan: ShotPlan | None) -> ShotPlan | None:
+    if plan is None:
+        return None
+    absolute = lambda value: _absolute_workflow_path(project_dir, value)
+    return plan.model_copy(
+        deep=True,
+        update={
+            "first_frame": absolute(plan.first_frame),
+            "last_frame": absolute(plan.last_frame),
+            "reference_images": [absolute(item) for item in plan.reference_images],
+            "reference_videos": [absolute(item) for item in plan.reference_videos],
+            "reference_audios": [absolute(item) for item in plan.reference_audios],
+        },
+    )
+
+
+def _stored_shot_plan(project_dir: Path, plan: ShotPlan | None) -> ShotPlan | None:
+    if plan is None:
+        return None
+    stored = lambda value: _stored_workflow_path(project_dir, value)
+    return plan.model_copy(
+        deep=True,
+        update={
+            "first_frame": stored(plan.first_frame),
+            "last_frame": stored(plan.last_frame),
+            "reference_images": [stored(item) for item in plan.reference_images],
+            "reference_videos": [stored(item) for item in plan.reference_videos],
+            "reference_audios": [stored(item) for item in plan.reference_audios],
+        },
+    )
+
+
+def _absolute_keyframes(
+    project_dir: Path, keyframes: KeyframeSet | None
+) -> KeyframeSet | None:
+    if keyframes is None:
+        return None
+    absolute = lambda value: _absolute_workflow_path(project_dir, value)
+    return keyframes.model_copy(
+        deep=True,
+        update={
+            "first_frame": absolute(keyframes.first_frame),
+            "last_frame": absolute(keyframes.last_frame),
+            "attempts": _workflow_records(keyframes.attempts, absolute),
+        },
+    )
+
+
+def _stored_keyframes(
+    project_dir: Path, keyframes: KeyframeSet | None
+) -> KeyframeSet | None:
+    if keyframes is None:
+        return None
+    stored = lambda value: _stored_workflow_path(project_dir, value)
+    return keyframes.model_copy(
+        deep=True,
+        update={
+            "first_frame": stored(keyframes.first_frame),
+            "last_frame": stored(keyframes.last_frame),
+            "attempts": _workflow_records(keyframes.attempts, stored),
+        },
+    )
+
+
+def _keyframes_commit_changed(
+    existing: KeyframeSet | None, current: KeyframeSet | None
+) -> bool:
+    """Compare committed media, never transient attempt/review checkpoints.
+
+    New engine commits carry an increasing counter. A pre-counter Studio
+    keyframe set is still treated as committed when it is cleared, and its first
+    successful engine replacement advances from zero to one.
+    """
+    if existing is not None and current is not None:
+        return existing.committed_revision != current.committed_revision
+    was_committed = existing is not None and bool(
+        existing.committed_revision or existing.first_frame or existing.last_frame
+    )
+    is_committed = current is not None and current.committed_revision > 0
+    return was_committed != is_committed
+
+
+class StudioStateAdapter:
+    """Map canonical neutral workflow state to the additive Studio document.
+
+    Engine paths are absolute while a command runs. Persisted project media stays
+    project-relative, and all legacy fields not owned by the neutral model are
+    copied from the current shot/attempt. Shots without keyframes stay on their
+    legacy route and are never destructively migrated.
+    """
+
+    def __init__(self, store: ProjectStore) -> None:
+        self.store = store
+
+    @staticmethod
+    def _scene_asset_id(project: Project, owner: str) -> str:
+        image_id = "wide"
+        if project.reference_plan is not None and owner.isdigit():
+            planned = next(
+                (
+                    scene
+                    for scene in project.reference_plan.scenes
+                    if scene.scene_index == int(owner)
+                ),
+                None,
+            )
+            if planned is not None and planned.images:
+                image_id = planned.images[0].id
+        return f"scene:{owner}:{image_id}"
+
+    @classmethod
+    def _scene_assets(cls, project: Project) -> list[ReferenceAsset]:
+        assets: list[ReferenceAsset] = []
+        for owner, recorded in project.references.scenes.items():
+            assets.append(
+                ReferenceAsset(
+                    id=cls._scene_asset_id(project, owner),
+                    kind="scene",
+                    owner=owner,
+                    prompt=f"Scene {owner} reference",
+                    path=recorded,
+                    review=ImageReview(accepted=True, score=100),
+                    attempts=[],
+                )
+            )
+        return assets
+
+    def _attempt_last_frame(self, project: Project, source: ProjectShot) -> str | None:
+        """Resolve a last frame, extracting it from a reviewed clip if needed.
+
+        Selection precedence: explicit selected attempt, latest reviewed and
+        technically passed attempt, then older accepted attempts. Extraction is
+        a cache write; it does not adopt the video attempt.
+        """
+        candidates: list[ProjectAttempt] = []
+        if source.selected_attempt is not None:
+            selected = next(
+                (item for item in source.attempts if item.attempt == source.selected_attempt),
+                None,
+            )
+            if selected is not None and selected.accepted:
+                candidates.append(selected)
+        for attempt in sorted(
+            source.attempts, key=lambda item: item.attempt, reverse=True
+        ):
+            review = attempt.review if isinstance(attempt.review, dict) else {}
+            if attempt.technical_pass and review.get("accepted"):
+                candidates.append(attempt)
+        for attempt in sorted(
+            source.attempts, key=lambda item: item.attempt, reverse=True
+        ):
+            if attempt.accepted:
+                candidates.append(attempt)
+        seen: set[int] = set()
+        for attempt in candidates:
+            if attempt.attempt in seen:
+                continue
+            seen.add(attempt.attempt)
+            candidate = f"shots/{source.id}/attempt-{attempt.attempt:02d}-last.jpg"
+            path = self.store.media_path(project.id, candidate)
+            if path.is_file():
+                return candidate
+            review = attempt.review if isinstance(attempt.review, dict) else {}
+            if not (
+                attempt.technical_pass
+                and review.get("accepted")
+                and attempt.clip
+            ):
+                continue
+            try:
+                clip = self.store.media_path(project.id, attempt.clip)
+                if not clip.is_file():
+                    continue
+                extract_last_frame(clip, path)
+            except Exception:
+                continue
+            if path.is_file():
+                return candidate
+        return None
+
+    def _shot_reference_frame(
+        self, project: Project, source: ProjectShot, frame: str
+    ) -> str | None:
+        """Resolve an earlier shot frame for keyframe position references."""
+        if frame == "last":
+            if source.keyframes is not None and source.keyframes.last_frame:
+                return source.keyframes.last_frame
+            if source.selected_frame:
+                return source.selected_frame
+            return self._attempt_last_frame(project, source)
+        if source.keyframes is not None and source.keyframes.first_frame:
+            return source.keyframes.first_frame
+        if source.selected_frame:
+            return source.selected_frame
+        return None
+
+    def _shot_reference_assets(self, project: Project) -> list[ReferenceAsset]:
+        assets: list[ReferenceAsset] = []
+        for source in project.shots:
+            for frame in ("first", "last"):
+                asset_id = shot_frame_reference_id(source.id, frame)
+                frame_path = self._shot_reference_frame(project, source, frame)
+                if not frame_path:
+                    continue
+                path = self.store.media_path(project.id, frame_path)
+                if not path.is_file():
+                    continue
+                label = "first" if frame == "first" else "last"
+                assets.append(
+                    ReferenceAsset(
+                        id=asset_id,
+                        kind="scene",
+                        owner=source.id,
+                        prompt=f"{label.capitalize()}-frame position reference from shot {source.id}",
+                        path=str(path.resolve()),
+                        review=ImageReview(accepted=True, score=100),
+                        attempts=[],
+                    )
+                )
+        return assets
+
+    def from_project(self, project: Project) -> WorkflowState:
+        root = self.store.project_dir(project.id)
+        absolute = lambda value: _absolute_workflow_path(root, value)
+        actor_views = {
+            f"character:{actor}:{view.id}": view
+            for actor, views in project.references.actor_views.items()
+            for view in views
+        }
+        stale_ids = {
+            asset_id
+            for asset_id, view in actor_views.items()
+            if view.stale and view.source == "generated"
+        }
+        references: list[ReferenceAsset] = []
+        for asset in project.reference_assets:
+            if asset.kind == "scene" and asset.id == self._scene_asset_id(
+                project, asset.owner
+            ):
+                recorded = project.references.scenes.get(str(asset.owner))
+                if not recorded or absolute(recorded) != absolute(asset.path):
+                    # The legacy scene slot owns replacement/deletion for its
+                    # matching planned asset, just as actor views do.
+                    continue
+            view = actor_views.get(asset.id)
+            if view is not None:
+                # Existing imports/deletions/edits remain authoritative. The
+                # canonical review history is reusable only for the same media.
+                if not view.image or asset.id in stale_ids:
+                    continue
+                if absolute(view.image) != absolute(asset.path):
+                    continue
+            updated = asset.model_copy(
+                deep=True,
+                update={
+                    "path": absolute(asset.path),
+                    "prompt": view.prompt if view is not None else asset.prompt,
+                    "attempts": _workflow_records(asset.attempts, absolute),
+                },
+            )
+            references.append(updated)
+        known = {asset.id for asset in references}
+        for asset in [*_legacy_assets(self.store, project), *self._scene_assets(project)]:
+            if asset.id not in known and asset.id not in stale_ids:
+                asset = asset.model_copy(
+                    deep=True,
+                    update={
+                        "path": absolute(asset.path),
+                        "attempts": _workflow_records(asset.attempts, absolute),
+                    },
+                )
+                references.append(asset)
+                known.add(asset.id)
+
+        for asset in self._shot_reference_assets(project):
+            if asset.id not in {item.id for item in references}:
+                references.append(asset)
+        shots: list[ShotState] = []
+        for shot in project.shots:
+            plan = None
+            if shot.plan is not None:
+                plan = ShotPlan(
+                    prompt=shot.plan.prompt,
+                    mode=shot.plan.mode,
+                    first_frame=absolute(
+                        shot.keyframes.first_frame
+                        if shot.keyframes is not None
+                        else shot.reference_first_frame
+                    ),
+                    last_frame=absolute(
+                        shot.keyframes.last_frame
+                        if shot.keyframes is not None
+                        and shot.keyframes.mode == "first_last"
+                        else None
+                    ),
+                    duration=shot.plan.duration,
+                    ratio=shot.plan.ratio,
+                    resolution=shot.plan.resolution,
+                    hard_cut=shot.plan.hard_cut,
+                    rationale=shot.plan.rationale,
+                )
+            attempts = [
+                VideoAttempt(
+                    attempt=attempt.attempt,
+                    seed=attempt.seed,
+                    task=attempt.task,
+                    clip=absolute(attempt.clip),
+                    contact_sheet=absolute(attempt.contact_sheet),
+                    technical=_workflow_records(attempt.technical, absolute),
+                    technical_pass=attempt.technical_pass,
+                    plan=_absolute_shot_plan(root, attempt.plan),
+                    storyboard_prompt=attempt.storyboard_prompt,
+                    review=ShotReview.model_validate(attempt.review)
+                    if attempt.review
+                    else None,
+                    accepted=attempt.accepted,
+                    error=attempt.error,
+                )
+                for attempt in shot.attempts
+            ]
+            status = shot.workflow_status
+            if shot.keyframes is None and status == "needs_keyframes":
+                status = {
+                    "accepted": "accepted",
+                    "failed": "failed",
+                    "reviewed": "video_reviewed",
+                }.get(shot.status, "needs_keyframes")
+            shots.append(
+                ShotState(
+                    **_shot_design(shot),
+                    scene_index=shot.scene_index,
+                    scene_reference_shots=list(shot.scene_reference_shots),
+                    keyframes=_absolute_keyframes(root, shot.keyframes),
+                    plan=plan,
+                    storyboard_prompt=shot.storyboard_prompt,
+                    attempts=attempts,
+                    selected_attempt=shot.selected_attempt,
+                    status=status,
+                )
+            )
+        pause = project.workflow_pause
+        if pause is not None:
+            pause = pause.model_copy(
+                deep=True,
+                update={
+                    "attempt_history": _workflow_records(
+                        pause.attempt_history, absolute
+                    )
+                },
+            )
+        return WorkflowState(
+            project_id=project.id,
+            title=project.title,
+            scene_plan=_script_plan(project),
+            reference_plan=project.reference_plan,
+            references=references,
+            shots=shots,
+            status=(
+                "complete"
+                if project.status == "complete" and project.workflow_status == "running"
+                else project.workflow_status
+            ),
+            gate=project.workflow_gate,
+            pause=pause,
+            revision=project.revision,
+        )
+
+    def load(self, project_id: str) -> WorkflowState:
+        return self.from_project(self.store.load(project_id))
+
+    def save(self, state: WorkflowState) -> None:
+        project = self.project(state, self.store.load(state.project_id))
+        self.store.save(project)
+
+    def _project_attempt(
+        self,
+        root: Path,
+        attempt: VideoAttempt,
+        state_revision: int,
+        existing: ProjectAttempt | None,
+    ) -> ProjectAttempt:
+        stored = lambda value: _stored_workflow_path(root, value)
+        technical = _workflow_records(attempt.technical, stored)
+        performance = technical.pop("performance", None)
+        data = existing.model_dump(mode="python") if existing is not None else {}
+        data.update(
+            {
+                "attempt": attempt.attempt,
+                "seed": attempt.seed or 0,
+                "clip": stored(attempt.clip) or "",
+                "contact_sheet": stored(attempt.contact_sheet),
+                "state_revision": (
+                    existing.state_revision if existing is not None else state_revision
+                ),
+                "technical": technical,
+                "technical_pass": attempt.technical_pass,
+                "review": attempt.review.model_dump(mode="json")
+                if attempt.review
+                else {},
+                "performance": performance
+                if performance is not None
+                else (existing.performance if existing is not None else {}),
+                "accepted": attempt.accepted,
+                "task": attempt.task,
+                "plan": _stored_shot_plan(root, attempt.plan),
+                "storyboard_prompt": attempt.storyboard_prompt,
+                "error": attempt.error,
+                "generation_mode": (
+                    existing.generation_mode if existing is not None else "fl2va"
+                ),
+            }
+        )
+        return ProjectAttempt.model_validate(data)
+
+    def _project_shot(
+        self,
+        root: Path,
+        shot: ShotState,
+        existing: ProjectShot | None,
+        gate,
+    ) -> ProjectShot:
+        keyframes = _stored_keyframes(root, shot.keyframes)
+        legacy = (
+            existing is not None
+            and existing.keyframes is None
+            and keyframes is None
+        )
+        plan = None
+        if legacy:
+            plan = existing.plan
+        elif shot.plan is not None:
+            old_plan = existing.plan if existing is not None else None
+            plan = ShotPromptPlan(
+                prompt=shot.plan.prompt,
+                mode=shot.plan.mode,
+                duration=shot.plan.duration or shot.duration,
+                ratio=shot.plan.ratio or "16:9",
+                resolution=shot.plan.resolution or "768P",
+                hard_cut=shot.plan.hard_cut,
+                rationale=shot.plan.rationale,
+                effective_continuity=shot.continuity,
+                first_frame_source=(
+                    old_plan.first_frame_source if old_plan is not None else None
+                ),
+                first_frame_attempt=(
+                    old_plan.first_frame_attempt if old_plan is not None else None
+                ),
+            )
+        keyframes_changed = _keyframes_commit_changed(
+            existing.keyframes if existing is not None else None, keyframes
+        )
+        plan_replaced = not legacy and plan is not None and (
+            existing is None or existing.plan != plan
+        )
+        revision = existing.state_revision if existing is not None else 0
+        if keyframes_changed or plan_replaced:
+            revision += 1
+        existing_attempts = (
+            {attempt.attempt: attempt for attempt in existing.attempts}
+            if existing is not None
+            else {}
+        )
+        attempts = [
+            self._project_attempt(
+                root, attempt, revision, existing_attempts.get(attempt.attempt)
+            )
+            for attempt in shot.attempts
+        ]
+        data = existing.model_dump(mode="python") if existing is not None else {}
+        status = existing.status if legacy else {
+            "needs_keyframes": "needs_plan",
+            "keyframes_reviewed": "needs_plan",
+            "needs_prompt": "needs_plan",
+            "prompt_ready": "planned",
+            "needs_video": "generating",
+            "video_reviewed": "reviewed",
+            "accepted": "accepted",
+            "failed": "failed",
+        }[shot.status]
+        stale = existing.stale if existing is not None else False
+        if keyframes_changed or plan_replaced:
+            stale = bool(attempts)
+        if (
+            existing is not None
+            and existing.selected_attempt is not None
+            and shot.selected_attempt is None
+        ):
+            stale = True
+        if shot.status == "accepted":
+            stale = False
+        plan_stale = existing.plan_stale if existing is not None else False
+        if keyframes_changed:
+            plan_stale = keyframes is None
+        if plan is not None:
+            plan_stale = False
+        data.update(
+            {
+                **_shot_design_from_neutral(shot),
+                "scene_index": shot.scene_index,
+                "plan": plan,
+                "storyboard_prompt": shot.storyboard_prompt,
+                "attempts": attempts,
+                "selected_attempt": shot.selected_attempt,
+                "selected_frame": (
+                    None if shot.selected_attempt is None else data.get("selected_frame")
+                ),
+                "status": status,
+                "state_revision": revision,
+                "plan_stale": plan_stale,
+                "stale": stale,
+                "keyframes": keyframes,
+                "workflow_status": shot.status,
+                "workflow_gate": (
+                    gate if gate is not None and gate.shot_id == shot.id else None
+                ),
+            }
+        )
+        return ProjectShot.model_validate(data)
+
+    def project(self, state: WorkflowState, project: Project) -> Project:
+        """Project neutral state onto ``project`` without saving or bumping revisions."""
+        root = self.store.project_dir(project.id)
+        existing = {shot.id: shot for shot in project.shots}
+        project.title = state.title
+        project.scene_plan = _project_scene_plan(state.scene_plan)
+        project.reference_plan = state.reference_plan
+        project.reference_assets = [
+            asset.model_copy(
+                deep=True,
+                update={
+                    "path": _stored_workflow_path(root, asset.path),
+                    "attempts": _workflow_records(
+                        asset.attempts,
+                        lambda value: _stored_workflow_path(root, value),
+                    ),
+                },
+            )
+            for asset in state.references
+            if not is_synthetic_shot_reference(asset.id)
+        ]
+        project.workflow_status = state.status
+        project.workflow_gate = state.gate
+        project.workflow_pause = (
+            state.pause.model_copy(
+                deep=True,
+                update={
+                    "attempt_history": _workflow_records(
+                        state.pause.attempt_history,
+                        lambda value: _stored_workflow_path(root, value),
+                    )
+                },
+            )
+            if state.pause is not None
+            else None
+        )
+        project.shots = [
+            self._project_shot(root, shot, existing.get(shot.id), state.gate)
+            for shot in state.shots
+        ]
+        # Preserve every gallery slot, including empty and imported views. Assets
+        # update their matching slot only; unrelated views are never removed.
+        for asset in project.reference_assets:
+            if asset.kind == "scene":
+                if asset.id == self._scene_asset_id(project, asset.owner):
+                    project.references.scenes[str(asset.owner)] = asset.path
+                continue
+            gallery = project.references.actor_views.setdefault(asset.owner, [])
+            prefix = f"character:{asset.owner}:"
+            view_id = asset.id[len(prefix) :] if asset.id.startswith(prefix) else asset.id
+            view = next((item for item in gallery if item.id == view_id), None)
+            if view is None:
+                view = ReferenceView(id=view_id)
+                gallery.append(view)
+            changed = view.image != asset.path
+            view.prompt = asset.prompt
+            view.image = asset.path
+            if changed:
+                view.source = "generated"
+                view.generated_at = time.time()
+            view.stale = False
+            view.error = None
+        ensure_project_reference_views(project)
+        project.updated_at = time.time()
+        return project
+
+
 class ProjectService:
     """Coordinate Studio projects, one persistent job per project, and planning."""
 
@@ -96,17 +876,24 @@ class ProjectService:
         store: ProjectStore | None = None,
         director: Any | None = None,
         h3_factory: Callable[[Settings], Any] | None = None,
+        seedream_factory: Callable[[Settings], Any] | None = None,
         inspector: Callable[..., Any] | None = None,
         mixer: Callable[..., Any] | None = None,
         score_threshold: float = 60.0,
+        performance: bool = False,
+        performance_model: Path | None = None,
     ) -> None:
         self.settings = settings
         self.store = store or ProjectStore(settings)
+        self._workflow = StudioStateAdapter(self.store)
         self.director = director
         self.h3_factory = h3_factory or build_h3
+        self.seedream_factory = seedream_factory
         self.inspector = inspector or inspect_clip
         self.mixer = mixer or mix_film
         self.score_threshold = float(score_threshold)
+        self.performance = bool(performance)
+        self.performance_model = Path(performance_model or "data/models/face.task")
         self._h3: Any | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -171,34 +958,35 @@ class ProjectService:
         cleaned = target.strip()
         if not cleaned or len(cleaned) > 80:
             raise ProjectValidationError("reference target must be 1..80 characters")
-        if not image_bytes or len(image_bytes) > 8 * 1024 * 1024:
-            raise ProjectValidationError("reference image must be non-empty and <= 8 MiB")
-        from io import BytesIO
-        from PIL import Image
-
-        try:
-            with Image.open(BytesIO(image_bytes)) as img:
-                fmt = (img.format or "").upper()
-                if fmt not in {"PNG", "JPEG"}:
-                    raise ProjectValidationError("reference image must be PNG or JPEG")
-                if img.width * img.height > 16_000_000:
-                    raise ProjectValidationError("reference image exceeds 16 MP")
-        except ProjectValidationError:
-            raise
-        except Exception as exc:
-            raise ProjectValidationError(f"invalid reference image: {exc}") from exc
-
-        ext = "png" if fmt == "PNG" else "jpg"
-        safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", cleaned).strip("_") or "item"
-        rel = f"references/{kind}-{safe}.{ext}"
-
+        ext = _reference_image_extension(image_bytes)
         project = self.store.load(project_id)
         self._ensure_no_active_job(project)
-        dest = self.store.media_path(project_id, rel)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(image_bytes)
-        bucket = {"actor": project.references.actors, "costume": project.references.costumes, "scene": project.references.scenes}[kind]
-        bucket[cleaned] = rel
+        if kind == "actor":
+            self._replace_reference_view(
+                project,
+                cleaned,
+                "front",
+                image_bytes,
+                ext,
+                forget_legacy=False,
+            )
+            front = self._find_reference_view(
+                self._actor_views_or_raise(project, cleaned), "front"
+            )
+            # Keep the old API's map as a read-compatible mirror of the view.
+            assert front.image is not None
+            project.references.actors[cleaned] = front.image
+        else:
+            safe = _reference_image_stem(cleaned)
+            rel = f"references/{kind}-{safe}.{ext}"
+            dest = self.store.media_path(project_id, rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(image_bytes)
+            bucket = {
+                "costume": project.references.costumes,
+                "scene": project.references.scenes,
+            }[kind]
+            bucket[cleaned] = rel
         project.revision += 1
         project.updated_at = time.time()
         self.store.save(project)
@@ -211,14 +999,359 @@ class ProjectService:
         self._ensure_no_active_job(project)
         bucket = {"actor": project.references.actors, "costume": project.references.costumes, "scene": project.references.scenes}[kind]
         removed = bucket.pop(target, None)
-        if removed is not None:
-            for shot in project.shots:
-                if shot.reference_first_frame == removed:
-                    shot.reference_first_frame = None
+        deleted = {removed} if removed else set()
+        is_actor = kind == "actor" and bool(target.strip())
+        if is_actor:
+            views = self._actor_views_or_none(project, target)
+            front = next(
+                (view for view in views or () if view.id == "front"), None
+            )
+            if front is not None:
+                if front.image:
+                    deleted.add(front.image)
+                self._clear_reference_image(front)
+                self._mark_front_dependents_stale(views)
+            self._forget_legacy_actor_references(
+                project, self._reference_actor_keys(project, target)
+            )
+        # Clear stale first-frame bindings before computing reference users:
+        # otherwise the shot still looks like an fl2va shot and is exempted.
+        invalidated = self._clear_reference_first_frame(project, deleted)
+        if is_actor:
+            invalidated |= self._reference_user_shot_ids(project, target)
+        self._invalidate_shots(project, invalidated)
         project.revision += 1
         project.updated_at = time.time()
         self.store.save(project)
         return project
+
+    # --------------------------------------------------- actor reference views
+
+    def update_reference_prompt(
+        self, project_id: str, actor: str, view_id: str, prompt: str
+    ) -> Project:
+        """Edit one view prompt without touching generated media or staleness."""
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        view = self._find_reference_view(
+            self._actor_views_or_raise(project, actor), view_id
+        )
+        view.prompt = str(prompt)
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
+
+    def import_reference_view(
+        self, project_id: str, actor: str, view_id: str, image_bytes: bytes
+    ) -> Project:
+        """Replace one view with an externally imported PNG/JPEG image."""
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        ext = _reference_image_extension(image_bytes)
+        self._replace_reference_view(
+            project, actor, view_id, image_bytes, ext
+        )
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
+
+    def _replace_reference_view(
+        self,
+        project: Project,
+        actor: str,
+        view_id: str,
+        image_bytes: bytes,
+        ext: str,
+        *,
+        forget_legacy: bool = True,
+    ) -> None:
+        """Write one imported view and invalidate every affected generation."""
+        views = self._actor_views_or_raise(project, actor)
+        view = self._find_reference_view(views, view_id)
+        canonical = self._canonical_actor_key(project, actor, views)
+        rel = self._reference_image_path(project, canonical, view.id, ext)
+        previous = view.image
+        dest = self.store.media_path(project.id, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(image_bytes)
+
+        view.image = rel
+        view.source = "imported"
+        view.stale = False
+        view.generated_at = None
+        view.error = None
+        if view.id == "front":
+            self._mark_front_dependents_stale(views)
+            if forget_legacy:
+                self._forget_legacy_actor_references(
+                    project, self._reference_actor_keys(project, actor)
+                )
+        replaced = {path for path in (previous, rel) if path is not None}
+        self._invalidate_reference_users(project, actor, replaced)
+
+    def delete_reference_view(
+        self, project_id: str, actor: str, view_id: str
+    ) -> Project:
+        """Remove one view's image binding while keeping its prompt and defaults."""
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        views = self._actor_views_or_raise(project, actor)
+        view = self._find_reference_view(views, view_id)
+        deleted = {view.image} if view.image else set()
+        self._clear_reference_image(view)
+        if view.id == "front":
+            self._mark_front_dependents_stale(views)
+            self._forget_legacy_actor_references(
+                project, self._reference_actor_keys(project, actor)
+            )
+        invalidated = self._clear_reference_first_frame(project, deleted)
+        invalidated |= self._reference_user_shot_ids(project, actor)
+        self._invalidate_shots(project, invalidated)
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
+
+    def _actor_views_or_raise(
+        self, project: Project, actor: str
+    ) -> list[ReferenceView]:
+        self._validate_reference_actor(project, actor)
+        try:
+            return ensure_actor_views(project, actor)
+        except ValueError as exc:
+            raise ProjectValidationError(str(exc)) from exc
+
+    def _actor_views_or_none(
+        self, project: Project, actor: str
+    ) -> list[ReferenceView] | None:
+        if not str(actor).strip():
+            return None
+        try:
+            keys = self._reference_actor_keys(project, actor)
+        except ProjectValidationError:
+            return None
+        for key in keys:
+            views = project.references.actor_views.get(key)
+            if views is not None:
+                return views
+        return None
+
+    @staticmethod
+    def _canonical_actor_key(
+        project: Project, actor: str, views: list[ReferenceView]
+    ) -> str:
+        """Return the gallery key backing ``views`` (the canonical character id)."""
+        for key, gallery in project.references.actor_views.items():
+            if gallery is views:
+                return key
+        key = str(actor).strip()
+        if project.scene_plan is not None:
+            for character in project.scene_plan.characters:
+                if key in (character.id, character.name):
+                    return character.id
+        return key
+
+    @staticmethod
+    def _reference_image_owners(
+        project: Project, rel: str
+    ) -> set[tuple[str, str]]:
+        return {
+            (key, view.id)
+            for key, views in project.references.actor_views.items()
+            for view in views
+            if view.image == rel
+        }
+
+    def _reference_image_path(
+        self, project: Project, actor_key: str, view_id: str, ext: str
+    ) -> str:
+        """Choose a path that cannot overwrite another view's image.
+
+        Ambiguous actor keys already carry a stable digest from
+        :func:`_reference_image_stem`; an additional digest disambiguates old
+        projects whose galleries were written before that fix.
+        """
+        stem = _reference_image_stem(actor_key)
+        owner = (actor_key, view_id)
+        candidate = f"references/{stem}-{view_id}.{ext}"
+        if not (self._reference_image_owners(project, candidate) - {owner}):
+            return candidate
+        digest = hashlib.sha256(
+            f"{actor_key}\0{view_id}".encode("utf-8")
+        ).hexdigest()[:10]
+        candidate = f"references/{stem}-{digest}-{view_id}.{ext}"
+        if not (self._reference_image_owners(project, candidate) - {owner}):
+            return candidate
+        raise ProjectValidationError(
+            f"reference image path is already in use: {candidate}"
+        )
+
+    @staticmethod
+    def _find_reference_view(
+        views: list[ReferenceView], view_id: str
+    ) -> ReferenceView:
+        view = next((item for item in views if item.id == view_id), None)
+        if view is None:
+            raise ProjectValidationError(f"unknown reference view: {view_id}")
+        return view
+
+    @staticmethod
+    def _clear_reference_image(view: ReferenceView) -> None:
+        view.image = None
+        view.source = None
+        view.stale = False
+        view.generated_at = None
+        view.error = None
+
+    @staticmethod
+    def _mark_front_dependents_stale(views: list[ReferenceView]) -> None:
+        for view in views:
+            if view.id != "front" and view.source == "generated":
+                view.stale = True
+
+    @staticmethod
+    def _reference_actor_keys(project: Project, actor: str) -> set[str]:
+        key = str(actor).strip()
+        if not key:
+            raise ProjectValidationError("actor must not be empty")
+        keys = {key}
+        if project.scene_plan is not None:
+            for character in project.scene_plan.characters:
+                if key == character.id or (character.name and key == character.name):
+                    keys.add(character.id)
+                    if character.name:
+                        keys.add(character.name)
+        return keys
+
+    @staticmethod
+    def _forget_legacy_actor_references(
+        project: Project, actor_keys: set[str]
+    ) -> None:
+        for key in list(project.references.actors):
+            if key in actor_keys:
+                project.references.actors.pop(key, None)
+
+    def _invalidate_reference_users(
+        self,
+        project: Project,
+        actor: str,
+        replaced_paths: set[str] | None = None,
+    ) -> None:
+        """Invalidate reference users and shots bound to replaced view bytes."""
+        shot_ids = self._reference_user_shot_ids(project, actor)
+        if replaced_paths:
+            shot_ids.update(
+                shot.id
+                for shot in project.shots
+                if shot.reference_first_frame in replaced_paths
+            )
+        self._invalidate_shots(project, shot_ids)
+
+    def _reference_user_shot_ids(
+        self, project: Project, actor: str
+    ) -> set[str]:
+        actor_keys = self._reference_actor_keys(project, actor)
+        shot_ids: set[str] = set()
+        for shot in project.shots:
+            if not actor_keys.intersection(shot.characters):
+                continue
+            if self._has_effective_first_frame(project, shot):
+                continue
+            shot_ids.add(shot.id)
+        return shot_ids
+
+    def _clear_reference_first_frame(
+        self, project: Project, media_paths: set[str]
+    ) -> set[str]:
+        """Clear deleted first-frame bindings and return rerouted shot ids."""
+        rerouted: set[str] = set()
+        if not media_paths:
+            return rerouted
+        for shot in project.shots:
+            if shot.reference_first_frame not in media_paths:
+                continue
+            shot.reference_first_frame = None
+            # Clearing an unused binding on a continuous shot does not change
+            # its effective route, so only bump shots that lost their frame.
+            if not self._has_effective_first_frame(project, shot):
+                rerouted.add(shot.id)
+        return rerouted
+
+    def _invalidate_shots(self, project: Project, shot_ids: set[str]) -> None:
+        """Bump and clear selected state for exactly the given shots."""
+        if not shot_ids:
+            return
+        for shot in project.shots:
+            if shot.id not in shot_ids:
+                continue
+            shot.state_revision += 1
+            shot.selected_attempt = None
+            shot.selected_frame = None
+            shot.stale = True
+            if shot.keyframes is not None:
+                shot.keyframes = None
+                shot.plan = None
+                shot.storyboard_prompt = None
+                shot.plan_stale = True
+                shot.status = "needs_plan"
+                shot.workflow_status = "needs_keyframes"
+                shot.workflow_gate = None
+                project.workflow_status = "running"
+                project.workflow_gate = None
+                project.workflow_pause = None
+        self._invalidate_frame_dependents(project, shot_ids)
+
+    def _has_effective_first_frame(
+        self, project: Project, shot: ProjectShot
+    ) -> bool:
+        if shot.reference_first_frame:
+            return True
+        plan = shot.plan
+        if plan is None or plan.first_frame_source is None:
+            return False
+        source = next(
+            (item for item in project.shots if item.id == plan.first_frame_source),
+            None,
+        )
+        return self._accepted_attempt(source) is not None
+
+    def _mark_generated_views_stale(
+        self, project: Project, actors: set[str] | list[str]
+    ) -> None:
+        """Mark generated views stale after their character description changes."""
+        for actor in actors:
+            if not str(actor).strip():
+                continue
+            for key in self._reference_actor_keys(project, actor):
+                views = project.references.actor_views.get(key)
+                if not views:
+                    continue
+                for view in views:
+                    if view.source == "generated":
+                        view.stale = True
+
+    @staticmethod
+    def _changed_character_ids(before, after) -> set[str]:
+        old = {character.id: character for character in before}
+        new = {character.id: character for character in after}
+        return {
+            character_id
+            for character_id in old.keys() | new.keys()
+            if old.get(character_id) != new.get(character_id)
+        }
+
+    def _mark_changed_character_views_stale(
+        self, before: Project, after: Project
+    ) -> None:
+        if before.scene_plan is None or after.scene_plan is None:
+            return
+        changed = self._changed_character_ids(
+            before.scene_plan.characters, after.scene_plan.characters
+        )
+        if changed:
+            self._mark_generated_views_stale(after, changed)
 
     async def export_edit(
         self, project_id: str, settings: EditFinish
@@ -332,6 +1465,7 @@ class ProjectService:
         if candidate.revision == project.revision:
             return project
 
+        self._mark_changed_character_views_stale(project, candidate)
         self._archive_completed(project, candidate, "edit completed project")
         candidate.updated_at = time.time()
         self.store.save(candidate)
@@ -348,14 +1482,37 @@ class ProjectService:
             project = self.store.load(project_id)
             self._ensure_no_active_job(project)
             base_revision = project.revision
-            history = [
-                item.model_dump(mode="json")
-                for item in project.chat[-_CHAT_HISTORY_LIMIT:]
-            ]
-            result = await self._get_director().edit_project(
-                self._chat_snapshot(project), message, history
-            )
+            history = []
+            for item in project.chat[-_CHAT_HISTORY_LIMIT:]:
+                record = item.model_dump(mode="json")
+                content = record.get("content")
+                if isinstance(content, str) and len(content) > _CHAT_HISTORY_CHARS:
+                    record["content"] = content[:_CHAT_HISTORY_CHARS]
+                history.append(record)
+            project_path = str(self.store.project_dir(project.id) / "project.json")
+            project_locator = {
+                "id": project.id,
+                "title": project.title,
+                "revision": project.revision,
+                "path": project_path,
+            }
+            with agent_session_scope(
+                project.id,
+                project.agent_session_id,
+                str(self.store.project_dir(project.id) / "project.json"),
+            ):
+                result = await self._get_director().edit_project(
+                    project_locator,
+                    message,
+                    history,
+                    project_id=project.id,
+                    project_path=project_path,
+                )
 
+            # The Agent may have used the frame-extraction tool while the chat
+            # lock was held; reload so its new reference asset is not overwritten.
+            project = self.store.load(project_id)
+            base_revision = project.revision
             try:
                 if not isinstance(result, dict) or set(result) != {"reply", "changes"}:
                     raise ValueError(
@@ -382,6 +1539,9 @@ class ProjectService:
                     ChatMessage(role="assistant", content=reply),
                 ]
             )
+            session_id = self._agent_session_id(project.id)
+            if session_id:
+                project.agent_session_id = session_id
             project.updated_at = time.time()
             self.store.save(project)
             return {
@@ -415,6 +1575,7 @@ class ProjectService:
             "prompt_brief",
             "continuity",
             "from_shot",
+            "scene_reference_shots",
             "allow_static",
             "storyboard_prompt",
         }
@@ -426,6 +1587,19 @@ class ProjectService:
                 if shot.plan is not None
                 else None
             )
+            item["keyframes"] = (
+                {
+                    "first_prompt": shot.keyframes.first_prompt,
+                    "last_prompt": shot.keyframes.last_prompt,
+                    "reference_image_ids": list(
+                        shot.keyframes.reference_image_ids
+                    ),
+                    "has_first_frame": bool(shot.keyframes.first_frame),
+                    "has_last_frame": bool(shot.keyframes.last_frame),
+                }
+                if shot.keyframes is not None
+                else None
+            )
             shots.append(item)
         return {
             "title": project.title,
@@ -435,8 +1609,344 @@ class ProjectService:
                 if project.scene_plan is not None
                 else None
             ),
+            "reference_assets": [
+                {
+                    "id": asset.id,
+                    "kind": asset.kind,
+                    "owner": asset.owner,
+                    # The catalog is for id selection, not prompt editing. Keep
+                    # it small so the OpenCode runtime can pass the snapshot as
+                    # a command argument without hitting ARG_MAX.
+                    "prompt": (asset.prompt or "")[:160],
+                }
+                for asset in project.reference_assets
+            ],
             "shots": shots,
         }
+
+    # -------------------------------------------------------- shared workflow
+
+    def _workflow_engine(
+        self,
+        project: Project,
+        *,
+        store: StudioStateAdapter | None = None,
+        image_generator: Any | None = None,
+        video: bool = False,
+        base_seed: int = 1101,
+        mixer: Any | None = None,
+    ) -> WorkflowEngine:
+        """Compose neutral ports; only the requested stage performs external I/O."""
+        director = self._get_director()
+        ports = SimpleNamespace(
+            out_dir=self.store.project_dir(project.id),
+            threshold=self.score_threshold,
+            require_reference_coverage=True,
+            keyframe_size=keyframe_size(self.settings),
+            base_seed=base_seed,
+            store=store,
+            attempt_number_allocator=lambda shot: self._next_attempt_number(
+                project, shot
+            ),
+            scene_planner=AgentScenePlanner(director),
+            reference_planner=AgentReferencePlanner(director),
+            keyframe_planner=AgentKeyframePlanner(director),
+            image_reviewer=AgentImageReviewer(director),
+            shot_planner=AgentShotPlanner(director, settings=self.settings),
+        )
+        if image_generator is not None:
+            ports.image_generator = SeedreamImageGenerator(image_generator)
+        if mixer is not None:
+            ports.mixer = mixer
+        if video:
+            ports.video_generator = _LockedVideoGenerator(
+                VideoAdapter(self.settings, client=self._get_h3())
+            )
+            ports.technical_inspector = InspectionAdapter(
+                self.settings,
+                performance=self.performance,
+                performance_model=self.performance_model,
+                inspector=self.inspector,
+            )
+            ports.video_reviewer = AgentVideoReviewer(
+                director, policy=_review_policy(self.score_threshold)
+            )
+        return WorkflowEngine(ports, StudioPolicy())
+
+    def _new_seedream(self) -> Any:
+        return (
+            self.seedream_factory(self.settings)
+            if self.seedream_factory is not None
+            else SeedreamClient(self.settings)
+        )
+
+    @staticmethod
+    async def _close_seedream(client: Any) -> None:
+        close = getattr(client, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                log.warning("could not close Seedream client", exc_info=True)
+
+    def _supports_shared_references(self) -> bool:
+        if self.director is None:
+            return True
+        return all(
+            callable(getattr(self.director, name, None))
+            for name in ("plan_references", "review_image")
+        )
+
+    @staticmethod
+    def _require_reference_plan(project: Project):
+        if project.scene_plan is None:
+            raise ProjectValidationError("references requires a scene plan")
+        return project.scene_plan
+
+    @staticmethod
+    def _require_reference_retry(project: Project):
+        if project.reference_plan is None:
+            raise ProjectValidationError("reference retry requires a reference plan")
+        return project.reference_plan
+
+    def _validate_keyframe_capability(self, project: Project, shot_id: str) -> None:
+        self._find_shot(project, shot_id)
+        if not callable(getattr(self._get_director(), "plan_keyframes", None)):
+            raise ProjectValidationError(
+                "shared keyframes require the director to implement plan_keyframes; "
+                "use the legacy shot flow or configure a keyframe-capable director"
+            )
+
+    def _validate_keyframe_retry(
+        self, project: Project, shot_id: str, frame: str
+    ) -> None:
+        self._validate_keyframe_capability(project, shot_id)
+        _, shot = self._find_shot(project, shot_id)
+        if shot.keyframes is None:
+            raise ProjectValidationError(f"shot {shot_id} has no keyframes to retry")
+        if frame == "last" and shot.keyframes.mode != "first_last":
+            raise ProjectValidationError(f"shot {shot_id} has no last keyframe to retry")
+
+    async def _prepare_references(self, project: Project) -> Project:
+        self._archive_completed(project, project, "replace references after completion")
+        self.store.save(project)
+        client = self._new_seedream()
+        try:
+            engine = self._workflow_engine(
+                project, store=self._workflow, image_generator=client
+            )
+            await engine.prepare_references(self._workflow.load(project.id))
+            return self.store.load(project.id)
+        finally:
+            await self._close_seedream(client)
+
+    async def _keyframes(
+        self,
+        project: Project,
+        shot_id: str,
+        mode: KeyframeMode,
+        *,
+        retry_frame: Literal["first", "last"] | None = None,
+    ) -> Project:
+        self._archive_completed(project, project, "replace keyframes after completion")
+        self.store.save(project)
+        client = self._new_seedream()
+        try:
+            engine = self._workflow_engine(
+                project, store=self._workflow, image_generator=client
+            )
+            state = self._workflow.load(project.id)
+            if retry_frame is None:
+                await engine.generate_keyframes(state, shot_id, mode)
+            else:
+                await engine.retry_keyframe(state, shot_id, retry_frame)
+            return self.store.load(project.id)
+        finally:
+            await self._close_seedream(client)
+
+    def update_workflow_reference_prompt(
+        self, project_id: str, asset_id: str, prompt: str
+    ) -> Project:
+        if not prompt.strip():
+            raise ProjectValidationError("reference prompt must not be empty")
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        found = False
+        for asset in project.reference_assets:
+            if asset.id == asset_id:
+                asset.prompt = prompt
+                found = True
+        if project.reference_plan is not None:
+            for character in project.reference_plan.characters:
+                for view in character.views:
+                    if f"character:{character.character_id}:{view.id}" == asset_id:
+                        view.prompt = prompt
+                        found = True
+            for scene in project.reference_plan.scenes:
+                for image in scene.images:
+                    if f"scene:{scene.scene_index}:{image.id}" == asset_id:
+                        image.prompt = prompt
+                        found = True
+        if not found:
+            raise ProjectNotFound(f"reference asset not found: {asset_id}")
+        # Keep the existing actor panel editable/readable during the migration.
+        for actor, views in project.references.actor_views.items():
+            for view in views:
+                if f"character:{actor}:{view.id}" == asset_id:
+                    view.prompt = prompt
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
+
+    def delete_workflow_reference(
+        self, project_id: str, asset_id: str
+    ) -> Project:
+        """Remove a generated reference asset and every editable reference to it."""
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        asset = next(
+            (item for item in project.reference_assets if item.id == asset_id),
+            None,
+        )
+        if asset is None:
+            raise ProjectNotFound(f"reference asset not found: {asset_id}")
+        project.reference_assets = [
+            item for item in project.reference_assets if item.id != asset_id
+        ]
+        if project.reference_plan is not None:
+            for character in project.reference_plan.characters:
+                character.views = [
+                    view
+                    for view in character.views
+                    if f"character:{character.character_id}:{view.id}" != asset_id
+                ]
+            for scene in project.reference_plan.scenes:
+                scene.images = [
+                    image
+                    for image in scene.images
+                    if f"scene:{scene.scene_index}:{image.id}" != asset_id
+                ]
+            project.reference_plan.characters = [
+                character
+                for character in project.reference_plan.characters
+                if character.views
+            ]
+            project.reference_plan.scenes = [
+                scene for scene in project.reference_plan.scenes if scene.images
+            ]
+        if asset.kind == "scene":
+            owner = str(asset.owner)
+            if project.references.scenes.get(owner) == asset.path:
+                project.references.scenes.pop(owner, None)
+        elif asset.kind == "character":
+            for views in project.references.actor_views.values():
+                views[:] = [
+                    view
+                    for view in views
+                    if f"character:{asset.owner}:{view.id}" != asset_id
+                ]
+        for shot in project.shots:
+            if shot.keyframes is None:
+                continue
+            shot.keyframes.reference_image_ids = [
+                reference_id
+                for reference_id in shot.keyframes.reference_image_ids
+                if reference_id != asset_id
+            ]
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
+
+    def extract_reference_frame(
+        self,
+        project_id: str,
+        shot_id: str,
+        *,
+        attempt: int | None = None,
+        at: float = 0.0,
+        asset_id: str | None = None,
+        prompt: str = "",
+    ) -> tuple[Project, ReferenceAsset]:
+        """Extract one video frame and add it to the project reference catalog."""
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        _, shot = self._find_shot(project, shot_id)
+        if not math.isfinite(at) or at < 0:
+            raise ProjectValidationError("frame time must be a non-negative number")
+        source_attempt = (
+            next((item for item in shot.attempts if item.attempt == attempt), None)
+            if attempt is not None
+            else next(
+                (
+                    item
+                    for item in reversed(shot.attempts)
+                    if item.attempt == shot.selected_attempt
+                ),
+                None,
+            )
+            or (shot.attempts[-1] if shot.attempts else None)
+        )
+        if source_attempt is None:
+            raise ProjectValidationError(
+                f"shot {shot_id} has no video attempt to extract a frame from"
+            )
+        clip = self.store.media_path(project.id, source_attempt.clip)
+        if not clip.is_file():
+            raise ProjectValidationError(
+                f"shot {shot_id} attempt {source_attempt.attempt} clip is missing"
+            )
+        chosen_id = (asset_id or "").strip() or extracted_frame_reference_id(
+            shot_id, f"frame-{int(round(at * 1000))}"
+        )
+        if is_synthetic_shot_reference(chosen_id):
+            raise ProjectValidationError(
+                "extracted frame ids use the frame:<shot_id>:<label> namespace, "
+                "not shot:<shot_id>:first|last"
+            )
+        if any(asset.id == chosen_id for asset in project.reference_assets):
+            raise ProjectValidationError(f"reference asset already exists: {chosen_id}")
+        safe = _safe_id(chosen_id)
+        relative = f"references/extracted-{safe}-{uuid.uuid4().hex[:12]}.jpg"
+        destination = self.store.media_path(project.id, relative)
+        extract_frame_at(clip, destination, at)
+        asset = ReferenceAsset(
+            id=chosen_id,
+            kind="scene",
+            owner=shot.id,
+            prompt=prompt.strip()
+            or f"Extracted frame at {at:.2f}s from {shot.id} attempt {source_attempt.attempt}",
+            references=[],
+            path=relative,
+            review=ImageReview(accepted=True, score=100),
+            attempts=[],
+        )
+        project.reference_assets.append(asset)
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project, asset
+
+    def update_keyframe_prompt(
+        self, project_id: str, shot_id: str, frame: str, prompt: str
+    ) -> Project:
+        if frame not in {"first", "last"}:
+            raise ProjectValidationError(f"unknown keyframe: {frame}")
+        if not prompt.strip():
+            raise ProjectValidationError("keyframe prompt must not be empty")
+        project = self.store.load(project_id)
+        self._ensure_no_active_job(project)
+        _, shot = self._find_shot(project, shot_id)
+        if shot.keyframes is None:
+            raise ProjectValidationError(f"shot {shot_id} has no keyframes to edit")
+        if frame == "last" and shot.keyframes.mode != "first_last":
+            raise ProjectValidationError(f"shot {shot_id} has no last keyframe to edit")
+        setattr(shot.keyframes, f"{frame}_prompt", prompt)
+        project.revision += 1
+        project.updated_at = time.time()
+        self.store.save(project)
+        return project
 
     # ------------------------------------------------------------------- jobs
 
@@ -447,6 +1957,74 @@ class ProjectService:
             shot_id=None,
             validate=lambda project: self._validate_plan_scene(project, replace),
             operation=lambda project: self._plan_scene(project, replace=replace),
+        )
+
+    def start_references(self, project_id: str) -> ProjectJob:
+        return self._start_job(
+            project_id,
+            kind="references",
+            shot_id=None,
+            validate=self._require_reference_plan,
+            operation=self._prepare_references,
+        )
+
+    def start_retry_reference(self, project_id: str, asset_id: str) -> ProjectJob:
+        async def retry(project: Project) -> Project:
+            self._archive_completed(project, project, "retry reference after completion")
+            self.store.save(project)
+            client = self._new_seedream()
+            try:
+                engine = self._workflow_engine(
+                    project, store=self._workflow, image_generator=client
+                )
+                await engine.retry_reference(
+                    self._workflow.load(project.id), asset_id
+                )
+                return self.store.load(project.id)
+            finally:
+                await self._close_seedream(client)
+
+        return self._start_job(
+            project_id,
+            kind="references",
+            shot_id=None,
+            validate=self._require_reference_retry,
+            operation=retry,
+        )
+
+    def start_keyframes(
+        self, project_id: str, shot_id: str, mode: KeyframeMode
+    ) -> ProjectJob:
+        if mode not in {"first_last", "first_only"}:
+            raise ProjectValidationError(f"unknown keyframe mode: {mode}")
+        return self._start_job(
+            project_id,
+            kind="keyframes",
+            shot_id=shot_id,
+            validate=lambda project: self._validate_keyframe_capability(
+                project, shot_id
+            ),
+            operation=lambda project: self._keyframes(project, shot_id, mode),
+        )
+
+    def start_retry_keyframe(
+        self, project_id: str, shot_id: str, frame: Literal["first", "last"]
+    ) -> ProjectJob:
+        if frame not in {"first", "last"}:
+            raise ProjectValidationError(f"unknown keyframe: {frame}")
+        return self._start_job(
+            project_id,
+            kind="keyframes",
+            shot_id=shot_id,
+            validate=lambda project: self._validate_keyframe_retry(
+                project, shot_id, frame
+            ),
+            operation=lambda project: self._keyframes(
+                project,
+                shot_id,
+                self._find_shot(project, shot_id)[1].keyframes.mode,
+                retry_frame=frame,
+            ),
         )
 
     def start_plan_shot(self, project_id: str, shot_id: str) -> ProjectJob:
@@ -476,6 +2054,31 @@ class ProjectService:
             shot_id=None,
             validate=self._validate_mix,
             operation=self._mix,
+        )
+
+    def start_generate_references(
+        self,
+        project_id: str,
+        actor: str | None = None,
+        views: list[str] | None = None,
+    ) -> ProjectJob:
+        """Queue Seedream generation for one actor or every character.
+
+        ``views=None`` fills only views that have no image yet, so an automatic
+        queue can never overwrite an existing (or user-imported) reference.
+        Passing ``views`` explicitly regenerates exactly those views.
+        """
+        selected = None if views is None else list(views)
+        return self._start_job(
+            project_id,
+            kind="references",
+            shot_id=None,
+            validate=lambda project: self._validate_generate_references(
+                project, actor, selected
+            ),
+            operation=lambda project: self._generate_references(
+                project, actor, selected
+            ),
         )
 
     async def wait_for_job(self, project_id: str, timeout: float = 300) -> ProjectJob:
@@ -534,6 +2137,7 @@ class ProjectService:
         job_id: str,
         operation: Callable[[Project], Awaitable[Project]],
     ) -> None:
+        auto_queue_references = False
         async with self._lock(project_id):
             project = self.store.load(project_id)
             job = project.active_job
@@ -546,7 +2150,12 @@ class ProjectService:
             persisted = project.model_copy(deep=True)
 
             try:
-                result = await operation(project)
+                with agent_session_scope(
+                    project_id,
+                    project.agent_session_id,
+                    str(self.store.project_dir(project_id) / "project.json"),
+                ):
+                    result = await operation(project)
                 active = result.active_job
                 if active is None or active.id != job_id:
                     raise ProjectConflict(f"job {job_id} lost its active project state")
@@ -559,6 +2168,9 @@ class ProjectService:
                 )
                 result.active_job = None
                 result.last_job = finished
+                session_id = self._agent_session_id(project_id)
+                if session_id:
+                    result.agent_session_id = session_id
                 result.revision += 1
                 result.updated_at = finished.finished_at
                 if finished.kind == "mix":
@@ -567,6 +2179,7 @@ class ProjectService:
                     self.store.save(result)
                     if persisted.status == "complete" and result.status != "complete":
                         self.store.withdraw_completed(result.id)
+                auto_queue_references = finished.kind == "plan_scene"
             except asyncio.CancelledError as exc:
                 transaction = self._pending_mix.pop(project_id, None)
                 if transaction is not None:
@@ -580,6 +2193,10 @@ class ProjectService:
                 # persisted running job and make one atomic failure-write attempt.
                 log.exception("project %s job %s failed", project_id, job_id)
                 self._record_job_failure(project_id, job_id, exc)
+        if auto_queue_references:
+            # The project lock is released here so the reference job can use the
+            # normal single-active-job path instead of a private queueing route.
+            self._auto_queue_references(project_id)
 
     def _record_job_failure(
         self, project_id: str, job_id: str, exc: BaseException
@@ -601,6 +2218,9 @@ class ProjectService:
         )
         latest.active_job = None
         latest.last_job = finished
+        session_id = self._agent_session_id(project_id)
+        if session_id:
+            latest.agent_session_id = session_id
         latest.revision += 1
         latest.updated_at = finished.finished_at
         self.store.save(latest)
@@ -749,6 +2369,48 @@ class ProjectService:
     def _lock(self, project_id: str) -> asyncio.Lock:
         return self._locks.setdefault(project_id, asyncio.Lock())
 
+    def _auto_queue_references(self, project_id: str) -> None:
+        """Fill missing reference views once, after a successful scene plan.
+
+        This is deliberately best-effort: a failed queue must never turn a
+        successful ``plan_scene`` job into a failure. Existing views (including
+        imported ones) are never replaced because ``views=None`` only selects
+        image-less views.
+        """
+        if not self.settings.auto_generate_references:
+            return
+        if not self.settings.image_model.strip():
+            return
+        try:
+            project = self.store.load(project_id)
+            if project.active_job is not None:
+                return
+            if project.scene_plan is None:
+                return
+            if self._supports_shared_references():
+                # Characterless projects can still have planned scene assets.
+                self.start_references(project_id)
+                return
+            if not project.scene_plan.characters:
+                return
+            if not self._has_missing_reference_views(project):
+                return
+            self.start_generate_references(project_id)
+        except Exception:
+            log.exception(
+                "could not auto-queue reference generation for %s", project_id
+            )
+
+    @staticmethod
+    def _has_missing_reference_views(project: Project) -> bool:
+        if project.scene_plan is None:
+            return False
+        for character in project.scene_plan.characters:
+            views = project.references.actor_views.get(character.id)
+            if not views or any(view.image is None for view in views):
+                return True
+        return False
+
     # -------------------------------------------------------------- plan scene
 
     async def plan_scene(self, project_id: str, *, replace: bool = False) -> Project:
@@ -762,7 +2424,8 @@ class ProjectService:
             self.store.save(result)
             if was_complete:
                 self.store.withdraw_completed(project.id)
-            return result
+        self._auto_queue_references(project_id)
+        return result
 
     @staticmethod
     def _validate_plan_scene(project: Project, replace: bool) -> None:
@@ -775,7 +2438,11 @@ class ProjectService:
 
     async def _plan_scene(self, project: Project, *, replace: bool) -> Project:
         self._validate_plan_scene(project, replace)
-        director = self._get_director()
+        previous_characters = (
+            list(project.scene_plan.characters)
+            if project.scene_plan is not None
+            else []
+        )
         constraints = {
             "max_shots": 10,
             "min_duration_s": 4,
@@ -786,7 +2453,12 @@ class ProjectService:
                 "audio are handled in post-production"
             ),
         }
-        script_plan = await director.plan_scene(project.script, constraints=constraints)
+        engine = self._workflow_engine(project, store=None)
+        planned_state = await engine.plan_scene(
+            self._workflow.from_project(project), project.script, constraints
+        )
+        script_plan = planned_state.state.scene_plan
+        assert script_plan is not None
 
         if replace and (project.scene_plan is not None or project.shots):
             self.store.archive(project.id, "replan scene", withdraw=False)
@@ -810,8 +2482,228 @@ class ProjectService:
         ]
         project.scene_plan_stale = False
         project.status = "scene_ready"
+        project.workflow_status = "running"
+        project.workflow_gate = None
+        project.workflow_pause = None
+        project.reference_plan = None
         project.master = None
+        ensure_project_reference_views(project)
+        changed = self._changed_character_ids(
+            previous_characters, project.scene_plan.characters
+        )
+        if changed:
+            self._mark_generated_views_stale(project, changed)
         return project
+
+    # --------------------------------------------------- reference generation
+
+    def _validate_generate_references(
+        self,
+        project: Project,
+        actor: str | None,
+        views: list[str] | None,
+    ) -> None:
+        if views is not None:
+            if not views:
+                raise ProjectValidationError("views must not be empty")
+            unknown = next(
+                (view for view in views if view not in DEFAULT_REFERENCE_VIEWS),
+                None,
+            )
+            if unknown is not None:
+                raise ProjectValidationError(f"unknown reference view: {unknown}")
+        self._reference_targets(project, actor)
+
+    @staticmethod
+    def _validate_reference_actor(project: Project, actor: str) -> str:
+        key = str(actor).strip()
+        if not key:
+            raise ProjectValidationError("actor must not be empty")
+        if project.scene_plan is not None:
+            known = {
+                candidate
+                for character in project.scene_plan.characters
+                for candidate in (character.id, character.name)
+                if candidate
+            }
+            if key not in known and key not in project.references.actor_views:
+                raise ProjectValidationError(f"unknown actor: {actor}")
+        return key
+
+    def _reference_targets(
+        self, project: Project, actor: str | None
+    ) -> list[str]:
+        """Return the actors whose galleries a reference job should touch."""
+        if actor is not None:
+            return [self._validate_reference_actor(project, actor)]
+        characters = (
+            project.scene_plan.characters if project.scene_plan is not None else []
+        )
+        targets: list[str] = []
+        seen: set[str] = set()
+        for character in characters:
+            if not character.id or character.id in seen:
+                continue
+            seen.add(character.id)
+            targets.append(character.id)
+        if not targets:
+            targets = [
+                key for key in project.references.actor_views if str(key).strip()
+            ]
+        if not targets:
+            raise ProjectValidationError(
+                "project has no characters to generate reference images for"
+            )
+        return targets
+
+    async def _generate_references(
+        self,
+        project: Project,
+        actor: str | None,
+        views: list[str] | None,
+    ) -> Project:
+        """Generate missing/explicit reference views, isolating per-view errors.
+
+        ``front`` is always generated first and becomes the Seedream image
+        input for ``side``/``back``/``closeup``. A failing view records its
+        error and leaves every other view (and the job) alone.
+        """
+        requested = None if views is None else set(views)
+        client = (
+            self.seedream_factory(self.settings)
+            if self.seedream_factory is not None
+            else SeedreamClient(self.settings)
+        )
+        changed_actors: dict[str, set[str]] = {}
+        try:
+            for target in self._reference_targets(project, actor):
+                gallery = self._actor_views_or_raise(project, target)
+                canonical = self._canonical_actor_key(project, target, gallery)
+                ordered = sorted(
+                    gallery,
+                    key=lambda view: _REFERENCE_VIEW_ORDER.get(
+                        view.id, len(_REFERENCE_VIEW_ORDER)
+                    ),
+                )
+                front = next(
+                    (view for view in ordered if view.id == "front"), None
+                )
+                if requested is None:
+                    selected = [view for view in ordered if view.image is None]
+                else:
+                    selected = [view for view in ordered if view.id in requested]
+                if not selected:
+                    continue
+
+                actor_changed = False
+                replaced_paths: set[str] = set()
+                if front is not None and any(view is front for view in selected):
+                    previous = front.image
+                    if await self._generate_reference_view(
+                        project, canonical, front, client
+                    ):
+                        actor_changed = True
+                        replaced_paths.update(
+                            path for path in (previous, front.image) if path is not None
+                        )
+                        # A new front invalidates every generated dependent
+                        # view; dependents regenerated below clear it again.
+                        self._mark_front_dependents_stale(gallery)
+                        self._forget_legacy_actor_references(
+                            project,
+                            self._reference_actor_keys(project, target),
+                        )
+                    self.store.save(project)
+
+                for view in selected:
+                    if view.id == "front":
+                        continue
+                    images, reason = self._front_reference_images(project, front)
+                    if images is None:
+                        view.error = reason
+                        project.updated_at = time.time()
+                        self.store.save(project)
+                        continue
+                    previous = view.image
+                    if await self._generate_reference_view(
+                        project, canonical, view, client, images=images
+                    ):
+                        actor_changed = True
+                        replaced_paths.update(
+                            path for path in (previous, view.image) if path is not None
+                        )
+                    self.store.save(project)
+
+                if actor_changed:
+                    changed_actors.setdefault(target, set()).update(replaced_paths)
+
+            if changed_actors:
+                # Batch the invalidation so one generation job bumps each
+                # affected shot at most once.
+                for target, replaced_paths in changed_actors.items():
+                    self._invalidate_reference_users(
+                        project, target, replaced_paths
+                    )
+            return project
+        finally:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    log.warning("could not close Seedream client", exc_info=True)
+
+    def _front_reference_images(
+        self, project: Project, front: ReferenceView | None
+    ) -> tuple[list[Path] | None, str | None]:
+        """Return Seedream's reference input for a dependent view."""
+        if front is None or not front.image:
+            return None, "front reference image is missing; generate front first"
+        if front.stale:
+            return None, "front reference image is stale; regenerate front first"
+        try:
+            path = self.store.media_path(project.id, front.image)
+        except ProjectError as exc:
+            return None, f"front reference image is unavailable: {exc}"
+        if not path.is_file():
+            return (
+                None,
+                "front reference image file is missing; regenerate front first",
+            )
+        return [path], None
+
+    async def _generate_reference_view(
+        self,
+        project: Project,
+        actor_key: str,
+        view: ReferenceView,
+        client: Any,
+        *,
+        images: list[Path] | None = None,
+    ) -> bool:
+        """Generate and persist one view, converting failures into ``error``."""
+        try:
+            data = await client.generate(view.prompt, images=images)
+            if not isinstance(data, bytes) or not data:
+                raise ValueError("Seedream returned no image bytes")
+            relative = self._reference_image_path(
+                project, actor_key, view.id, "png"
+            )
+            destination = self.store.media_path(project.id, relative)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+        except Exception as exc:
+            view.error = redact_absolute_paths(str(exc))
+            project.updated_at = time.time()
+            return False
+
+        view.image = relative
+        view.source = "generated"
+        view.stale = False
+        view.generated_at = time.time()
+        view.error = None
+        project.updated_at = time.time()
+        return True
 
     # --------------------------------------------------------------- plan shot
 
@@ -830,6 +2722,12 @@ class ProjectService:
 
     async def _plan_shot(self, project: Project, shot_id: str) -> Project:
         shot_index, shot = self._find_shot(project, shot_id)
+        if shot.keyframes is not None:
+            self._archive_completed(project, project, "replan completed shot")
+            self.store.save(project)
+            engine = self._workflow_engine(project, store=self._workflow)
+            await engine.plan_shot(self._workflow.load(project.id), shot_id)
+            return self.store.load(project.id)
         if project.scene_plan is None:
             raise ProjectValidationError("plan_shot requires a scene plan")
         if not 0 <= shot.scene_index < len(project.scene_plan.scenes):
@@ -992,12 +2890,178 @@ class ProjectService:
             raise ProjectValidationError(
                 f"shot {shot_id} needs a current plan; re-plan this shot before generating"
             )
+        if shot.keyframes is not None:
+            # The shared engine validates the fixed first/optional-last frames.
+            # Legacy actor/reference routing rules do not apply to this branch.
+            return
+        # Only reference-routed shots need the character reference gallery.
+        # fl2va shots use their recorded first frame instead and must not be
+        # blocked by missing character reference views.
+        if shot.characters and not self._has_effective_first_frame(project, shot):
+            self._require_character_fronts(project, shot)
+        self._validate_reference_first_frame(project, shot)
+        if (
+            (shot.characters or shot.scene_reference_shots)
+            and not self._has_first_frame_binding(shot)
+        ):
+            # Only reference-routed shots can exceed the provider reference limit.
+            self._reference_generation_inputs(project, shot)
 
-    def _next_attempt_number(self, project: Project, shot: ProjectShot) -> int:
+    @staticmethod
+    def _has_first_frame_binding(shot: ProjectShot) -> bool:
+        """Whether the plan or shot explicitly records a first-frame source."""
+        if shot.reference_first_frame:
+            return True
+        plan = shot.plan
+        return plan is not None and plan.first_frame_source is not None
+
+    @staticmethod
+    def _validate_reference_first_frame(project: Project, shot: ProjectShot) -> None:
+        """Never route a stale actor view to H3 as an explicit first frame."""
+        recorded = shot.reference_first_frame
+        if not recorded:
+            return
+        for actor, views in project.references.actor_views.items():
+            for view in views:
+                if view.image == recorded and view.stale:
+                    raise ProjectValidationError(
+                        f"shot {shot.id}'s reference first frame is stale: "
+                        f"{actor} ({view.id}); regenerate or import this view, "
+                        "or clear the binding"
+                    )
+
+    def _missing_front_reference_reasons(
+        self, project: Project, shot: ProjectShot
+    ) -> list[str]:
+        reasons: list[str] = []
+        for actor in dict.fromkeys(shot.characters):
+            views = project.references.actor_views.get(actor, ())
+            front = next((view for view in views if view.id == "front"), None)
+            if front is None or not front.image:
+                reasons.append(f"{actor} (front reference image is missing)")
+                continue
+            if front.stale:
+                reasons.append(f"{actor} (front reference image is stale)")
+                continue
+            try:
+                path = self.store.media_path(project.id, front.image)
+            except ProjectError as exc:
+                reasons.append(
+                    f"{actor} (front reference image is unavailable: {exc})"
+                )
+                continue
+            if not path.is_file():
+                reasons.append(f"{actor} (front reference image file is missing)")
+        return reasons
+
+    def _require_character_fronts(self, project: Project, shot: ProjectShot) -> None:
+        """Block generation until every character has a current front view."""
+        reasons = self._missing_front_reference_reasons(project, shot)
+        if reasons:
+            raise ProjectValidationError(
+                f"shot {shot.id} requires a current front reference image for: "
+                + "; ".join(reasons)
+            )
+
+    def _scene_reference_paths(
+        self, project: Project, shot: ProjectShot
+    ) -> tuple[list[Path], list[str]]:
+        """Resolve earlier-shot frames used as scene reference images."""
+        paths: list[Path] = []
+        labels: list[str] = []
+        for reference_id in shot.scene_reference_shots:
+            source = next(
+                (item for item in project.shots if item.id == reference_id), None
+            )
+            if source is None:
+                raise ProjectValidationError(
+                    f"shot {shot.id} scene reference {reference_id} does not exist"
+                )
+            if self._accepted_attempt(source) is None:
+                raise ProjectValidationError(
+                    f"shot {shot.id} scene reference {reference_id} has no current "
+                    "accepted frame"
+                )
+            frame = self._selected_frame_path(project.id, source)
+            if frame is None or not frame.is_file():
+                raise ProjectValidationError(
+                    f"shot {shot.id} scene reference {reference_id} frame is missing"
+                )
+            paths.append(frame)
+            labels.append(f"{reference_id} (scene reference)")
+        return paths, labels
+
+    def _reference_generation_inputs(
+        self, project: Project, shot: ProjectShot
+    ) -> tuple[list[Path], str]:
+        """Return ordered reference paths plus the prompt manifest.
+
+        Ordering and stale filtering come from ``reference_views`` so H3 sees
+        exactly the slots the manifest describes. Earlier-shot scene frames
+        follow the actor views in the same reference list.
+        """
+        if not shot.characters and not shot.scene_reference_shots:
+            return [], ""
+        selected = reference_image_views(shot, project.references.actor_views)
+        scene_images, scene_labels = self._scene_reference_paths(project, shot)
+        total = len(selected) + len(scene_images)
+        limit = 10 if self.settings.h3_provider == "seedance" else MAX_REFERENCE_IMAGES
+        if total > limit:
+            raise ProjectValidationError(
+                f"shot {shot.id} requires {total} reference images; "
+                f"at most {limit} are allowed for {self.settings.h3_provider}"
+            )
+        try:
+            manifest = reference_manifest(
+                shot, project.references.actor_views, scene_labels=scene_labels
+            )
+        except ValueError as exc:
+            raise ProjectValidationError(str(exc)) from exc
+        images: list[Path] = []
+        for _, view in selected:
+            assert view.image is not None  # only available views are selected
+            images.append(self.store.media_path(project.id, view.image))
+        images.extend(scene_images)
+        return images, manifest
+
+    def _generation_inputs(
+        self, project: Project, shot: ProjectShot
+    ) -> GenerationInputs:
+        """Resolve the effective H3 route for ``shot`` at generation time.
+
+        Priority: an explicit/inherited first frame keeps ``fl2va``; otherwise
+        character shots use their current reference views via ``ref2va``; the
+        rest stay ``t2va``. ``ShotPromptPlan.mode`` is deliberately advisory.
+        """
+        assert shot.plan is not None
+        first_frame = self._recorded_first_frame(project, shot)
+        if first_frame is None and shot.reference_first_frame:
+            self._validate_reference_first_frame(project, shot)
+            reference = self.store.media_path(project.id, shot.reference_first_frame)
+            if not reference.is_file():
+                raise ProjectConflict(
+                    f"shot {shot.id}'s reference first frame is missing"
+                )
+            first_frame = reference
+        if first_frame is not None:
+            return GenerationInputs("fl2va", first_frame, [], "")
+
+        reference_images, manifest = self._reference_generation_inputs(project, shot)
+        if reference_images:
+            return GenerationInputs("ref2va", None, reference_images, manifest)
+        return GenerationInputs("t2va", None, [], "")
+
+    def _next_attempt_number(
+        self, project: Project, shot: ProjectShot | ShotState
+    ) -> int:
         """Never reuse a number whose media survived shot removal or a crash."""
         numbers = {item.attempt for item in shot.attempts}
-        shot_dir = self.store.project_dir(project.id) / "shots" / shot.id
-        if shot_dir.is_dir():
+        shot_root = self.store.project_dir(project.id) / "shots"
+        # Legacy routes use the raw id; the shared engine uses its safe-id path.
+        # Scan both so seed pre-calculation and the engine allocate identically.
+        for shot_dir in {shot_root / shot.id, shot_root / _safe_id(shot.id)}:
+            if not shot_dir.is_dir():
+                continue
             for path in shot_dir.iterdir():
                 match = re.match(r"^attempt-(\d+)(?:\.|-)", path.name)
                 if match:
@@ -1008,6 +3072,28 @@ class ProjectService:
         self, project: Project, shot_id: str, *, seed: int | None = None
     ) -> Project:
         shot_index, shot = self._find_shot(project, shot_id)
+        if shot.keyframes is not None:
+            self._validate_generate(project, shot_id)
+            self._archive_completed(project, project, "generate after completion")
+            self.store.save(project)
+            attempt_no = self._next_attempt_number(project, shot)
+            base_seed = (
+                int(seed) - shot_index * 100 - attempt_no
+                if seed is not None
+                else 1101
+            )
+            engine = self._workflow_engine(
+                project,
+                store=self._workflow,
+                video=True,
+                base_seed=base_seed,
+            )
+            state = self._workflow.load(project.id)
+            await engine.generate_video(state, shot_id)
+            # Studio's generate command includes the existing video review, but
+            # StudioPolicy stops at video_acceptance instead of accepting it.
+            await engine.review_video(state, shot_id)
+            return self.store.load(project.id)
         self._validate_generate(project, shot_id)
         assert shot.plan is not None
         was_complete = project.status == "complete"
@@ -1021,21 +3107,24 @@ class ProjectService:
         clip_path: Path | None = None
         sheet_path: Path | None = None
         try:
-            first_frame = self._recorded_first_frame(project, shot)
-            effective_mode = shot.plan.mode
-            if first_frame is None and shot.reference_first_frame:
-                ref_path = self.store.media_path(project.id, shot.reference_first_frame)
-                if not ref_path.is_file():
-                    raise ProjectConflict(
-                        f"shot {shot.id}'s reference first frame is missing"
-                    )
-                first_frame = ref_path
-                effective_mode = "i2v"
+            generation = self._generation_inputs(project, shot)
+            first_frame = generation.first_frame
+            plan_prompt = shot.plan.prompt
+            if generation.reference_manifest:
+                plan_prompt = f"{plan_prompt}\n\n{generation.reference_manifest}"
+            plan_mode = {
+                "fl2va": "i2v",
+                "ref2va": "r2v",
+                "t2va": "t2v",
+            }[generation.mode]
             plan = clamp_plan(
                 ShotPlan(
-                    prompt=shot.plan.prompt,
-                    mode=effective_mode,
+                    prompt=plan_prompt,
+                    mode=plan_mode,
                     first_frame=str(first_frame) if first_frame else None,
+                    reference_images=[
+                        str(path) for path in generation.reference_images
+                    ],
                     duration=shot.plan.duration,
                     ratio=shot.plan.ratio,
                     resolution=shot.plan.resolution,
@@ -1055,7 +3144,7 @@ class ProjectService:
             clip_path = self.store.media_path(project.id, clip_relative)
             sheet_path = self.store.media_path(project.id, sheet_relative)
 
-            async with _H3_GENERATION_LOCK:
+            async with _h3_generation_lock():
                 h3 = self._get_h3()
                 task = await _create_task(
                     h3,
@@ -1074,6 +3163,11 @@ class ProjectService:
                 clip=clip_relative,
                 contact_sheet=sheet_relative,
                 state_revision=shot.state_revision,
+                generation_mode=generation.mode,
+                reference_images=[
+                    path.relative_to(self.store.project_dir(project.id)).as_posix()
+                    for path in generation.reference_images
+                ],
             )
             shot.attempts.append(attempt_record)
             # Once a clip exists, persist its attempt before any later stage can fail.
@@ -1101,14 +3195,40 @@ class ProjectService:
             )
             if contact_sheet is None:
                 raise RuntimeError("inspect_clip returned no contact sheet")
+            performance = None
+            if self.performance:
+                if not self.performance_model.is_file():
+                    performance = {
+                        "status": "skipped",
+                        "reason": f"performance model not found: {self.performance_model}",
+                    }
+                    log.warning("performance model not found: %s", self.performance_model)
+                else:
+                    try:
+                        performance = await asyncio.to_thread(
+                            analyze_performance, clip, self.performance_model
+                        )
+                    except Exception as exc:
+                        performance = {
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        log.warning(
+                            "performance analysis failed for %s: %s", clip, exc
+                        )
+                attempt_record.performance = performance or {}
+            review_context = self._generation_shot_context(project, shot)
+            if performance is not None:
+                review_context["performance"] = performance
             review = await self._get_director().review_shot(
                 video_path=clip,
-                shot_context=self._generation_shot_context(project, shot),
+                shot_context=review_context,
                 plan_prompt=plan.prompt,
                 storyboard_prompt=shot.storyboard_prompt or plan.prompt,
                 technical=attempt_record.technical,
                 contact_sheet=contact_sheet,
                 first_frame=first_frame,
+                reference_images=generation.reference_images,
                 policy=_review_policy(self.score_threshold),
                 attempt=attempt_no,
             )
@@ -1130,20 +3250,28 @@ class ProjectService:
             self.store.save(project)
             raise
 
+    @staticmethod
+    def _source_less_continuity_error(shot: ProjectShot) -> str | None:
+        plan = shot.plan
+        if plan is None or plan.first_frame_source is not None:
+            return None
+        if (
+            plan.effective_continuity != "hard_cut"
+            or plan.mode not in {"t2v", "r2v"}
+            or not plan.hard_cut
+        ):
+            return f"shot {shot.id} has inconsistent continuity; re-plan this shot"
+        return None
+
     def _recorded_first_frame(
         self, project: Project, shot: ProjectShot
     ) -> Path | None:
         assert shot.plan is not None
         plan = shot.plan
         if plan.first_frame_source is None:
-            if (
-                plan.effective_continuity != "hard_cut"
-                or plan.mode != "t2v"
-                or not plan.hard_cut
-            ):
-                raise ProjectConflict(
-                    f"shot {shot.id} has inconsistent continuity; re-plan this shot"
-                )
+            reason = self._source_less_continuity_error(shot)
+            if reason is not None:
+                raise ProjectConflict(reason)
             return None
 
         source = next(
@@ -1242,6 +3370,22 @@ class ProjectService:
             raise
 
     async def _mix(self, project: Project) -> Project:
+        # The shared command validates selected accepted attempts and owns the
+        # workflow transition. Studio's port retains sound and atomic master/report
+        # staging; the host's existing _commit_mix performs the durable stage save.
+        state = self._workflow.from_project(project)
+        engine = self._workflow_engine(
+            project,
+            store=None,
+            mixer=_StudioMixPort(lambda: self._mix_media(project)),
+        )
+        result = await engine.mix(state)
+        project.workflow_status = result.state.status
+        project.workflow_gate = result.state.gate
+        project.workflow_pause = result.state.pause
+        return project
+
+    async def _mix_media(self, project: Project) -> Project:
         self._validate_mix(project)
         directory = self.store.project_dir(project.id)
         persisted = project.model_copy(deep=True)
@@ -1301,7 +3445,7 @@ class ProjectService:
         if project.scene_plan is not None:
             for ch in project.scene_plan.characters:
                 film_actors[ch.id] = FilmActor(
-                    appearance=ch.description or ch.name or ch.id
+                    appearance=ch.appearance or ch.name or ch.id
                 )
         for s in selected_shots:
             for dl in s.dialogue:
@@ -1355,6 +3499,9 @@ class ProjectService:
             technical=asdict(final),
         )
         project.status = "complete"
+        project.workflow_status = "complete"
+        project.workflow_gate = None
+        project.workflow_pause = None
         project.updated_at = time.time()
         self._pending_mix[project.id] = _MixTransaction(
             token=token,
@@ -1464,6 +3611,46 @@ class ProjectService:
                     f"{self.score_threshold}; override_review=True is required"
                 )
 
+            if (
+                shot.keyframes is not None
+                and attempt_no == shot.attempts[-1].attempt
+                and not override_review
+            ):
+                frame_relative = f"shots/{shot_id}/attempt-{attempt_no:02}-last.jpg"
+                if self.store.media_path(project.id, frame_relative).exists():
+                    frame_relative = (
+                        f"shots/{shot_id}/attempt-{attempt_no:02}-last-"
+                        f"{uuid.uuid4().hex}.jpg"
+                    )
+                frame_path = self.store.media_path(project.id, frame_relative)
+                was_complete = project.status == "complete"
+                try:
+                    # Do not publish acceptance if the immutable continuity
+                    # artifact cannot be extracted; clean partial output too.
+                    await asyncio.to_thread(
+                        extract_last_frame,
+                        self.store.media_path(project.id, selected.clip),
+                        frame_path,
+                    )
+                    self._archive_completed(project, project, "accept after completion")
+                    self.store.save(project)
+                    engine = self._workflow_engine(project, store=self._workflow)
+                    await engine.accept_video(self._workflow.load(project.id), shot_id)
+                except BaseException:
+                    frame_path.unlink(missing_ok=True)
+                    raise
+                accepted_project = self.store.load(project.id)
+                accepted_shot = self._find_shot(accepted_project, shot_id)[1]
+                accepted_attempt = accepted_shot.attempts[-1]
+                accepted_shot.selected_frame = frame_relative
+                accepted_attempt.technical["last_frame"] = frame_relative
+                accepted_project.revision += 1
+                accepted_project.updated_at = time.time()
+                self.store.save(accepted_project)
+                if was_complete:
+                    self.store.withdraw_completed(project.id)
+                return accepted_project
+
             clip = self.store.media_path(project.id, selected.clip)
             frame_relative = f"shots/{shot.id}/attempt-{attempt_no:02}-last.jpg"
             previous_frame = shot.selected_frame
@@ -1492,7 +3679,11 @@ class ProjectService:
                 shot.selected_attempt = selected.attempt
                 shot.selected_frame = frame_relative
                 shot.status = "accepted"
+                shot.workflow_status = "accepted"
                 shot.stale = False
+                project.workflow_status = "running"
+                project.workflow_gate = None
+                project.workflow_pause = None
                 if previous_attempt != selected.attempt:
                     self._invalidate_frame_dependents(project, {shot.id})
                 project.revision += 1
@@ -1534,10 +3725,28 @@ class ProjectService:
         pending = list(source_ids)
         while pending:
             source_id = pending.pop()
-            for dependent in project.shots:
-                if dependent.id in invalidated or dependent.plan is None:
+            for index, dependent in enumerate(project.shots):
+                if dependent.id in invalidated:
                     continue
-                if dependent.plan.first_frame_source != source_id:
+                predecessor = None
+                if dependent.continuity == "from_shot":
+                    predecessor = next(
+                        (shot for shot in project.shots if shot.id == dependent.from_shot),
+                        None,
+                    )
+                elif dependent.continuity == "continue_previous" and index > 0:
+                    predecessor = project.shots[index - 1]
+                reused_keyframe = bool(
+                    dependent.keyframes is not None
+                    and dependent.keyframes.first_source != "generated"
+                    and predecessor is not None
+                    and predecessor.id == source_id
+                )
+                legacy_frame = bool(
+                    dependent.plan is not None
+                    and dependent.plan.first_frame_source == source_id
+                )
+                if not reused_keyframe and not legacy_frame:
                     continue
                 dependent.state_revision += 1
                 dependent.selected_attempt = None
@@ -1545,6 +3754,15 @@ class ProjectService:
                 dependent.status = "needs_plan"
                 dependent.plan_stale = True
                 dependent.stale = True
+                if reused_keyframe:
+                    dependent.keyframes = None
+                    dependent.plan = None
+                    dependent.storyboard_prompt = None
+                    dependent.workflow_status = "needs_keyframes"
+                    dependent.workflow_gate = None
+                    project.workflow_status = "running"
+                    project.workflow_gate = None
+                    project.workflow_pause = None
                 invalidated.add(dependent.id)
                 pending.append(dependent.id)
 
@@ -1576,6 +3794,13 @@ class ProjectService:
                 and attempt.state_revision == shot.state_revision
             ):
                 return attempt
+        return None
+
+    def _agent_session_id(self, project_id: str) -> str | None:
+        director = self.director
+        getter = getattr(director, "session_id", None)
+        if callable(getter):
+            return getter(project_id)
         return None
 
     def _get_director(self) -> Any:

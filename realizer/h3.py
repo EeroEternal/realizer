@@ -59,6 +59,9 @@ MAX_TEXT_CHARS = 7000
 MAX_REFERENCE_IMAGES = 9
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_AUDIOS = 3
+# The local vLLM-Omni `combined` server accepts up to this many reference
+# images for one H3 `ref2va` request; the hosted API has a lower limit.
+OMNI_MAX_REFERENCE_IMAGES = 12
 
 # --- Sand AI (Ark-compatible) ---------------------------------------------
 # Verified against the live API on 2026-12-11: 1080p, 16:9, text-to-video and
@@ -71,6 +74,19 @@ SAND_MODEL_LIMITS: dict[str, dict[str, object]] = {
 # Sand has no `adaptive` ratio: a first-frame request still needs a concrete one.
 SAND_RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}
 SAND_DEFAULT_RESOLUTION = "1080p"
+
+# Seedance 2.6 Flash (TokenHub Ark-compatible task API). The public skill
+# states 10 reference images, 5 reference videos, 5 reference audios, <=30s.
+SEEDANCE_MODEL_LIMITS: dict[str, dict[str, object]] = {
+    "doubao-seedance-2-6-flash-261215": {
+        "images": 10,
+        "videos": 5,
+        "audios": 5,
+        "min": 4,
+        "max": 30,
+    },
+}
+SEEDANCE_RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}
 
 _TERMINAL = {"succeeded", "failed", "cancelled", "expired"}
 
@@ -117,6 +133,8 @@ def clamp_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     """Force duration / resolution / ratio into what the model accepts."""
     if settings.h3_provider == "sand":
         return clamp_sand_plan(plan, settings)
+    if settings.h3_provider == "seedance":
+        return clamp_seedance_plan(plan, settings)
     limits = MODEL_LIMITS.get(settings.h3_model, MODEL_LIMITS["MiniMax-H3"])
     resolutions = limits["resolutions"]
     duration = plan.duration or settings.h3_duration
@@ -167,6 +185,94 @@ def clamp_sand_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     return plan.model_copy(
         update={"duration": duration, "resolution": resolution, "ratio": ratio}
     )
+
+
+def clamp_seedance_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
+    """Clamp a Seedance 2.6 Flash plan to its task-API constraints."""
+    limits = SEEDANCE_MODEL_LIMITS.get(
+        settings.seedance_model, SEEDANCE_MODEL_LIMITS["doubao-seedance-2-6-flash-261215"]
+    )
+    duration = plan.duration or settings.h3_duration
+    lowest = int(limits["min"])
+    highest = int(limits["max"])
+    if settings.h3_max_duration > 0:
+        highest = min(highest, int(settings.h3_max_duration))
+    duration = max(lowest, min(highest, int(duration)))
+    if plan.first_frame or plan.last_frame:
+        ratio = "adaptive"
+    else:
+        ratio = plan.ratio if plan.ratio in SEEDANCE_RATIOS else settings.h3_ratio
+        if ratio not in SEEDANCE_RATIOS:
+            ratio = "16:9"
+    return plan.model_copy(update={"duration": duration, "ratio": ratio})
+
+
+def _validate_seedance_plan(plan: ShotPlan) -> str:
+    prompt = plan.prompt.strip()
+    if not prompt:
+        raise H3Error("prompt must not be empty")
+    if len(prompt) > MAX_TEXT_CHARS:
+        raise H3Error(f"prompt is {len(prompt)} chars, limit is {MAX_TEXT_CHARS}")
+    limits = SEEDANCE_MODEL_LIMITS["doubao-seedance-2-6-flash-261215"]
+    has_frames = bool(plan.first_frame or plan.last_frame)
+    has_refs = bool(plan.reference_images or plan.reference_videos or plan.reference_audios)
+    if has_frames and has_refs:
+        raise H3Error("first/last frame roles cannot be combined with reference roles")
+    if plan.mode == "t2v" and has_frames:
+        raise H3Error("t2v plan must not carry frames")
+    if plan.mode == "t2v" and has_refs:
+        raise H3Error("t2v plan must not carry references")
+    if plan.mode == "i2v" and not has_frames:
+        raise H3Error("i2v plan needs a first or last frame")
+    if plan.mode == "r2v" and not has_refs:
+        raise H3Error("r2v plan needs at least one reference")
+    if len(plan.reference_images) > int(limits["images"]):
+        raise H3Error(f"at most {limits['images']} reference images")
+    if len(plan.reference_videos) > int(limits["videos"]):
+        raise H3Error(f"at most {limits['videos']} reference videos")
+    if len(plan.reference_audios) > int(limits["audios"]):
+        raise H3Error(f"at most {limits['audios']} reference audio clips")
+    if plan.reference_audios and not (plan.reference_images or plan.reference_videos):
+        raise H3Error("reference audio must travel with at least one image or video")
+    return prompt
+
+
+def build_seedance_payload(plan: ShotPlan, settings: Settings) -> dict:
+    """Turn a ShotPlan into a TokenHub Seedance 2.6 task body."""
+    plan = clamp_seedance_plan(plan, settings)
+    prompt = _validate_seedance_plan(plan)
+    try:
+        content: list[dict] = [{"type": "text", "text": prompt}]
+        if plan.first_frame:
+            content.append(
+                _media_item("image", _sand_media_url("image", plan.first_frame), "first_frame")
+            )
+        if plan.last_frame:
+            content.append(
+                _media_item("image", _sand_media_url("image", plan.last_frame), "last_frame")
+            )
+        for ref in plan.reference_images:
+            content.append(
+                _media_item("image", _sand_media_url("image", ref), "reference_image")
+            )
+        for ref in plan.reference_videos:
+            content.append(
+                _media_item("video", _sand_media_url("video", ref), "reference_video")
+            )
+        for ref in plan.reference_audios:
+            content.append(
+                _media_item("audio", _sand_media_url("audio", ref), "reference_audio")
+            )
+    except MediaError as exc:
+        raise H3Error(str(exc)) from exc
+    return {
+        "model": settings.seedance_model,
+        "content": content,
+        "generate_audio": settings.seedance_generate_audio,
+        "ratio": plan.ratio,
+        "duration": plan.duration,
+        "watermark": settings.seedance_watermark,
+    }
 
 
 def _media_item(kind: str, url: str, role: str) -> dict:
@@ -526,6 +632,40 @@ class SandArkClient(H3Client):
         )
 
 
+class SeedanceClient(SandArkClient):
+    """TokenHub/Ark-compatible Seedance 2.6 Flash task client."""
+
+    @property
+    def poll_interval(self) -> float:
+        return self.settings.seedance_poll_interval
+
+    def _headers(self) -> dict[str, str]:
+        key = self.settings.seedance_api_key or self.settings.llm_api_key
+        if not key:
+            raise H3Error(
+                "Seedance API key is not configured "
+                "(REALIZER_SEEDANCE_API_KEY or REALIZER_LLM_API_KEY)"
+            )
+        return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    def _url(self, path: str) -> str:
+        return self.settings.seedance_base_url.rstrip("/") + path
+
+    async def create(self, plan: ShotPlan) -> str:
+        payload = build_seedance_payload(plan, self.settings)
+        try:
+            response = await self._client.post(
+                self._url("/contents/generations/tasks"), headers=self._headers(), json=payload
+            )
+        except httpx.HTTPError as exc:
+            raise H3Error("create request failed: " + str(exc), uncertain=True) from exc
+        _raise_for_error(response)
+        task_id = _safe_json(response).get("id")
+        if not task_id:
+            raise H3Error("create response has no id", uncertain=True)
+        return str(task_id)
+
+
 _OMNI_SIZES: dict[tuple[str, str], tuple[int, int]] = {
     ("768P", "16:9"): (1344, 768),
     ("768P", "9:16"): (768, 1344),
@@ -558,6 +698,10 @@ def _copy_local_file(url: str, dest: str | Path) -> Path:
     return dest
 
 
+def _omni_image_mime(path: Path) -> str:
+    return "image/jpeg" if path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+
+
 class OmniClient:
     """Async client for a self-hosted vLLM-Omni MiniMax-H3 `/v1/videos/sync` server."""
 
@@ -586,7 +730,19 @@ class OmniClient:
             clamped.resolution, plan.ratio if plan.ratio != "adaptive" else self.settings.h3_ratio
         )
         duration = float(clamped.duration or self.settings.h3_duration)
-        task_name = "fl2va" if clamped.first_frame else "t2va"
+        references = [Path(ref) for ref in clamped.reference_images]
+        if clamped.first_frame and references:
+            raise H3Error("first frame and reference images cannot be combined")
+        if len(references) > OMNI_MAX_REFERENCE_IMAGES:
+            raise H3Error(
+                f"at most {OMNI_MAX_REFERENCE_IMAGES} reference images are allowed"
+            )
+        if references:
+            task_name = "ref2va"
+        elif clamped.first_frame:
+            task_name = "fl2va"
+        else:
+            task_name = "t2va"
 
         data: dict[str, str] = {
             "prompt": prompt,
@@ -611,8 +767,30 @@ class OmniClient:
             frame_path = Path(clamped.first_frame)
             if not frame_path.exists():
                 raise H3Error(f"first_frame file not found: {frame_path}")
-            mime = "image/jpeg" if frame_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-            files = {"input_reference": (frame_path.name, frame_path.read_bytes(), mime)}
+            files = {
+                "input_reference": (
+                    frame_path.name,
+                    frame_path.read_bytes(),
+                    _omni_image_mime(frame_path),
+                )
+            }
+        elif references:
+            # A repeated field name makes httpx send one multipart part per
+            # reference; the order here is the order H3 sees.
+            files = []
+            for index, reference in enumerate(references, 1):
+                if not reference.is_file():
+                    raise H3Error(f"reference image file not found: {reference}")
+                files.append(
+                    (
+                        "input_references",
+                        (
+                            f"reference-{index}{reference.suffix.lower() or '.png'}",
+                            reference.read_bytes(),
+                            _omni_image_mime(reference),
+                        ),
+                    )
+                )
 
         try:
             response = await self._client.post(self._url("/v1/videos/sync"), data=data, files=files)
@@ -636,7 +814,9 @@ class OmniClient:
             usage={
                 "output_seconds": int(duration),
                 "input_seconds": 0,
-                "input_image_count": 1 if clamped.first_frame else 0,
+                "input_image_count": (
+                    len(references) if references else 1 if clamped.first_frame else 0
+                ),
             },
             resolution=clamped.resolution,
             duration=int(duration),
@@ -731,6 +911,8 @@ def build_h3(settings: Settings):
         return MockH3(settings)
     if settings.h3_provider == "sand":
         return SandArkClient(settings)
+    if settings.h3_provider == "seedance":
+        return SeedanceClient(settings)
     if settings.h3_provider == "omni":
         return OmniClient(settings)
     return H3Client(settings)

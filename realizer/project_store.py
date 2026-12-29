@@ -32,6 +32,7 @@ from .projects import (
     ProjectNotFound,
     ProjectValidationError,
 )
+from .reference_views import ensure_project_reference_views
 from .taskboard import MEDIA_SUFFIXES, data_root
 
 log = logging.getLogger(__name__)
@@ -228,6 +229,7 @@ class ProjectStore:
                 f"project.json id {project.id!r} does not match directory "
                 f"{project_id!r}"
             )
+        ensure_project_reference_views(project)
         return project
 
     def save(self, project: Project) -> None:

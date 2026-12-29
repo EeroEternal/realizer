@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from realizer.config import Settings
+from realizer.film_references import ImageReview, ReferenceAsset
 from realizer.project_service import ProjectService
 from realizer.project_store import ProjectStore
 from realizer.projects import (
@@ -27,6 +28,8 @@ from realizer.projects import (
 )
 from realizer.scene import PlanCharacter
 from realizer.server import create_app
+from realizer.workflow.models import KeyframeSet, WorkflowGate, WorkflowPause
+from realizer.world import ShotPlan
 
 
 def make_settings(tmp_path: Path) -> Settings:
@@ -197,6 +200,40 @@ class FakeProjectService:
         self._record("start_mix", project_id)
         return ProjectJob(id="mix-job", kind="mix")
 
+    def start_references(self, project_id: str) -> ProjectJob:
+        self._record("start_references", project_id)
+        return ProjectJob(id="references-job", kind="references")
+
+    def start_keyframes(
+        self, project_id: str, shot_id: str, mode: str
+    ) -> ProjectJob:
+        self._record("start_keyframes", project_id, shot_id, mode)
+        return ProjectJob(id="keyframes-job", kind="keyframes", shot_id=shot_id)
+
+    def start_retry_reference(
+        self, project_id: str, asset_id: str
+    ) -> ProjectJob:
+        self._record("start_retry_reference", project_id, asset_id)
+        return ProjectJob(id="reference-retry-job", kind="references")
+
+    def start_retry_keyframe(
+        self, project_id: str, shot_id: str, frame: str
+    ) -> ProjectJob:
+        self._record("start_retry_keyframe", project_id, shot_id, frame)
+        return ProjectJob(id="keyframe-retry-job", kind="keyframes", shot_id=shot_id)
+
+    def update_workflow_reference_prompt(
+        self, project_id: str, asset_id: str, prompt: str
+    ) -> Project:
+        self._record("update_workflow_reference_prompt", project_id, asset_id, prompt)
+        return self.store.load(project_id)
+
+    def update_keyframe_prompt(
+        self, project_id: str, shot_id: str, frame: str, prompt: str
+    ) -> Project:
+        self._record("update_keyframe_prompt", project_id, shot_id, frame, prompt)
+        return self.store.load(project_id)
+
     async def accept(
         self,
         project_id: str,
@@ -358,6 +395,151 @@ def test_detail_returns_full_state_and_confined_media_urls(
     assert "contact_sheet_path" not in response.text
 
 
+def test_project_detail_exposes_actor_view_urls(
+    client: TestClient,
+    fake_service: FakeProjectService,
+):
+    project = make_project()
+    views = project.references.actor_views["wang_miao"]
+    for view in views:
+        if view.id in {"front", "side", "back"}:
+            view.image = f"references/wang_miao-{view.id}.png"
+            view.source = "imported"
+    next(view for view in views if view.id == "back").stale = True
+    fake_service.store.save(project)
+    for view_id in ("front", "side", "back"):
+        path = fake_service.store.media_path(
+            project.id, f"references/wang_miao-{view_id}.png"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(view_id.encode())
+
+    response = client.get(f"/api/projects/{project.id}")
+
+    assert response.status_code == 200
+    detail = response.json()["project"]
+    expected = {
+        view_id: (
+            f"/api/projects/{project.id}/media/references/wang_miao-{view_id}.png"
+            if view_id in {"front", "side", "back"}
+            else None
+        )
+        for view_id in ("front", "side", "back", "closeup")
+    }
+    assert detail["references_urls"]["actor_views"] == {"wang_miao": expected}
+    # The compatibility URL remains derived from the current front view.
+    assert detail["references_urls"]["actors"] == {
+        "wang_miao": expected["front"]
+    }
+
+
+def test_generate_disabled_reason_for_missing_front_reference(
+    client: TestClient,
+    fake_service: FakeProjectService,
+):
+    project = make_project()
+    fake_service.store.save(project)
+
+    missing = client.get(f"/api/projects/{project.id}")
+    assert missing.status_code == 200
+    shot = missing.json()["project"]["shots"][0]
+    assert shot["effective_mode"] == "ref2va"
+    assert shot["generate_disabled_reason"] == (
+        "shot shot_1 requires a current front reference image for: "
+        "wang_miao (front reference image is missing)"
+    )
+    assert shot["reference_status"] == [
+        {
+            "actor": "wang_miao",
+            "view_count": 0,
+            "missing_views": ["front", "side", "back", "closeup"],
+            "stale_views": [],
+            "front_ready": False,
+        }
+    ]
+
+    front = next(
+        view
+        for view in project.references.actor_views["wang_miao"]
+        if view.id == "front"
+    )
+    front.image = "references/wang_miao-front.png"
+    front.source = "imported"
+    fake_service.store.save(project)
+    path = fake_service.store.media_path(project.id, front.image)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"front")
+
+    ready = client.get(f"/api/projects/{project.id}")
+    ready_shot = ready.json()["project"]["shots"][0]
+    assert ready_shot["generate_disabled_reason"] is None
+    assert ready_shot["reference_status"][0]["view_count"] == 1
+    assert ready_shot["reference_status"][0]["front_ready"] is True
+
+
+def test_source_less_continuity_plan_exposes_replan_reason(
+    client: TestClient,
+    fake_service: FakeProjectService,
+):
+    project = make_project()
+    front = next(
+        view
+        for view in project.references.actor_views["wang_miao"]
+        if view.id == "front"
+    )
+    front.image = "references/wang_miao-front.png"
+    front.source = "imported"
+    fake_service.store.save(project)
+    path = fake_service.store.media_path(project.id, front.image)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"front")
+    plan = project.shots[0].plan
+    plan.effective_continuity = "continue_previous"
+    plan.mode = "i2v"
+    plan.hard_cut = False
+    plan.first_frame_source = None
+    plan.first_frame_attempt = None
+    fake_service.store.save(project)
+
+    response = client.get(f"/api/projects/{project.id}")
+
+    assert response.status_code == 200
+    shot = response.json()["project"]["shots"][0]
+    assert shot["generate_disabled_reason"] == (
+        "shot shot_1 has inconsistent continuity; re-plan this shot"
+    )
+
+
+def test_stale_reference_first_frame_disables_generation(
+    client: TestClient,
+    fake_service: FakeProjectService,
+):
+    project = make_project()
+    views = project.references.actor_views["wang_miao"]
+    front = next(view for view in views if view.id == "front")
+    side = next(view for view in views if view.id == "side")
+    front.image = "references/wang_miao-front.png"
+    front.source = "imported"
+    side.image = "references/wang_miao-side.png"
+    side.source = "generated"
+    side.stale = True
+    project.shots[0].reference_first_frame = side.image
+    fake_service.store.save(project)
+    for relative in (front.image, side.image):
+        path = fake_service.store.media_path(project.id, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"reference")
+
+    response = client.get(f"/api/projects/{project.id}")
+
+    assert response.status_code == 200
+    shot = response.json()["project"]["shots"][0]
+    assert shot["effective_mode"] == "fl2va"
+    assert "stale" in shot["generate_disabled_reason"]
+    assert "wang_miao" in shot["generate_disabled_reason"]
+    assert "side" in shot["generate_disabled_reason"]
+
+
 def test_detail_uses_exact_immutable_selected_frame_url(
     client: TestClient,
     fake_service: FakeProjectService,
@@ -512,12 +694,18 @@ def test_patch_requires_base_revision_and_changes(client: TestClient):
 def test_chat_is_awaited_and_returns_the_service_preview(
     client: TestClient, fake_service: FakeProjectService
 ):
+    fake_service.store.save(make_project())
     response = client.post(
         "/api/projects/project-1/chat", json={"message": "make it night"}
     )
 
     assert response.status_code == 200
-    assert response.json() == fake_service.chat_result
+    payload = response.json()
+    assert payload["reply"] == fake_service.chat_result["reply"]
+    assert payload["changes"] == fake_service.chat_result["changes"]
+    assert payload["diff"] == fake_service.chat_result["diff"]
+    assert payload["base_revision"] == fake_service.chat_result["base_revision"]
+    assert payload["project"]["id"] == "project-1"
     assert ("chat", "project-1", "make it night") in fake_service.calls
 
 
@@ -775,3 +963,205 @@ def test_existing_session_and_shot_routes_are_unchanged(client: TestClient):
     assert client.post("/api/shots/missing/retry").status_code == 404
     assert client.get("/api/shots/missing/clip").status_code == 404
     assert client.get("/api/shots/missing/frame").status_code == 404
+
+
+def test_project_detail_exposes_workflow_gates_and_keyframe_urls(
+    client: TestClient, fake_service: FakeProjectService
+):
+    project = make_project()
+    directory = fake_service.store.project_dir(project.id)
+    nested_record = {
+        "attempt": 1,
+        "image_path": str(directory / "shots/shot_1/first-attempt.png"),
+        "accepted_path": str(directory / "shots/shot_1/first.png"),
+        "review": {"accepted": True, "score": 95},
+        "error": None,
+    }
+    gate = WorkflowGate(
+        stage="keyframes_reviewed",
+        shot_id="shot_1",
+        actions=["retry", "edit", "continue"],
+    )
+    keyframes = KeyframeSet(
+        mode="first_only",
+        first_frame="shots/shot_1/first.png",
+        last_frame=None,
+        first_source="generated",
+        last_source="none",
+        first_prompt="first prompt",
+        last_prompt=None,
+        reference_image_ids=["character:wang_miao:front"],
+        attempts=[nested_record],
+    )
+    attempt_plan = ShotPlan(
+        prompt="planned motion",
+        mode="i2v",
+        first_frame=str(directory / "shots/shot_1/first.png"),
+        reference_images=[str(directory / "references/wang_miao-front.png")],
+        hard_cut=True,
+    )
+    video_attempt = project.shots[0].attempts[0].model_copy(
+        update={"plan": attempt_plan}
+    )
+    shot = project.shots[0].model_copy(
+        update={
+            "plan": project.shots[0].plan.model_copy(update={"mode": "i2v"}),
+            "attempts": [video_attempt],
+            "keyframes": keyframes,
+            "workflow_status": "keyframes_reviewed",
+            "workflow_gate": gate,
+        }
+    )
+    asset = ReferenceAsset(
+        id="character:wang_miao:front",
+        kind="character",
+        owner="wang_miao",
+        prompt="front prompt",
+        path="references/wang_miao-front.png",
+        review=ImageReview(accepted=True, score=100),
+        attempts=[nested_record],
+    )
+    project = project.model_copy(
+        update={
+            "shots": [shot],
+            "workflow_status": "awaiting_user",
+            "workflow_gate": gate,
+            "workflow_pause": WorkflowPause(
+                stage="first_frame",
+                shot_id="shot_1",
+                owner="shot_1",
+                attempts=1,
+                attempt_history=[nested_record],
+            ),
+            "reference_assets": [asset],
+        }
+    )
+    fake_service.store.save(project)
+    for relative in (
+        keyframes.first_frame,
+        "shots/shot_1/first-attempt.png",
+        asset.path,
+    ):
+        path = fake_service.store.media_path(project.id, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"image")
+
+    response = client.get(f"/api/projects/{project.id}")
+
+    assert response.status_code == 200
+    detail = response.json()["project"]
+    assert detail["workflow_status"] == "awaiting_user"
+    assert detail["workflow_gate"]["stage"] == "keyframes_reviewed"
+    assert detail["workflow_gate"]["actions"] == ["retry", "edit", "continue"]
+    assert detail["reference_assets"][0]["url"].endswith(
+        "/references/wang_miao-front.png"
+    )
+    assert "path" not in detail["reference_assets"][0]
+    serialized = detail["shots"][0]["keyframes"]
+    assert serialized["mode"] == "first_only"
+    assert serialized["first_frame_url"].endswith("/shots/shot_1/first.png")
+    assert serialized["last_frame_url"] is None
+    assert "first_frame" not in serialized
+    assert "last_frame" not in serialized
+    nested = serialized["attempts"][0]
+    assert nested["image_url"].endswith("/shots/shot_1/first-attempt.png")
+    assert nested["accepted_url"].endswith("/shots/shot_1/first.png")
+    assert "image_path" not in nested
+    assert "accepted_path" not in nested
+    paused = detail["workflow_pause"]["attempt_history"][0]
+    assert paused["image_url"].endswith("/shots/shot_1/first-attempt.png")
+    assert "image_path" not in paused
+    planned = detail["shots"][0]["attempts"][0]["plan"]
+    assert planned["first_frame_url"].endswith("/shots/shot_1/first.png")
+    assert planned["reference_image_urls"][0].endswith(
+        "/references/wang_miao-front.png"
+    )
+    assert "first_frame" not in planned
+    assert "reference_images" not in planned
+    asset_attempt = detail["reference_assets"][0]["attempts"][0]
+    assert asset_attempt["accepted_url"].endswith("/shots/shot_1/first.png")
+    assert "accepted_path" not in asset_attempt
+    assert str(directory) not in response.text
+    assert detail["shots"][0]["workflow_gate"]["shot_id"] == "shot_1"
+    assert detail["shots"][0]["effective_mode"] == "fl2va"
+    assert detail["shots"][0]["generate_disabled_reason"] is None
+    # Existing fields remain readable alongside the additive workflow state.
+    assert detail["chat"][0]["content"] == "make it night"
+    assert detail["shots"][0]["attempts"][0]["accepted"] is True
+    assert detail["references"]["actor_views"]["wang_miao"][0]["id"] == "front"
+
+
+def test_workflow_reference_and_keyframe_routes_are_explicit(
+    client: TestClient, fake_service: FakeProjectService
+):
+    project = make_project()
+    fake_service.store.save(project)
+
+    references = client.post(f"/api/projects/{project.id}/workflow/references")
+    assert references.status_code == 200
+    assert references.json()["job"]["kind"] == "references"
+
+    for mode in ("first_last", "first_only"):
+        response = client.post(
+            f"/api/projects/{project.id}/shots/shot_1/keyframes",
+            json={"mode": mode},
+        )
+        assert response.status_code == 200
+        assert response.json()["job"]["kind"] == "keyframes"
+        assert (
+            "start_keyframes",
+            project.id,
+            "shot_1",
+            mode,
+        ) in fake_service.calls
+
+    edited_reference = client.patch(
+        f"/api/projects/{project.id}/workflow/references/character:wang:front",
+        json={"prompt": "edited reference"},
+    )
+    assert edited_reference.status_code == 200
+    retried_reference = client.post(
+        f"/api/projects/{project.id}/workflow/references/character:wang:front/retry"
+    )
+    assert retried_reference.status_code == 200
+
+    edited_keyframe = client.patch(
+        f"/api/projects/{project.id}/shots/shot_1/keyframes/first",
+        json={"prompt": "edited first"},
+    )
+    assert edited_keyframe.status_code == 200
+    retried_keyframe = client.post(
+        f"/api/projects/{project.id}/shots/shot_1/keyframes/first/retry"
+    )
+    assert retried_keyframe.status_code == 200
+
+    assert (
+        "update_workflow_reference_prompt",
+        project.id,
+        "character:wang:front",
+        "edited reference",
+    ) in fake_service.calls
+    assert (
+        "start_retry_reference",
+        project.id,
+        "character:wang:front",
+    ) in fake_service.calls
+    assert (
+        "update_keyframe_prompt",
+        project.id,
+        "shot_1",
+        "first",
+        "edited first",
+    ) in fake_service.calls
+    assert (
+        "start_retry_keyframe",
+        project.id,
+        "shot_1",
+        "first",
+    ) in fake_service.calls
+
+    invalid = client.post(
+        f"/api/projects/{project.id}/shots/shot_1/keyframes",
+        json={"mode": "last_only"},
+    )
+    assert invalid.status_code == 422

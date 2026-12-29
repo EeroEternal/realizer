@@ -49,12 +49,20 @@ def _billable(shot: Shot) -> bool:
 
 def active_model(settings: Settings) -> str:
     """The model that actually renders, which depends on the provider."""
-    return settings.sand_model if settings.h3_provider == "sand" else settings.h3_model
+    if settings.h3_provider == "sand":
+        return settings.sand_model
+    if settings.h3_provider == "seedance":
+        return settings.seedance_model
+    return settings.h3_model
 
 
 def default_resolution(settings: Settings) -> str:
     """The resolution a plan falls back to when it does not name one."""
-    return "1080p" if settings.h3_provider == "sand" else settings.h3_resolution
+    if settings.h3_provider == "sand":
+        return "1080p"
+    if settings.h3_provider == "seedance":
+        return "720p"
+    return settings.h3_resolution
 
 
 def usd_per_second(settings: Settings) -> float | None:

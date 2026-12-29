@@ -656,6 +656,80 @@ def test_omni_client_t2va_and_fl2va(tmp_path):
     asyncio.run(scenario())
 
 
+def test_omni_client_ref2va_uses_input_references_not_first_frame(tmp_path):
+    import re
+
+    import httpx
+    from realizer.h3 import OMNI_MAX_REFERENCE_IMAGES, OmniClient
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "url": str(request.url),
+                "content_type": request.headers.get("content-type", ""),
+                "body": request.content,
+            }
+        )
+        return httpx.Response(200, content=b"FAKE_MP4_BYTES")
+
+    async def scenario():
+        settings = Settings(
+            h3_provider="omni",
+            omni_base_url="http://127.0.0.1:8002",
+            omni_steps=4,
+            data_dir=str(tmp_path),
+        )
+        refs = []
+        for name, data in (("front.png", b"FRONT_IMAGE"), ("side.jpg", b"SIDE_IMAGE")):
+            path = tmp_path / name
+            path.write_bytes(data)
+            refs.append(path)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = OmniClient(settings, client=http)
+            task = await client.create(
+                ShotPlan(
+                    prompt="Keep the character from the reference images.",
+                    mode="r2v",
+                    reference_images=[str(path) for path in refs],
+                )
+            )
+            info = await client.wait(task)
+            assert info.status == "succeeded"
+            assert info.usage["input_image_count"] == 2
+
+            with pytest.raises(H3Error, match="cannot be combined"):
+                await client.create(
+                    ShotPlan(
+                        prompt="x",
+                        mode="r2v",
+                        first_frame=str(refs[0]),
+                        reference_images=[str(refs[0])],
+                    )
+                )
+
+            too_many = [str(refs[0]) for _ in range(OMNI_MAX_REFERENCE_IMAGES + 1)]
+            with pytest.raises(H3Error, match="at most 12"):
+                await client.create(
+                    ShotPlan(prompt="x", mode="r2v", reference_images=too_many)
+                )
+
+        assert len(seen) == 1
+        assert seen[0]["url"] == "http://127.0.0.1:8002/v1/videos/sync"
+        assert "multipart/form-data" in seen[0]["content_type"]
+        body = seen[0]["body"]
+        assert b'"task": "ref2va"' in body
+        assert b"FRONT_IMAGE" in body
+        assert b"SIDE_IMAGE" in body
+        field_names = re.findall(rb'name="([^"]+)"', body)
+        assert field_names.count(b"input_references") == 2
+        assert b"input_reference" not in field_names
+
+    asyncio.run(scenario())
+
+
 def test_sand_pricing_is_a_list_price_estimate():
     from realizer.pricing import active_model, cost_from_usage, estimate_shot_cost
 
@@ -665,3 +739,118 @@ def test_sand_pricing_is_a_list_price_estimate():
     assert estimate_shot_cost(plan, s) == 0.4
     # No usage block on the Ark response, so there is nothing to measure.
     assert cost_from_usage({"output_seconds": 5}, s) is None
+
+
+# --- TokenHub Seedance 2.6 Flash ------------------------------------------
+
+
+def seedance_settings() -> Settings:
+    return Settings(
+        h3_provider="seedance",
+        seedance_api_key="k",
+        h3_ratio="16:9",
+        h3_duration=5,
+        seedance_generate_audio=True,
+        seedance_watermark=False,
+    )
+
+
+def test_seedance_t2v_payload_uses_ark_task_shape():
+    from realizer.h3 import build_seedance_payload
+
+    payload = build_seedance_payload(
+        ShotPlan(prompt="A rainy street.", mode="t2v", duration=5),
+        seedance_settings(),
+    )
+    assert payload == {
+        "model": "doubao-seedance-2-6-flash-261215",
+        "content": [{"type": "text", "text": "A rainy street."}],
+        "generate_audio": True,
+        "ratio": "16:9",
+        "duration": 5,
+        "watermark": False,
+    }
+
+
+def test_seedance_first_frame_uses_adaptive_ratio_and_role():
+    from realizer.h3 import build_seedance_payload
+
+    payload = build_seedance_payload(
+        ShotPlan(prompt="Continue.", mode="i2v", first_frame=FRAME, duration=5),
+        seedance_settings(),
+    )
+    assert payload["ratio"] == "adaptive"
+    assert payload["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": FRAME},
+        "role": "first_frame",
+    }
+
+
+def test_seedance_reference_images_use_reference_role():
+    from realizer.h3 import build_seedance_payload
+
+    payload = build_seedance_payload(
+        ShotPlan(
+            prompt="Use the character references.",
+            mode="r2v",
+            reference_images=[FRAME, FRAME],
+            duration=5,
+        ),
+        seedance_settings(),
+    )
+    assert payload["ratio"] == "16:9"
+    assert [item["role"] for item in payload["content"][1:]] == [
+        "reference_image",
+        "reference_image",
+    ]
+
+
+def test_seedance_rejects_too_many_reference_images():
+    from realizer.h3 import build_seedance_payload
+
+    with pytest.raises(H3Error, match="at most 10 reference images"):
+        build_seedance_payload(
+            ShotPlan(prompt="x", mode="r2v", reference_images=[FRAME] * 11),
+            seedance_settings(),
+        )
+
+
+def test_seedance_client_create_and_query():
+    import httpx
+
+    from realizer.h3 import SeedanceClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "seedance-task"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "seedance-task",
+                "status": "succeeded",
+                "content": {"video_url": "https://x/video.mp4"},
+                "duration": 5,
+                "resolution": "720p",
+            },
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = SeedanceClient(seedance_settings(), client=http)
+            assert await client.create(ShotPlan(prompt="x", mode="t2v")) == "seedance-task"
+            info = await client.query("seedance-task")
+            assert (info.status, info.url, info.duration, info.resolution) == (
+                "succeeded",
+                "https://x/video.mp4",
+                5,
+                "720p",
+            )
+
+    asyncio.run(scenario())
+
+
+def test_build_h3_selects_seedance():
+    from realizer.h3 import SeedanceClient, build_h3
+
+    assert isinstance(build_h3(seedance_settings()), SeedanceClient)

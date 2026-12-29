@@ -14,8 +14,22 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .film_references import ReferenceAsset, ReferencePlan
+from .reference_views import (
+    ReferenceView,
+    ensure_project_reference_views,
+    migrate_legacy_actor_views,
+)
+from .reference_ids import shot_frame_reference_id
 from .scene import ContinuityMode, PlanCharacter, ShotId
-from .world import ShotMode
+from .workflow.models import (
+    KeyframeSet,
+    ShotStatus,
+    WorkflowGate,
+    WorkflowPause,
+    WorkflowStatus,
+)
+from .world import ShotMode, ShotPlan
 
 
 class ProjectError(RuntimeError):
@@ -106,7 +120,16 @@ class ProjectAttempt(BaseModel):
     technical: dict[str, Any] = Field(default_factory=dict)
     technical_pass: bool = False
     review: dict[str, Any] = Field(default_factory=dict)
+    performance: dict[str, Any] = Field(default_factory=dict)
     accepted: bool = False
+    # Provenance of the H3 request that produced this attempt. Older attempts
+    # predate dynamic routing and therefore keep both fields empty.
+    generation_mode: Literal["fl2va", "ref2va", "t2va"] | None = None
+    reference_images: list[str] = Field(default_factory=list)
+    # Canonical shared-workflow provenance, additive to the legacy Studio fields.
+    task: str | None = None
+    plan: ShotPlan | None = None
+    storyboard_prompt: str | None = None
     error: str | None = None
     created_at: float = Field(default_factory=time.time)
 
@@ -129,6 +152,9 @@ class ProjectShot(BaseModel):
     continuity: ContinuityMode = "hard_cut"
     from_shot: ShotId | None = None
     reference_first_frame: str | None = None
+    # Earlier accepted shots whose selected frame is sent as a reference
+    # image for ref2va. This is independent of continuity/from_shot.
+    scene_reference_shots: list[ShotId] = Field(default_factory=list)
     allow_static: bool = False
     plan: ShotPromptPlan | None = None
     storyboard_prompt: str | None = None
@@ -140,6 +166,9 @@ class ProjectShot(BaseModel):
     state_revision: int = 0
     plan_stale: bool = False
     stale: bool = False
+    keyframes: KeyframeSet | None = None
+    workflow_status: ShotStatus = "needs_keyframes"
+    workflow_gate: WorkflowGate | None = None
 
     @model_validator(mode="after")
     def check_continuity(self):
@@ -171,9 +200,17 @@ class ProjectMaster(BaseModel):
 
 
 class ProjectReferences(BaseModel):
+    # Legacy single-image actor map, kept readable for old projects and clients.
+    # New writes belong in actor_views; migration only fills a missing front.
     actors: dict[str, str] = Field(default_factory=dict)
+    actor_views: dict[str, list[ReferenceView]] = Field(default_factory=dict)
     costumes: dict[str, str] = Field(default_factory=dict)
     scenes: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def migrate_legacy_actor_references(self):
+        migrate_legacy_actor_views(self.actor_views, self.actors)
+        return self
 
 
 class ProjectSound(BaseModel):
@@ -211,6 +248,11 @@ class Project(BaseModel):
     scene_plan: ProjectScenePlan | None = None
     shots: list[ProjectShot] = Field(default_factory=list)
     references: ProjectReferences = Field(default_factory=ProjectReferences)
+    reference_plan: ReferencePlan | None = None
+    reference_assets: list[ReferenceAsset] = Field(default_factory=list)
+    workflow_status: WorkflowStatus = "running"
+    workflow_gate: WorkflowGate | None = None
+    workflow_pause: WorkflowPause | None = None
     sound: ProjectSound = Field(default_factory=ProjectSound)
     color_grade: ProjectColorGrade | None = None
     edits: list[ProjectEdit] = Field(default_factory=list)
@@ -218,6 +260,7 @@ class Project(BaseModel):
     active_job: ProjectJob | None = None
     last_job: ProjectJob | None = None
     master: ProjectMaster | None = None
+    agent_session_id: str | None = None
 
     @model_validator(mode="after")
     def check_shot_references(self):
@@ -250,7 +293,26 @@ class Project(BaseModel):
                     f"shot {shot.id} from_shot {shot.from_shot!r} must reference "
                     "an earlier shot"
                 )
+            unknown_scene_refs = [
+                reference_id
+                for reference_id in shot.scene_reference_shots
+                if reference_id not in seen
+            ]
+            if unknown_scene_refs:
+                raise ValueError(
+                    f"shot {shot.id} scene_reference_shots must reference earlier "
+                    f"shots: {unknown_scene_refs}"
+                )
+            if len(set(shot.scene_reference_shots)) != len(shot.scene_reference_shots):
+                raise ValueError(
+                    f"shot {shot.id} has duplicate scene_reference_shots"
+                )
             seen.add(shot.id)
+        return self
+
+    @model_validator(mode="after")
+    def migrate_reference_views(self):
+        ensure_project_reference_views(self)
         return self
 
 
@@ -275,6 +337,14 @@ class ShotPromptChanges(BaseModel):
     rationale: str | None = None
 
 
+class KeyframePromptChanges(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    first_prompt: str | None = None
+    last_prompt: str | None = None
+    reference_image_ids: list[str] | None = None
+
+
 class ShotChanges(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -289,9 +359,11 @@ class ShotChanges(BaseModel):
     continuity: ContinuityMode | None = None
     from_shot: ShotId | None = None
     reference_first_frame: str | None = None
+    scene_reference_shots: list[ShotId] | None = None
     allow_static: bool | None = None
     plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
+    keyframes: KeyframePromptChanges | None = None
 
 
 class NewShot(BaseModel):
@@ -308,6 +380,7 @@ class NewShot(BaseModel):
     prompt_brief: str = ""
     continuity: ContinuityMode
     from_shot: ShotId | None = None
+    scene_reference_shots: list[ShotId] = Field(default_factory=list)
     allow_static: bool = False
     plan: ShotPromptChanges | None = None
     storyboard_prompt: str | None = None
@@ -357,11 +430,31 @@ _SHOT_PROMPT_EDIT_FIELDS = (
     "hard_cut",
     "rationale",
 )
-_SHOT_EDIT_FIELDS = _SHOT_DESIGN_EDIT_FIELDS + ("plan", "storyboard_prompt")
+_SHOT_REFERENCE_EDIT_FIELDS = ("scene_reference_shots",)
+_SHOT_KEYFRAME_EDIT_FIELDS = ("keyframes",)
+_SHOT_EDIT_FIELDS = (
+    _SHOT_DESIGN_EDIT_FIELDS
+    + _SHOT_REFERENCE_EDIT_FIELDS
+    + _SHOT_KEYFRAME_EDIT_FIELDS
+    + ("plan", "storyboard_prompt")
+)
 
 
 def _editable_shot_dump(shot: ProjectShot) -> dict[str, Any]:
-    return shot.model_dump(mode="json", include=set(_SHOT_EDIT_FIELDS))
+    dump = shot.model_dump(
+        mode="json",
+        include=set(_SHOT_EDIT_FIELDS) - set(_SHOT_KEYFRAME_EDIT_FIELDS),
+    )
+    dump["keyframes"] = (
+        {
+            "first_prompt": shot.keyframes.first_prompt,
+            "last_prompt": shot.keyframes.last_prompt,
+            "reference_image_ids": list(shot.keyframes.reference_image_ids),
+        }
+        if shot.keyframes is not None
+        else None
+    )
+    return dump
 
 
 def _editable_project_snapshot(project: Project) -> dict[str, Any]:
@@ -427,7 +520,9 @@ def _apply_change_fields(project: Project, changes: ProjectChanges) -> None:
         shot = shots_by_id.get(shot_id)
         if shot is None:
             raise ProjectValidationError(f"unknown shot: {shot_id}")
-        for field in _SHOT_DESIGN_EDIT_FIELDS + ("storyboard_prompt",):
+        for field in (
+            _SHOT_DESIGN_EDIT_FIELDS + _SHOT_REFERENCE_EDIT_FIELDS + ("storyboard_prompt",)
+        ):
             if field in shot_changes.model_fields_set:
                 setattr(shot, field, getattr(shot_changes, field))
 
@@ -439,6 +534,50 @@ def _apply_change_fields(project: Project, changes: ProjectChanges) -> None:
             else:
                 for field in shot_changes.plan.model_fields_set:
                     setattr(shot.plan, field, getattr(shot_changes.plan, field))
+
+        if "keyframes" in shot_changes.model_fields_set:
+            keyframe_changes = shot_changes.keyframes
+            if keyframe_changes is None:
+                raise ProjectValidationError(
+                    f"shot {shot_id} keyframe changes must be an object"
+                )
+            if shot.keyframes is None:
+                raise ProjectValidationError(
+                    f"shot {shot_id} has no keyframes to edit"
+                )
+            first_prompt = keyframe_changes.first_prompt
+            if first_prompt is not None and first_prompt.strip():
+                if shot.keyframes.first_source != "generated":
+                    raise ProjectValidationError(
+                        f"shot {shot_id} first frame is reused; its prompt cannot be edited"
+                    )
+                shot.keyframes.first_prompt = first_prompt
+            last_prompt = keyframe_changes.last_prompt
+            if last_prompt is not None and last_prompt.strip():
+                if shot.keyframes.mode != "first_last":
+                    raise ProjectValidationError(
+                        f"shot {shot_id} has no last keyframe to edit"
+                    )
+                shot.keyframes.last_prompt = last_prompt
+            if (
+                "reference_image_ids" in keyframe_changes.model_fields_set
+                and keyframe_changes.reference_image_ids is not None
+            ):
+                allowed = {asset.id for asset in project.reference_assets}
+                for source in project.shots:
+                    allowed.add(shot_frame_reference_id(source.id, "first"))
+                    allowed.add(shot_frame_reference_id(source.id, "last"))
+                unknown = sorted(
+                    set(keyframe_changes.reference_image_ids) - allowed
+                )
+                if unknown:
+                    raise ProjectValidationError(
+                        f"shot {shot_id} keyframe reference ids are unknown: "
+                        + ", ".join(unknown)
+                    )
+                shot.keyframes.reference_image_ids = list(
+                    keyframe_changes.reference_image_ids
+                )
 
     known_ids = set(shots_by_id)
     removed_ids = set(changes.remove_shots)
@@ -528,7 +667,12 @@ def _changed_scene_indexes(
     return changed
 
 
-def _invalidate_changed_shots(before: Project, after: Project) -> None:
+def _invalidate_changed_shots(
+    before: Project,
+    after: Project,
+    *,
+    keyframe_edit_shots: frozenset[str] = frozenset(),
+) -> None:
     old_shots = {shot.id: shot for shot in before.shots}
     old_dependencies = _frame_dependencies(before.shots)
     new_dependencies = _frame_dependencies(after.shots)
@@ -537,6 +681,8 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
 
     invalidated: set[str] = set()
     plan_invalidated: set[str] = set()
+    prompt_invalidated: set[str] = set()
+    keyframe_invalidated: set[str] = set()
     for shot in after.shots:
         old_shot = old_shots.get(shot.id)
         if old_shot is None:
@@ -553,15 +699,24 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
         dependency_changed = old_dependencies.get(shot.id) != new_dependencies.get(
             shot.id
         )
+        reference_changed = (
+            old_shot.scene_reference_shots != shot.scene_reference_shots
+        )
+        keyframes_changed = (
+            old_shot.keyframes != shot.keyframes
+            or shot.id in keyframe_edit_shots
+        )
         character_context_changed = bool(
             changed_characters.intersection(shot.characters)
         )
         scene_context_changed = shot.scene_index in changed_scenes
 
-        if design_changed or prompt_changed or dependency_changed:
+        if design_changed or prompt_changed or dependency_changed or reference_changed:
             invalidated.add(shot.id)
         if character_context_changed or scene_context_changed:
             invalidated.add(shot.id)
+        if prompt_changed:
+            prompt_invalidated.add(shot.id)
         if (
             design_changed
             or dependency_changed
@@ -569,6 +724,8 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
             or scene_context_changed
         ):
             plan_invalidated.add(shot.id)
+        if shot.id in plan_invalidated or reference_changed:
+            keyframe_invalidated.add(shot.id)
 
     for shot in after.shots:
         if shot.id not in invalidated:
@@ -579,6 +736,38 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
         shot.stale = True
         if shot.id in plan_invalidated:
             shot.plan_stale = True
+        if shot.keyframes is not None:
+            after.workflow_status = "running"
+            after.workflow_gate = None
+            after.workflow_pause = None
+            shot.workflow_gate = None
+            if shot.id in keyframe_invalidated:
+                if keyframes_changed:
+                    # The edit explicitly supplied new keyframe prompts or
+                    # reference ids.  Preserve that authoritative keyframe edit
+                    # instead of clearing it and letting the next planner
+                    # silently restore the old references.
+                    shot.plan_stale = True
+                else:
+                    shot.keyframes = None
+                    shot.plan = None
+                    shot.storyboard_prompt = None
+                    shot.plan_stale = True
+                    shot.status = "needs_plan"
+                    shot.workflow_status = "needs_keyframes"
+            elif shot.id in prompt_invalidated:
+                if shot.plan is None:
+                    # Clearing the plan is not a prompt edit: retain fixed
+                    # frames, but require plan_shot before any generation.
+                    shot.plan_stale = True
+                    shot.status = "needs_plan"
+                    shot.workflow_status = "needs_prompt"
+                else:
+                    # Saved prompt/storyboard edits are already the current plan.
+                    # Invalidate video attempts while retaining fixed frames and
+                    # allow generation with exactly the saved text.
+                    shot.plan_stale = False
+                    shot.workflow_status = "prompt_ready"
 
 
 def apply_changes(project: Project, changes: ProjectChanges) -> Project:
@@ -589,7 +778,17 @@ def apply_changes(project: Project, changes: ProjectChanges) -> Project:
         editable_changed = _editable_project_snapshot(
             project
         ) != _editable_project_snapshot(candidate)
-        _invalidate_changed_shots(project, candidate)
+        keyframe_edit_shots = frozenset(
+            shot_id
+            for shot_id, shot_changes in changes.shots.items()
+            if "keyframes" in shot_changes.model_fields_set
+            and shot_changes.keyframes is not None
+        )
+        _invalidate_changed_shots(
+            project,
+            candidate,
+            keyframe_edit_shots=keyframe_edit_shots,
+        )
 
         if editable_changed:
             candidate.revision += 1
@@ -676,6 +875,15 @@ def diff_changes(
                     old_plan[field],
                     new_plan[field],
                 )
+        old_keyframes = old_shot.get("keyframes") or {}
+        new_keyframes = new_shot.get("keyframes") or {}
+        for field in ("first_prompt", "last_prompt", "reference_image_ids"):
+            _append_diff(
+                entries,
+                f"{path}.keyframes.{field}",
+                old_keyframes.get(field),
+                new_keyframes.get(field),
+            )
 
     if changes.shot_order is not None:
         _append_diff(entries, "shot_order", old_order, new_order)
