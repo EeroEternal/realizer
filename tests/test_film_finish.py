@@ -39,3 +39,42 @@ def test_detail_track_interpolation_and_feather(monkeypatch):
 def test_detail_track_rejects_invalid_keys(keys):
     with pytest.raises(ValueError):
         film_finish.DetailTrack(keys, (64, 48), 7, 16)
+
+
+def test_stability_rejects_scene_changes_and_occlusions():
+    gray = np.full((48, 48), 100, np.uint8)
+    current = np.full((48, 48, 3), 100, np.float32)
+    old = np.full_like(gray, 109, dtype=np.float32)
+    assert film_finish.stabilize_luma(gray, current, (gray + 60, old), 0.5) is current
+    prior = gray.copy()
+    prior[15:30, 15:30] = 200
+    result = film_finish.stabilize_luma(gray, current, (prior, old), 0.5)
+    assert np.all(result[20, 20] == 100)
+    assert np.allclose(film_finish.stabilize_luma(gray, current, (gray, old), 0.5), 104)
+    assert np.abs(result - current).max() <= 4
+
+
+def test_stability_rejects_inconsistent_flow(monkeypatch):
+    gray = np.full((48, 48), 100, np.uint8)
+    current = np.full((48, 48, 3), 100, np.float32)
+    old = np.full((48, 48), 105, np.float32)
+    flow = np.zeros((48, 48, 2), np.float32)
+    flow[:, :, 0] = 3
+    monkeypatch.setattr(film_finish.cv2, "calcOpticalFlowFarneback", lambda *_: flow)
+    result = film_finish.stabilize_luma(gray, current, (gray, old), 0.6)
+    np.testing.assert_array_equal(result, current)
+    fields = iter([flow, -flow])
+    monkeypatch.setattr(
+        film_finish.cv2, "calcOpticalFlowFarneback", lambda *_: next(fields)
+    )
+    result = film_finish.stabilize_luma(gray, current, (gray, old), 0.6)
+    assert np.all(result[:, :-3] == 103)
+    assert np.all(result[:, -3:] == 100)
+
+
+@pytest.mark.parametrize("amount,tracks", [(0.1, None), (-0.01, []), (0.7, [])])
+def test_stability_needs_tracks_and_valid_amount(tmp_path, amount, tracks):
+    with pytest.raises(ValueError, match="stability"):
+        film_finish.finish(
+            tmp_path, tmp_path / "out.mp4", None, tracks=tracks, stability=amount
+        )

@@ -103,10 +103,38 @@ class TemporalDetail:
         return detail
 
 
+def stabilize_luma(gray, current, previous, amount):
+    """Warp previous luminance only where motion and exposure agree."""
+    old_gray, old_luma = previous
+    if cv2.absdiff(gray, old_gray).mean() > 26:
+        return current
+
+    def flow(a, b):
+        return cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 3, 17, 3, 5, 1.2, 0)
+
+    back = flow(gray, old_gray)
+    y, x = np.indices(gray.shape, dtype=np.float32)
+    px, py = x + back[:, :, 0], y + back[:, :, 1]
+    valid = (px >= 0) & (py >= 0) & (px <= x.shape[1] - 1) & (py <= x.shape[0] - 1)
+
+    def warp(a):
+        return cv2.remap(a, px, py, cv2.INTER_LINEAR)
+
+    cycle = back + warp(flow(old_gray, gray))
+    confidence = np.clip(1 - np.sum(cycle**2, axis=2) / 2.25, 0, 1)
+    mismatch = cv2.absdiff(gray, warp(old_gray)).astype(np.float32)
+    confidence *= valid * np.clip(1 - mismatch / 18, 0, 1)
+    luma = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
+    delta = np.clip(warp(old_luma) - luma, -8, 8)
+    return current + (amount * confidence * delta)[:, :, None]
+
+
 class DetailTrack:
     """One moving crop with its own temporal history, in source pixel coordinates."""
 
-    def __init__(self, keys, size, count, radius):
+    def __init__(self, keys, size, count, radius, stability=0):
+        self.stability = stability
+        self.previous_luma = None
         points = np.asarray(keys, dtype=np.float64)
         if (
             points.ndim != 2
@@ -156,7 +184,17 @@ class DetailTrack:
         # Overlapping crops compete by feather weight, never double-sharpen.
         weight = fade * self.mask
         active = weight[:, :, 0] > coverage[region]
-        result = base + strength * weight * residual
+        if self.stability:
+            enhanced = base + strength * residual
+            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            if self.previous_luma is not None:
+                enhanced = stabilize_luma(
+                    gray, enhanced, self.previous_luma, self.stability
+                )
+            self.previous_luma = (gray, cv2.cvtColor(enhanced, cv2.COLOR_BGR2GRAY))
+            result = base + weight * (enhanced - base)
+        else:
+            result = base + strength * weight * residual
         output[region][active] = np.clip(result[active].round(), 0, 255).astype(
             np.uint8
         )
@@ -172,11 +210,14 @@ def finish(
     device="cuda",
     tracks=None,
     radius=112,
+    stability=0,
 ):
     if out.exists():
         raise FileExistsError(out)
     if not 0 <= strength <= 1 or height not in (1080, 1440):
         raise ValueError("expected 1080 or 1440 lines and strength 0..1")
+    if not 0 <= stability <= 0.6 or (stability and tracks is None):
+        raise ValueError("stability requires tracks and a value in 0..0.6")
     if not source.is_file():
         raise FileNotFoundError(source)
     cv2.setNumThreads(3)
@@ -197,7 +238,9 @@ def finish(
                 raise ValueError(
                     "tracked finish needs tracks, radius >=16 and native resolution"
                 )
-            regions = [DetailTrack(keys, size, count, radius) for keys in tracks]
+            regions = [
+                DetailTrack(keys, size, count, radius, stability) for keys in tracks
+            ]
         with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
             dest = Path(tmp) / "result.mp4"
             args = [
@@ -289,6 +332,7 @@ def finish(
         if tracks is None
         else sum(t.temporal.cuts for t in regions),
         "strength": strength,
+        "stability": stability,
         "model": "realesr-general-x4v3",
     }
 
@@ -307,6 +351,12 @@ def main():
         help="JSON array of [[frame,x,y], ...] tracks at native resolution",
     )
     cli.add_argument("--radius", type=int, default=112)
+    cli.add_argument(
+        "--stability",
+        type=float,
+        default=0,
+        help="motion-compensated luma blend for tracked crops (0..0.6)",
+    )
     args = cli.parse_args()
     if args.tracks is not None:
         args.tracks = json.loads(args.tracks.read_text())
