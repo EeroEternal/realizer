@@ -425,8 +425,30 @@ def build_execution_audit(
 # 20 s is the top of the range below; whether the API accepts more is unknown.
 # `h3_max_duration` (default 15) still caps a session, so 20 s needs that too.
 SAND_MODEL_LIMITS: dict[str, dict[str, object]] = {
-    "magi-2": {"resolutions": {"1080p"}, "min": 4, "max": 20},
+    "magi-2": {"resolutions": {"1080p"}, "default_resolution": "1080p", "min": 4, "max": 20},
+    "magi-2-local": {
+        "resolutions": {"480p", "540p", "720p"},
+        "default_resolution": "480p",
+        "min": 2,
+        "max": 30,
+    },
+    "magi-2-nvfp4": {
+        "resolutions": {"480p", "540p", "720p"},
+        "default_resolution": "480p",
+        "min": 2,
+        "max": 30,
+    },
 }
+SAND_LOCAL_MODELS = {"magi-2-local", "magi-2-nvfp4"}
+
+
+def is_local_sand(settings: Settings) -> bool:
+    """True when Sand points to a local MAGI-2 Ark server rather than cloud Sand AI."""
+    base = (settings.sand_base_url or "").strip().lower()
+    return (
+        settings.sand_model in SAND_LOCAL_MODELS
+        or base.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+    )
 # Sand has no `adaptive` ratio: a first-frame request still needs a concrete one.
 SAND_RATIOS = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}
 SAND_DEFAULT_RESOLUTION = "1080p"
@@ -513,13 +535,14 @@ def clamp_sand_plan(plan: ShotPlan, settings: Settings) -> ShotPlan:
     """Force duration / resolution / ratio into what the Sand model accepts."""
     limits = SAND_MODEL_LIMITS.get(settings.sand_model, SAND_MODEL_LIMITS["magi-2"])
     resolutions = limits["resolutions"]
+    default_res = str(limits.get("default_resolution", SAND_DEFAULT_RESOLUTION))
     duration = plan.duration or settings.h3_duration
     lowest = int(limits["min"])
     highest = min(int(limits["max"]), max(lowest, int(settings.h3_max_duration or limits["max"])))
     duration = max(lowest, min(highest, int(duration)))
-    resolution = plan.resolution or SAND_DEFAULT_RESOLUTION
+    resolution = (plan.resolution or default_res).lower()
     if resolution not in resolutions:
-        resolution = sorted(resolutions)[0]
+        resolution = default_res if default_res in resolutions else sorted(resolutions)[0]
     # No `adaptive` here: even a first-frame request needs a concrete ratio.
     ratio = plan.ratio if plan.ratio in SAND_RATIOS else None
     if ratio is None:
@@ -613,7 +636,9 @@ def _sand_media_url(kind: str, value: str) -> str:
     return url
 
 
-def build_sand_payload(plan: ShotPlan, settings: Settings) -> dict:
+def build_sand_payload(
+    plan: ShotPlan, settings: Settings, *, seed: int | None = None
+) -> dict:
     """Turn a ShotPlan into a Sand AI Ark-compatible create request body.
 
     Same `content[]` + `role` shape as H3, so the continuity chain works
@@ -656,6 +681,8 @@ def build_sand_payload(plan: ShotPlan, settings: Settings) -> dict:
         "duration": plan.duration,
         "ratio": plan.ratio,
     }
+    if seed is not None and is_local_sand(settings):
+        payload["seed"] = int(seed)
     if settings.sand_enhance_prompt:
         payload["enhance_prompt"] = True
     return payload
@@ -834,18 +861,19 @@ class SandArkClient(H3Client):
         return self.settings.sand_poll_interval
 
     def _headers(self) -> dict[str, str]:
-        if not self.settings.sand_api_key:
+        headers = {"Content-Type": "application/json"}
+        if self.settings.sand_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.sand_api_key}"
+            return headers
+        if not is_local_sand(self.settings):
             raise H3Error("Sand API key is not configured (SAND_API_KEY)")
-        return {
-            "Authorization": f"Bearer {self.settings.sand_api_key}",
-            "Content-Type": "application/json",
-        }
+        return headers
 
     def _url(self, path: str) -> str:
         return self.settings.sand_base_url.rstrip("/") + path
 
-    async def create(self, plan: ShotPlan) -> str:
-        payload = build_sand_payload(plan, self.settings)
+    async def create(self, plan: ShotPlan, *, seed: int | None = None) -> str:
+        payload = build_sand_payload(plan, self.settings, seed=seed)
         try:
             response = await self._client.post(
                 self._url("/contents/generations/tasks"), headers=self._headers(), json=payload

@@ -54,7 +54,11 @@ def active_model(settings: Settings) -> str:
 
 def default_resolution(settings: Settings) -> str:
     """The resolution a plan falls back to when it does not name one."""
-    return "1080p" if settings.h3_provider == "sand" else settings.h3_resolution
+    if settings.h3_provider == "sand":
+        if settings.sand_model in {"magi-2-local", "magi-2-nvfp4"}:
+            return "480p"
+        return "1080p"
+    return settings.h3_resolution
 
 
 def usd_per_second(settings: Settings) -> float | None:
