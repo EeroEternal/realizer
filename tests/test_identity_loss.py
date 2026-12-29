@@ -43,3 +43,46 @@ def test_weakest_interval_can_reverse_gain():
     result = report(0.01)
     result["takes"][1]["weakest_run"]["mean"] = 0.32
     assert select([result])["selected"] == "base"
+
+
+def test_named_trials_use_same_order_and_worst_reference(monkeypatch):
+    from realizer import film_identity_trials as trials
+
+    batches = [
+        {"new": "first-new", "off": "first-base"},
+        {"off": "second-base", "new": "second-new"},
+    ]
+
+    def compare(refs, paths, *, stride, sface):
+        assert stride == 1 and sface
+        assert paths[0].name.endswith("base")
+        scores = [report(0.01), report(0.02)]
+        if paths[0].name.startswith("second"):
+            scores[-1] = report(-0.03)
+        for score in scores:
+            for take, path in zip(score["takes"], paths, strict=True):
+                take["path"] = str(path)
+        return scores
+
+    monkeypatch.setattr(trials, "compare_many", compare)
+    result = trials.evaluate(["portrait", "first frame"], batches, "off")
+    assert result["selected"] == "off"
+    assert result["ranking"][1]["worst_loss_delta"] == 0.03
+    assert len(result["reports"]) == 4
+    assert result["reports"][-1]["takes"][1]["video"].endswith("second-new")
+
+
+def test_trials_reject_unpaired_or_duplicate_inputs():
+    import pytest
+
+    from realizer.film_identity_trials import evaluate
+
+    a = {"off": "a", "new": "b"}
+    for batches in (
+        [a],
+        [a, a],
+        [a, {"off": "c", "other": "d"}],
+        [a, {"off": "c", "new": "./c"}],
+    ):
+        with pytest.raises(ValueError):
+            evaluate(["portrait"], batches, "off")
