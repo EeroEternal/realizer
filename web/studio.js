@@ -5,8 +5,7 @@ const announcer = document.getElementById("studio-announcer");
 const studioTabs = [
   { id: "script", label: "剧本" },
   { id: "cast", label: "演员与参考" },
-  { id: "shots", label: "镜头设计" },
-  { id: "production", label: "视频制作" },
+  { id: "shots", label: "镜头制作" },
   { id: "sound", label: "声音与配音" },
   { id: "master", label: "剪辑与成片" },
 ];
@@ -18,6 +17,13 @@ const shotSyncWarnings = new Map();
 const productionForms = new Map();
 const productionDrafts = new Map();
 const productionSyncWarnings = new Map();
+const attemptSelections = new Map();
+const referencePromptDrafts = new Map();
+const workflowReferenceDrafts = new Map();
+const workflowReferenceForms = new Map();
+const sceneReferenceForms = new Map();
+const keyframePromptDrafts = new Map();
+const keyframeForms = new Map();
 const productionFields = ["prompt", "storyboard_prompt"];
 const defaultReviewScoreMinimum = 60;
 const shotDesignFields = [
@@ -35,6 +41,7 @@ const shotDesignFields = [
 let currentProject = null;
 let currentProjectId = "";
 let activeTab = "script";
+let activeShotId = "";
 let draftTitle = "";
 let draftScript = "";
 let scriptDirty = false;
@@ -45,6 +52,7 @@ let savingShotId = "";
 let planningShotId = "";
 let savingProductionShotId = "";
 let generatingShotId = "";
+let workflowAction = "";
 let acceptingAttemptKey = "";
 let mixing = false;
 let chatSending = false;
@@ -71,6 +79,10 @@ function makeButton(label, className, onClick) {
 
 function record(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function referencePromptDraftKey(projectId, actor, viewId) {
+  return JSON.stringify([projectId, actor, viewId]);
 }
 
 function asText(value, fallback = "—") {
@@ -252,6 +264,8 @@ function renderProjectList() {
   productionDrafts.clear();
   productionSyncWarnings.clear();
   productionForms.clear();
+  attemptSelections.clear();
+  activeShotId = "";
   pendingChat = null;
   document.title = "Realizer · Studio";
 
@@ -583,12 +597,14 @@ function isJobActive(project = currentProject) {
 
 function isWorkspaceBusy() {
   return saving || planning || Boolean(savingShotId) || Boolean(planningShotId)
-    || Boolean(savingProductionShotId) || Boolean(generatingShotId)
+    || Boolean(savingProductionShotId) || Boolean(generatingShotId) || Boolean(workflowAction)
     || Boolean(acceptingAttemptKey) || mixing || chatSending || chatApplying;
 }
 
 function jobKindLabel(kind) {
   if (kind === "plan_scene") return "分镜规划";
+  if (kind === "references") return "参考图生成与评审";
+  if (kind === "keyframes") return "关键帧生成与评审";
   if (kind === "plan_shot") return "镜头提示词规划";
   if (kind === "generate") return "视频生成";
   if (kind === "mix") return "成片合成";
@@ -694,6 +710,9 @@ function renderWorkspaceShell(projectId) {
   jobStatus.setAttribute("aria-atomic", "true");
   jobStatus.append(makeElement("p", "", "正在读取任务状态…"));
 
+  const gateSummary = makeElement("div", "workflow-gate-summary-slot");
+  gateSummary.id = "workflow-gate-summary";
+
   const actionStatus = makeElement("p", "form-status workspace-action-status");
   actionStatus.id = "script-status";
   actionStatus.setAttribute("role", "status");
@@ -730,12 +749,13 @@ function renderWorkspaceShell(projectId) {
   const agent = makeElement("aside", "agent-panel");
   renderAgentPanel(agent);
   layout.append(main, agent);
-  section.append(back, header, jobStatus, actionStatus, layout);
+  section.append(back, header, jobStatus, gateSummary, actionStatus, layout);
   app.replaceChildren(section);
   renderWorkspaceFromUrl();
 }
 
 function navigateStudioTab(tab) {
+  if (tab === "production") tab = "shots";
   if (!studioTabs.some((entry) => entry.id === tab) || tab === activeTab) return;
   const params = new URLSearchParams(window.location.search);
   params.set("tab", tab);
@@ -761,7 +781,7 @@ function handleTabKeydown(event, index) {
 function renderWorkspaceFromUrl() {
   if (!currentProjectId || tabPanels.size === 0) return;
   const params = new URLSearchParams(window.location.search);
-  const requested = params.get("tab");
+  const requested = params.get("tab") === "production" ? "shots" : params.get("tab");
   const tab = studioTabs.some((entry) => entry.id === requested) ? requested : "script";
   if (requested !== tab) {
     params.set("tab", tab);
@@ -841,6 +861,7 @@ function updateWorkspaceHeader() {
   );
   document.title = `${projectTitle} · Realizer Studio`;
   renderJobStatus();
+  renderWorkflowGateSummary();
   updateEditorControls();
 }
 
@@ -870,6 +891,46 @@ function renderJobStatus() {
     const cancel = makeButton("取消任务", "button button--danger job-cancel", () => { void cancelActiveJob(); });
     cancel.id = "job-cancel";
     container.append(cancel);
+  }
+}
+
+function renderWorkflowGateSummary() {
+  const container = document.getElementById("workflow-gate-summary");
+  if (!container) return;
+  container.replaceChildren();
+  if (!currentProject || isJobActive()) return;
+  const gate = record(currentProject.workflow_gate);
+  if (!gate) return;
+  const paused = gate.pause === true || currentProject.workflow_status === "paused";
+  if (gate.stage === "references_reviewed") {
+    const section = makeElement("section", `workflow-gate workflow-gate-summary${paused ? " is-paused" : ""}`);
+    section.setAttribute("role", paused ? "alert" : "status");
+    section.append(
+      makeElement("h3", "", paused ? "参考图流程已暂停" : "参考图已评审，等待你的决定"),
+      makeElement(
+        "p",
+        "",
+        paused
+          ? "请检查暂停原因，编辑或重试对应参考图；不会自动跳过后续阶段。"
+          : "参考图任务已结束，不会自动生成关键帧或视频。请逐张检查后再继续。",
+      ),
+    );
+    const open = makeButton("查看并处理参考图", "button button--primary", () => navigateStudioTab("cast"));
+    open.id = "open-reference-gate";
+    section.append(open);
+    container.append(section);
+  } else if (gate.stage === "keyframes_reviewed" && asText(gate.shot_id, "")) {
+    const shotId = gate.shot_id;
+    const section = makeElement("section", `workflow-gate workflow-gate-summary${paused ? " is-paused" : ""}`);
+    section.setAttribute("role", paused ? "alert" : "status");
+    section.append(
+      makeElement("h3", "", paused ? `镜头 ${shotId} 的关键帧流程已暂停` : `镜头 ${shotId} 的关键帧等待确认`),
+      makeElement("p", "", "关键帧任务已结束；提示词规划和视频生成仍需分别手动点击。"),
+    );
+    const open = makeButton("查看此镜头关键帧", "button button--primary", () => navigateShot(shotId));
+    open.id = `open-keyframe-gate-${shotId}`;
+    section.append(open);
+    container.append(section);
   }
 }
 
@@ -981,7 +1042,9 @@ function updateEditorControls() {
       ? "请先保存剧本，再生成分镜。"
       : (!script.trim() ? "请输入并保存剧本。" : "使用已保存的剧本规划场景与镜头；不会生成视频。");
   }
+  updateWorkflowReferenceControls();
   updateShotControls();
+  updateKeyframeControls();
   updateProductionControls();
   updateMasterControls();
   updateChatControls();
@@ -1185,7 +1248,11 @@ function renderChatProposal() {
   }
 
   const fragment = document.createDocumentFragment();
-  const entries = Array.isArray(pendingChat.diff) ? pendingChat.diff : [];
+  const entries = (Array.isArray(pendingChat.diff) ? pendingChat.diff : [])
+    .filter((value) => {
+      const entry = record(value) || {};
+      return JSON.stringify(entry.before) !== JSON.stringify(entry.after);
+    });
   entries.forEach((value) => {
     const entry = record(value) || {};
     const item = makeElement("li", "chat-diff-entry");
@@ -1257,13 +1324,19 @@ async function sendChatMessage() {
       diff: body.diff,
       base_revision: Number(body.base_revision),
     };
-    const history = Array.isArray(currentProject.chat) ? currentProject.chat : [];
-    const now = Date.now() / 1000;
-    currentProject.chat = [
-      ...history,
-      { role: "user", content: message, at: now },
-      { role: "assistant", content: body.reply, at: now },
-    ];
+    if (record(body.project)) {
+      // An Agent tool may have changed the project while chat was running.
+      // Adopt the server snapshot so the preview's base_revision stays valid.
+      adoptProject(projectFromPayload({ project: body.project }));
+    } else {
+      const history = Array.isArray(currentProject.chat) ? currentProject.chat : [];
+      const now = Date.now() / 1000;
+      currentProject.chat = [
+        ...history,
+        { role: "user", content: message, at: now },
+        { role: "assistant", content: body.reply, at: now },
+      ];
+    }
     if (input) input.value = "";
     renderChatMessages();
     renderChatProposal();
@@ -1588,7 +1661,103 @@ function makeTextArea(rows) {
   return input;
 }
 
-function renderShotCard(shot) {
+function renderShotReferenceStatus(shot) {
+  const section = makeElement("section", "unified-ref-slot shot-reference-status");
+  section.append(
+    makeElement("strong", "", "人物参考图绑定"),
+    makeElement("p", "shot-meta", `有效 H3 模式：${asText(shot.effective_mode, "待规划")}`),
+  );
+  const characters = Array.isArray(shot.characters) ? shot.characters : [];
+  const sceneRefs = Array.isArray(shot.scene_reference_shots) ? shot.scene_reference_shots : [];
+  const statuses = Array.isArray(shot.reference_status) ? shot.reference_status : [];
+  if (sceneRefs.length > 0) {
+    section.append(
+      makeElement("p", "field-hint", `场景参考镜头：${sceneRefs.join(", ")}`),
+    );
+  }
+  const sceneFrames = Array.isArray(shot.scene_reference_frames)
+    ? shot.scene_reference_frames
+    : [];
+  if (sceneFrames.length > 0) {
+    const strip = makeElement("div", "shot-scene-references");
+    for (const value of sceneFrames) {
+      const frame = record(value);
+      if (!frame) continue;
+      const slot = makeElement("div", "unified-ref-slot");
+      const caption = makeElement(
+        "span",
+        "field-hint",
+        `场景参考帧：${asText(frame.shot_id, "未知镜头")}`,
+      );
+      const url = sameOriginMediaUrl(frame.url);
+      if (url) {
+        const img = makeElement("img", "unified-ref-thumb");
+        img.src = url;
+        img.alt = `场景参考帧 ${asText(frame.shot_id, "")}`;
+        slot.append(caption, img);
+      } else {
+        slot.append(
+          caption,
+          makeElement(
+            "span",
+            "field-hint",
+            asText(frame.reason, "参考帧不可用"),
+          ),
+        );
+      }
+      strip.append(slot);
+    }
+    section.append(strip);
+  }
+  if (characters.length === 0) {
+    section.append(
+      makeElement(
+        "p",
+        "field-hint",
+        sceneRefs.length > 0
+          ? "此镜头无人物；使用场景参考镜头走 ref2va。"
+          : "此镜头无人物，无需人物参考图。",
+      ),
+    );
+  } else if (statuses.length === 0) {
+    section.append(makeElement("p", "inline-warning", "暂无人物参考图状态，请刷新项目。"));
+  } else {
+    const scenePlan = record(currentProject.scene_plan);
+    const knownCharacters = scenePlan && Array.isArray(scenePlan.characters)
+      ? scenePlan.characters
+      : [];
+    for (const value of statuses) {
+      const status = record(value);
+      if (!status) continue;
+      const actor = asText(status.actor, "未知角色");
+      const character = knownCharacters.find((item) => record(item)?.id === actor);
+      const name = character ? asText(record(character)?.name, actor) : actor;
+      const missing = Array.isArray(status.missing_views) ? status.missing_views : [];
+      const stale = Array.isArray(status.stale_views) ? status.stale_views : [];
+      let detail = `${name} (${actor})：${countValue(status.view_count)}/4 个当前视图`;
+      if (missing.length > 0) detail += `；缺少 ${missing.join(", ")}`;
+      if (stale.length > 0) detail += `；已过期 ${stale.join(", ")}`;
+      if (shot.effective_mode === "fl2va") {
+        detail += "；fl2va 使用首帧，不需要参考图";
+      } else if (
+        shot.effective_mode === "ref2va" &&
+        status.front_ready !== true
+      ) {
+        detail += "；front 不可用，禁止生成";
+      }
+      section.append(makeElement("p", "field-hint", detail));
+    }
+  }
+  const disabledReason = asText(shot.generate_disabled_reason, "");
+  if (disabledReason) {
+    const warning = makeElement("p", "inline-warning", `生成不可用：${disabledReason}`);
+    warning.setAttribute("role", "alert");
+    section.append(warning);
+  }
+  return section;
+}
+
+function renderShotCard(shot, options = {}) {
   const draft = getShotDraft(shot);
   const form = makeElement("form", "shot-card");
   form.id = `shot-card-${shot.id}`;
@@ -1624,7 +1793,7 @@ function renderShotCard(shot) {
     "shot-meta",
     `场景 ${Number(shot.scene_index) + 1}：${scene ? asText(scene.heading, "未命名场景") : "未知场景"} · 角色：${names.join("、") || "无"}`,
   );
-  form.append(metadata);
+  form.append(metadata, renderShotReferenceStatus(shot));
   const syncWarning = shotSyncWarnings.get(shot.id);
   if (syncWarning) {
     const warning = makeElement("p", "inline-warning shot-sync-warning", syncWarning);
@@ -1693,6 +1862,7 @@ function renderShotCard(shot) {
   save.id = `save-shot-${shot.id}`;
   const planButton = makeButton("生成提示词", "button", () => { void startPlanShot(shot.id); });
   planButton.id = `plan-shot-${shot.id}`;
+  if (options.combined) planButton.hidden = true;
   actions.append(save, planButton);
   form.append(
     actions,
@@ -1702,32 +1872,65 @@ function renderShotCard(shot) {
   return form;
 }
 
+function navigateShot(shotId) {
+  const params = new URLSearchParams(window.location.search);
+  params.set("tab", "shots");
+  params.set("shot", shotId);
+  params.delete("page");
+  params.delete("per_page");
+  const url = new URL(window.location.href);
+  url.search = params.toString();
+  history.pushState({ tab: "shots", shot: shotId }, "", url);
+  renderWorkspaceFromUrl();
+}
+
 function renderShotsTab(panel) {
   shotForms.clear();
+  productionForms.clear();
+  keyframeForms.clear();
   const shots = Array.isArray(currentProject.shots)
     ? currentProject.shots.filter((shot) => record(shot)?.id)
     : [];
-  const { page, perPage, totalPages } = readShotPagination(shots.length);
+  const params = new URLSearchParams(window.location.search);
+  const requestedShot = params.get("shot");
+  const active = shots.find((shot) => shot.id === requestedShot) || shots[0] || null;
+  activeShotId = active?.id || "";
   const container = makeElement("div", "shots-stage");
   const heading = makeElement("div", "shots-heading");
   const headingText = makeElement("div");
   headingText.append(
-    makeElement("h3", "", "镜头设计"),
-    makeElement("p", "panel-description", "逐镜检查场景、角色与设计字段。所有保存和 Agent 修改都需要明确确认。"),
+    makeElement("h3", "", "镜头制作"),
+    makeElement("p", "panel-description", "逐镜编辑镜头设计、参考图、提示词并生成视频。所有保存和 Agent 修改都需要明确确认。"),
   );
-  const sizeLabel = makeElement("label", "page-size-label", "每页镜头数");
-  sizeLabel.htmlFor = "shot-page-size";
-  const pageSize = makeElement("select", "text-input shot-page-size");
-  pageSize.id = "shot-page-size";
-  for (const size of [3, 6]) {
-    const option = makeElement("option", "", String(size));
-    option.value = String(size);
-    pageSize.append(option);
-  }
-  pageSize.value = String(perPage);
-  pageSize.addEventListener("change", () => changeShotPageSize(pageSize.value));
-  heading.append(headingText, sizeLabel, pageSize);
+  heading.append(headingText);
   container.append(heading);
+
+  if (shots.length > 0) {
+    const switcher = makeElement("div", "shot-switcher");
+    const selectLabel = makeElement("label", "field-hint", "切换镜头");
+    selectLabel.htmlFor = "shot-switcher-select";
+    const select = makeElement("select", "text-input shot-switcher-select");
+    select.id = "shot-switcher-select";
+    shots.forEach((shot) => {
+      const option = makeElement("option", "", `${shot.id} · ${asText(shot.beat, "未命名镜头")}`);
+      option.value = shot.id;
+      select.append(option);
+    });
+    select.value = active?.id || "";
+    select.addEventListener("change", () => navigateShot(select.value));
+    const index = active ? shots.findIndex((shot) => shot.id === active.id) : -1;
+    const previous = makeButton("上一个", "button", () => {
+      if (index > 0) navigateShot(shots[index - 1].id);
+    });
+    previous.disabled = index <= 0;
+    const next = makeButton("下一个", "button", () => {
+      if (index + 1 < shots.length) navigateShot(shots[index + 1].id);
+    });
+    next.disabled = index < 0 || index + 1 >= shots.length;
+    const count = makeElement("span", "field-hint", `第 ${index + 1} / ${shots.length} 个镜头`);
+    switcher.append(selectLabel, select, previous, count, next);
+    container.append(switcher);
+  }
 
   const metadata = makeElement("details", "shot-metadata");
   metadata.open = true;
@@ -1739,38 +1942,21 @@ function renderShotsTab(panel) {
   metadata.append(sceneSummary, characterSummary);
   container.append(metadata);
 
-  const start = (page - 1) * perPage;
-  const visibleShots = shots.slice(start, start + perPage);
-  const grid = makeElement("div", "shot-grid");
+  const grid = makeElement("div", "shot-grid combined-shot-grid");
   grid.id = "shot-grid";
-  visibleShots.forEach((shot) => grid.append(renderShotCard(shot)));
-  if (visibleShots.length === 0) {
+  if (active) {
+    grid.append(renderShotCard(active, { combined: true }));
+    grid.append(renderProductionCard(active, { combined: true }));
+  } else {
     grid.append(makeState("暂无镜头", "请先在剧本页保存剧本并点击“生成分镜”。", "empty"));
   }
   container.append(grid);
-
-  const pagination = makeElement("nav", "shots-pagination");
-  pagination.id = "shots-pagination";
-  pagination.setAttribute("aria-label", "镜头分页");
-  const previous = makeButton("上一页", "button", () => navigateShotPage(page - 1));
-  previous.id = "shots-previous";
-  previous.disabled = page <= 1;
-  const next = makeButton("下一页", "button", () => navigateShotPage(page + 1));
-  next.id = "shots-next";
-  next.disabled = page >= totalPages;
-  pagination.append(previous);
-  for (let number = 1; number <= totalPages; number += 1) {
-    const pageButton = makeButton(String(number), "button shot-page-number", () => navigateShotPage(number));
-    pageButton.setAttribute("aria-label", `第 ${number} 页`);
-    if (number === page) pageButton.setAttribute("aria-current", "page");
-    pagination.append(pageButton);
-  }
-  pagination.append(next, makeElement("p", "pagination-status", `第 ${page} / ${totalPages} 页 · 共 ${shots.length} 个镜头`));
-  container.append(pagination);
   panel.replaceChildren(container);
   renderSceneSummary(sceneSummary, record(currentProject.scene_plan));
   renderCharacterSummary(characterSummary, record(currentProject.scene_plan));
   updateShotControls();
+  updateKeyframeControls();
+  updateProductionControls();
 }
 
 function updateShotControls() {
@@ -1881,8 +2067,13 @@ async function saveShot(shotId) {
 async function startPlanShot(shotId) {
   if (!currentProject || !shotById(shotId) || isWorkspaceBusy() || isJobActive()) return;
   const status = document.getElementById("script-status");
-  if (shotIsDirty(shotId) || productionShotIsDirty(shotId) || scriptDirty) {
-    setFormStatus(status, "请先保存剧本、此镜头和制作提示词的修改，再生成提示词。", "error");
+  if (shotIsDirty(shotId) || productionShotIsDirty(shotId) || keyframeShotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本、此镜头、制作提示词和关键帧提示词的修改，再生成提示词。", "error");
+    return;
+  }
+  const keyframeProblem = keyframeWorkflowProblem(shotById(shotId));
+  if (keyframeProblem) {
+    setFormStatus(status, keyframeProblem, "error");
     return;
   }
 
@@ -1951,21 +2142,38 @@ function renderFirstFrameDependencies(shot) {
   }
 
   const effective = asText(plan.effective_continuity, asText(shot.continuity, "hard_cut"));
-  const sourceId = asText(plan.first_frame_source, "");
+  const keyframes = record(shot.keyframes);
+  const keyframeSource = asText(keyframes?.first_source, "");
+  const keyframeReuse = Boolean(
+    sameOriginMediaUrl(keyframes?.first_frame_url)
+    && ["previous", "previous_video", "from_shot"].includes(keyframeSource),
+  );
+  let sourceId = asText(plan.first_frame_source, "");
+  if (!sourceId && keyframeReuse) {
+    if (shot.continuity === "from_shot") {
+      sourceId = asText(shot.from_shot, "");
+    } else if (shot.continuity === "continue_previous") {
+      const shots = Array.isArray(currentProject?.shots) ? currentProject.shots : [];
+      const index = shots.findIndex((entry) => record(entry)?.id === shot.id);
+      sourceId = index > 0 ? asText(record(shots[index - 1])?.id, "") : "";
+    }
+  }
   const sourceAttempt = Number(plan.first_frame_attempt);
   if (shot.continuity_warning) {
     container.append(makeElement("p", "inline-warning first-frame-warning", shot.continuity_warning));
   }
   if (sourceId) {
     const source = shotById(sourceId);
-    const acceptedSource = source && source.status === "accepted"
+    const acceptedSource = keyframeReuse || (source && source.status === "accepted"
       && Number(source.selected_attempt) === sourceAttempt
       && (Array.isArray(source.attempts) ? source.attempts : []).some((attempt) => (
         Number(record(attempt)?.attempt) === sourceAttempt && record(attempt)?.accepted === true
-      ));
-    const dependency = acceptedSource
-      ? `首帧来源：${sourceId} 第 ${sourceAttempt} 次已接受版本。更换上游接受版本会使本镜头过期并需重新规划。`
-      : `首帧依赖已变化：本镜头规划使用 ${sourceId} 第 ${sourceAttempt || "未知"} 次已接受版本，但当前来源不匹配。请重新生成提示词；不要直接生成视频。`;
+      )));
+    const dependency = keyframeReuse
+      ? `首帧来源：复用 ${sourceId} 的可用尾帧；关键帧已记录此首帧。`
+      : (acceptedSource
+        ? `首帧来源：${sourceId} 第 ${sourceAttempt} 次已接受版本。更换上游接受版本会使本镜头过期并需重新规划。`
+        : `首帧依赖已变化：本镜头规划使用 ${sourceId} 第 ${sourceAttempt || "未知"} 次已接受版本，但当前来源不匹配。请重新生成提示词；不要直接生成视频。`);
     container.append(makeElement(
       "p",
       acceptedSource ? "field-hint first-frame-info" : "inline-warning first-frame-warning",
@@ -2124,7 +2332,486 @@ function renderAttemptCard(shot, attempt, productionForm) {
   return card;
 }
 
-function renderProductionCard(shot) {
+function keyframePromptDraftKey(projectId, shotId, frame) {
+  return JSON.stringify([projectId, shotId, frame]);
+}
+
+function keyframeOriginalPrompt(shot, frame) {
+  const keyframes = record(shot?.keyframes);
+  return keyframes ? asText(keyframes[`${frame}_prompt`], "") : "";
+}
+
+function keyframeShotIsDirty(shotId) {
+  const shot = shotById(shotId);
+  if (!shot || !record(shot.keyframes)) return false;
+  return ["first", "last"].some((frame) => {
+    const key = keyframePromptDraftKey(currentProjectId, shotId, frame);
+    return keyframePromptDrafts.has(key)
+      && keyframePromptDrafts.get(key) !== keyframeOriginalPrompt(shot, frame);
+  });
+}
+
+function workflowPauseForShot(shotId) {
+  const pause = record(currentProject?.workflow_pause);
+  return pause && pause.shot_id === shotId ? pause : null;
+}
+
+function keyframeWorkflowProblem(shot) {
+  const pause = workflowPauseForShot(shot.id);
+  if (pause && currentProject.workflow_status === "paused") {
+    return "关键帧流程已暂停，请先编辑/重试对应关键帧。";
+  }
+  const gate = record(shot.workflow_gate);
+  if (gate?.pause) return "关键帧流程已暂停，请先处理暂停原因。";
+  if (record(shot.keyframes) && shot.workflow_status === "needs_keyframes") {
+    return "关键帧尚未完成评审，请先处理关键帧。";
+  }
+  return "";
+}
+
+function renderKeyframePause(shot) {
+  const pause = workflowPauseForShot(shot.id);
+  if (!pause) return null;
+  const section = makeElement("section", "workflow-pause");
+  section.id = `keyframe-pause-${shot.id}`;
+  section.setAttribute("role", "alert");
+  const error = asText(pause.error, "");
+  const missingContinuousSource = shot.continuity !== "hard_cut"
+    && pause.stage === "first_frame"
+    && countValue(pause.attempts) === 0
+    && /last frame/i.test(error);
+  if (missingContinuousSource) {
+    const sourceId = shot.continuity === "from_shot" ? asText(shot.from_shot, "") : "";
+    const sourceLabel = sourceId ? `来源镜头 ${sourceId}` : "来源镜头";
+    const sourcePossessive = sourceId ? `${sourceLabel} 的` : `${sourceLabel}的`;
+    const sourceSubject = sourceId ? `${sourceLabel} ` : sourceLabel;
+    section.append(
+      makeElement("h4", "", "连续镜头仅生成首帧被阻止"),
+      makeElement(
+        "p",
+        "",
+        `连续镜头需要先取得${sourcePossessive}生成尾帧，或${sourceSubject}已接受视频的尾帧。请在${sourceLabel}生成尾帧，或接受${sourcePossessive}视频，再手动重试“仅生成首帧”；系统不会自动生成替代帧。`,
+      ),
+    );
+  } else {
+    section.append(
+      makeElement("h4", "", "关键帧生成或评审已暂停"),
+      makeElement("p", "", `已尝试 ${countValue(pause.attempts)} 次。请编辑并保存对应提示词，再手动重试；不会自动跳过或生成视频。`),
+    );
+  }
+  if (error) section.append(makeElement("p", "inline-warning", error));
+  if (pause.review) section.append(renderWorkflowImageReview(pause.review, "暂停时的图片评审"));
+  return section;
+}
+
+function renderKeyframeFrame(shot, frame, form) {
+  const keyframes = record(shot.keyframes) || {};
+  const label = frame === "first" ? "首帧" : "尾帧";
+  const card = makeElement("article", "workflow-asset-card keyframe-frame-card");
+  card.id = `keyframe-frame-${shot.id}-${frame}`;
+  card.append(makeElement("h4", "", label));
+  const url = sameOriginMediaUrl(keyframes[`${frame}_frame_url`]);
+  if (url) {
+    const image = makeElement("img", "workflow-frame-image");
+    image.id = `keyframe-image-${shot.id}-${frame}`;
+    image.src = url;
+    image.alt = `${shot.id} ${label}`;
+    image.loading = "lazy";
+    card.append(image);
+  } else {
+    card.append(makeElement("p", "field-hint", `尚无可用${label}图片。`));
+  }
+  const source = asText(keyframes[`${frame}_source`], "");
+  if (source) card.append(makeElement("p", "field-hint", `来源：${source}`));
+  const refIds = Array.isArray(keyframes.reference_image_ids)
+    ? keyframes.reference_image_ids.filter((value) => typeof value === "string" && value)
+    : [];
+  if (refIds.length > 0) {
+    const refBox = makeElement("div", "keyframe-references");
+    refBox.id = `keyframe-references-${shot.id}-${frame}`;
+    refBox.append(
+      makeElement("p", "field-hint", `生成${label}时使用的参考图：${refIds.join(", ")}`),
+    );
+    const catalog = workflowReferenceItems();
+    for (const refId of refIds) {
+      const item = catalog.find((entry) => entry.id === refId);
+      let url = sameOriginMediaUrl(item?.url);
+      if (!url && refId.startsWith("shot:")) {
+        url = sameOriginMediaUrl(currentProject.shot_reference_frames?.[refId]);
+      }
+      if (!url && refId.startsWith("shot:")) {
+        const parts = refId.split(":");
+        const sourceId = parts[1];
+        const frame = parts[2] === "last" ? "last" : "first";
+        const source = (currentProject.shots || []).find((entry) => entry.id === sourceId);
+        url = sameOriginMediaUrl(source?.keyframes?.[`${frame}_frame_url`]);
+      }
+      if (!url) continue;
+      const refImage = makeElement("img", "workflow-frame-image keyframe-reference-image");
+      refImage.src = url;
+      refImage.alt = `参考图 ${refId}`;
+      refImage.loading = "lazy";
+      refBox.append(refImage);
+    }
+    card.append(refBox);
+  }
+  const review = renderWorkflowImageReview(keyframes[`${frame}_review`], `${label}评审`);
+  review.id = `keyframe-review-${shot.id}-${frame}`;
+  card.append(review);
+
+  const originalPrompt = keyframeOriginalPrompt(shot, frame);
+  const draftKey = keyframePromptDraftKey(currentProjectId, shot.id, frame);
+  const field = makeElement("div", "field");
+  const promptLabel = makeElement("label", "", `${label}提示词`);
+  const prompt = makeTextArea(4);
+  prompt.id = `keyframe-prompt-${shot.id}-${frame}`;
+  prompt.value = keyframePromptDrafts.has(draftKey)
+    ? keyframePromptDrafts.get(draftKey)
+    : originalPrompt;
+  promptLabel.htmlFor = prompt.id;
+  prompt.addEventListener("input", () => {
+    if (prompt.value === originalPrompt) keyframePromptDrafts.delete(draftKey);
+    else keyframePromptDrafts.set(draftKey, prompt.value);
+    updateKeyframeControls();
+    updateProductionControls();
+  });
+  field.append(promptLabel, prompt);
+  card.append(field);
+  if (frame === "first" && keyframes.first_source && keyframes.first_source !== "generated") {
+    const guidance = keyframes.first_source === "previous_video"
+      ? "此首帧复用自来源镜头已接受视频的尾帧；要更换图片，请处理来源镜头的已接受视频，或先在来源镜头生成尾帧。"
+      : "此首帧复用自来源镜头的生成尾帧；要更换图片，请在来源镜头重试或重新生成尾帧。";
+    card.append(makeElement("p", "field-hint", guidance));
+  }
+  const actions = makeElement("div", "form-actions workflow-asset-actions");
+  const save = makeButton(`保存${label}提示词`, "button button--secondary", () => {
+    void saveKeyframePrompt(shot.id, frame);
+  });
+  save.id = `save-keyframe-${shot.id}-${frame}`;
+  const retry = makeButton(`重试此${label}`, "button button--danger", () => {
+    void retryKeyframe(shot.id, frame);
+  });
+  retry.id = `retry-keyframe-${shot.id}-${frame}`;
+  actions.append(save, retry);
+  card.append(actions);
+  form.frames[frame] = { prompt, save, retry, originalPrompt };
+  return card;
+}
+
+function specifiedFirstFramePreview(shot) {
+  if (!shot) return null;
+  const explicit = sameOriginMediaUrl(shot.reference_first_frame_url);
+  if (explicit) {
+    return { url: explicit, label: "显式指定首帧" };
+  }
+  const plan = record(shot.plan);
+  const planFirst = sameOriginMediaUrl(plan?.first_frame_url);
+  if (planFirst) {
+    return { url: planFirst, label: "首帧规划指定" };
+  }
+  let sourceId = "";
+  if (shot.continuity === "from_shot") {
+    sourceId = asText(shot.from_shot, "");
+  } else if (shot.continuity === "continue_previous") {
+    const shots = Array.isArray(currentProject?.shots) ? currentProject.shots : [];
+    const index = shots.findIndex((entry) => record(entry)?.id === shot.id);
+    sourceId = index > 0 ? asText(record(shots[index - 1])?.id, "") : "";
+  }
+  if (!sourceId) return null;
+  const source = shotById(sourceId);
+  const resolved = sameOriginMediaUrl(
+    currentProject?.shot_reference_frames?.[`shot:${sourceId}:last`],
+  );
+  if (resolved) {
+    return { url: resolved, label: `复用 ${sourceId} 尾帧` };
+  }
+  const selected = sameOriginMediaUrl(source?.selected_last_frame_url);
+  if (selected) {
+    return { url: selected, label: `复用 ${sourceId} 已接受尾帧` };
+  }
+  const generated = sameOriginMediaUrl(source?.keyframes?.last_frame_url);
+  if (generated) {
+    return { url: generated, label: `复用 ${sourceId} 生成尾帧` };
+  }
+  return null;
+}
+
+function renderKeyframeControls(shot) {
+  const keyframes = record(shot.keyframes);
+  const section = makeElement("section", "keyframe-controls");
+  section.id = `keyframe-controls-${shot.id}`;
+  section.setAttribute("aria-labelledby", `keyframe-controls-title-${shot.id}`);
+  const title = makeElement("h4", "", "关键帧（逐镜手动）");
+  title.id = `keyframe-controls-title-${shot.id}`;
+  section.append(
+    title,
+    makeElement("p", "field-hint", "每次点击只处理当前镜头。生成关键帧后仍需分别手动生成提示词和视频；不会自动串联任务。"),
+  );
+  const form = {
+    firstLast: null,
+    firstOnly: null,
+    continue: null,
+    frames: {},
+  };
+  const actions = makeElement("div", "form-actions keyframe-actions");
+  const firstLast = makeButton("生成首帧+尾帧（first_last）", "button button--primary", () => {
+    void startKeyframes(shot.id, "first_last");
+  });
+  firstLast.id = `generate-keyframes-first-last-${shot.id}`;
+  const firstOnly = makeButton("仅生成首帧（first_only）", "button", () => {
+    void startKeyframes(shot.id, "first_only");
+  });
+  firstOnly.id = `generate-keyframes-first-only-${shot.id}`;
+  actions.append(firstLast, firstOnly);
+  section.append(actions);
+  form.firstLast = firstLast;
+  form.firstOnly = firstOnly;
+
+  const pause = renderKeyframePause(shot);
+  if (pause) section.append(pause);
+  const shotGate = record(shot.workflow_gate);
+  const projectGate = record(currentProject.workflow_gate);
+  const gate = shotGate?.stage === "keyframes_reviewed"
+    ? shotGate
+    : (projectGate?.stage === "keyframes_reviewed" && projectGate.shot_id === shot.id ? projectGate : null);
+  if (gate && !pause) {
+    const gateBanner = makeElement("div", `workflow-gate keyframe-gate${gate.pause ? " is-paused" : ""}`);
+    gateBanner.id = `keyframe-gate-${shot.id}`;
+    gateBanner.setAttribute("role", gate.pause ? "alert" : "status");
+    gateBanner.append(
+      makeElement("h4", "", gate.pause ? "关键帧需要编辑或重试" : "关键帧已评审，等待你的决定"),
+      makeElement("p", "field-hint", gate.pause ? "请处理暂停原因后再继续。" : "可修改/重试单帧、重新选择模式，或继续到手动提示词规划。"),
+    );
+    if (gate.reason) gateBanner.append(makeElement("p", "field-hint", gate.reason));
+    section.append(gateBanner);
+  }
+
+  if (!keyframes) {
+    const specified = specifiedFirstFramePreview(shot);
+    if (specified) {
+      const preview = makeElement("div", "keyframe-specified-first");
+      preview.id = `keyframe-specified-first-${shot.id}`;
+      const image = makeElement("img", "workflow-frame-image");
+      image.id = `keyframe-specified-first-image-${shot.id}`;
+      image.src = specified.url;
+      image.alt = `指定首帧 ${shot.id}`;
+      image.loading = "lazy";
+      preview.append(
+        makeElement("h4", "", "指定首帧（直接复用）"),
+        image,
+        makeElement("p", "field-hint", `${specified.label}；生成关键帧时会直接使用此首帧，不会重新生成。`),
+      );
+      section.append(preview);
+    }
+    section.append(makeElement(
+      "p",
+      "empty-summary",
+      "尚未生成关键帧，或关键帧已因参考图/镜头变更失效。只有点击上方按钮才会为此镜头重新生成关键帧；重新生成后才能看到首尾帧提示词。",
+    ));
+  } else {
+    section.append(makeElement(
+      "p",
+      "shot-meta",
+      `当前模式：${asText(keyframes.mode, "first_last")} · 工作流状态：${asText(shot.workflow_status, "needs_keyframes")}`,
+    ));
+    const grid = makeElement("div", "workflow-asset-grid keyframe-grid");
+    grid.append(renderKeyframeFrame(shot, "first", form));
+    if (keyframes.mode === "first_last") grid.append(renderKeyframeFrame(shot, "last", form));
+    section.append(grid);
+  }
+
+  if (gate && !pause && !gate.pause) {
+    const continueButton = makeButton("继续：手动生成提示词", "button button--primary", () => {
+      const planButton = document.getElementById(`production-plan-shot-${shot.id}`);
+      if (planButton) planButton.focus();
+    });
+    continueButton.id = `continue-keyframe-gate-${shot.id}`;
+    section.append(continueButton);
+    form.continue = continueButton;
+  }
+  keyframeForms.set(shot.id, form);
+  return section;
+}
+
+function keyframeModeDependencyProblem(shot, mode) {
+  if (!shot || shot.continuity === "hard_cut") return "";
+  const shots = Array.isArray(currentProject?.shots) ? currentProject.shots : [];
+  const index = shots.findIndex((candidate) => record(candidate)?.id === shot.id);
+  const sourceId = shot.continuity === "from_shot"
+    ? asText(shot.from_shot, "")
+    : (index > 0 ? asText(record(shots[index - 1])?.id, "") : "");
+  const source = sourceId ? shotById(sourceId) : null;
+  if (!source) return `请先确定镜头 ${shot.id} 的连续来源镜头。`;
+  const sourceFrames = record(source.keyframes);
+  const generatedLast = asText(sourceFrames?.last_frame_url, "");
+  const acceptedVideoLast = asText(source.selected_last_frame_url, "");
+  if (!generatedLast && !acceptedVideoLast) {
+    return `请先在来源镜头 ${source.id} 生成尾帧，或接受其视频以取得尾帧。`;
+  }
+  return "";
+}
+
+function updateKeyframeControls() {
+  const blocked = isJobActive() || isWorkspaceBusy();
+  for (const [shotId, form] of keyframeForms) {
+    const shot = shotById(shotId);
+    if (!shot) continue;
+    const keyframes = record(shot.keyframes);
+    const unsaved = shotIsDirty(shotId) || productionShotIsDirty(shotId)
+      || keyframeShotIsDirty(shotId) || scriptDirty;
+    const firstLastProblem = keyframeModeDependencyProblem(shot, "first_last");
+    const firstOnlyProblem = keyframeModeDependencyProblem(shot, "first_only");
+    form.firstLast.disabled = blocked || unsaved || Boolean(firstLastProblem);
+    form.firstOnly.disabled = blocked || unsaved || Boolean(firstOnlyProblem);
+    const modeTitle = unsaved
+      ? "请先保存镜头、制作提示词和关键帧提示词，再生成关键帧。"
+      : "仅为当前镜头启动一次关键帧任务；不会自动规划提示词或生成视频。";
+    form.firstLast.title = firstLastProblem || modeTitle;
+    form.firstOnly.title = firstOnlyProblem || modeTitle;
+    for (const [frame, frameForm] of Object.entries(form.frames)) {
+      const editable = Boolean(keyframes)
+        && (frame === "last" ? keyframes.mode === "first_last" : keyframes.first_source === "generated");
+      const dirty = frameForm.prompt.value !== frameForm.originalPrompt;
+      frameForm.prompt.disabled = blocked || !editable;
+      frameForm.save.disabled = blocked || !editable || !dirty || !frameForm.prompt.value.trim();
+      frameForm.retry.disabled = blocked || !editable || dirty || !frameForm.prompt.value.trim();
+      frameForm.retry.title = !editable
+        ? "复用的首帧不能直接重试；请处理来源镜头。"
+        : (dirty ? "请先保存此关键帧提示词，再重试。" : "仅重试当前关键帧；另一帧保持不变。");
+    }
+    if (form.continue) {
+      form.continue.disabled = blocked || unsaved || shot.workflow_status !== "keyframes_reviewed";
+      form.continue.title = "仅聚焦现有“生成提示词”按钮，不会自动提交任务。";
+    }
+  }
+}
+
+async function startKeyframes(shotId, mode) {
+  const shot = shotById(shotId);
+  if (!currentProject || !shot || !["first_last", "first_only"].includes(mode)
+      || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  if (shotIsDirty(shotId) || productionShotIsDirty(shotId) || keyframeShotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本、镜头、制作提示词和关键帧提示词，再生成关键帧。", "error");
+    return;
+  }
+  const dependencyProblem = keyframeModeDependencyProblem(shot, mode);
+  if (dependencyProblem) {
+    setFormStatus(status, dependencyProblem, "error");
+    return;
+  }
+  const projectId = currentProjectId;
+  workflowAction = `keyframes:${shotId}:${mode}`;
+  setFormStatus(status, `正在提交镜头 ${shotId} 的 ${mode} 关键帧任务…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/keyframes`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+    );
+    if (projectId !== currentProjectId) return;
+    const job = record(record(payload)?.job);
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("关键帧任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(document.getElementById("script-status"), `镜头 ${shotId} 的 ${mode} 关键帧任务已提交；不会自动生成提示词或视频。`, "success");
+    announce("单镜头关键帧任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    workflowAction = "";
+    updateEditorControls();
+  }
+}
+
+async function saveKeyframePrompt(shotId, frame) {
+  const shot = shotById(shotId);
+  if (!currentProject || !shot || !record(shot.keyframes) || !["first", "last"].includes(frame)
+      || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  const key = keyframePromptDraftKey(currentProjectId, shotId, frame);
+  const form = keyframeForms.get(shotId)?.frames[frame];
+  const original = keyframeOriginalPrompt(shot, frame);
+  const prompt = form ? form.prompt.value : (keyframePromptDrafts.get(key) ?? original);
+  if (prompt === original) {
+    setFormStatus(status, "关键帧提示词没有待保存修改。");
+    return;
+  }
+  if (!prompt.trim()) {
+    setFormStatus(status, "关键帧提示词不能为空。", "error");
+    return;
+  }
+  const projectId = currentProjectId;
+  workflowAction = `save-keyframe:${shotId}:${frame}`;
+  setFormStatus(status, `正在保存镜头 ${shotId} 的 ${frame} 关键帧提示词…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/keyframes/${encodeURIComponent(frame)}`,
+      { method: "PATCH", body: JSON.stringify({ prompt }) },
+    );
+    if (projectId !== currentProjectId) return;
+    if (keyframePromptDrafts.get(key) === prompt) keyframePromptDrafts.delete(key);
+    adoptProject(projectFromPayload(payload));
+    renderActivePanel();
+    setFormStatus(document.getElementById("script-status"), `镜头 ${shotId} 的 ${frame} 关键帧提示词已保存；如需新图，请继续点击重试。`, "success");
+    announce("关键帧提示词已保存，尚未重试。");
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    workflowAction = "";
+    updateEditorControls();
+  }
+}
+
+async function retryKeyframe(shotId, frame) {
+  const shot = shotById(shotId);
+  if (!currentProject || !shot || !record(shot.keyframes) || !["first", "last"].includes(frame)
+      || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  const key = keyframePromptDraftKey(currentProjectId, shotId, frame);
+  const form = keyframeForms.get(shotId)?.frames[frame];
+  const original = keyframeOriginalPrompt(shot, frame);
+  const prompt = form ? form.prompt.value : (keyframePromptDrafts.get(key) ?? original);
+  if (prompt !== original || keyframePromptDrafts.has(key)) {
+    setFormStatus(status, "请先保存此关键帧提示词，再重试。", "error");
+    return;
+  }
+  if (frame === "first" && record(shot.keyframes)?.first_source !== "generated") {
+    setFormStatus(status, "复用的首帧不能直接重试，请处理来源镜头。", "error");
+    return;
+  }
+  const projectId = currentProjectId;
+  workflowAction = `retry-keyframe:${shotId}:${frame}`;
+  setFormStatus(status, `正在提交镜头 ${shotId} 的 ${frame} 单帧重试任务…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/keyframes/${encodeURIComponent(frame)}/retry`,
+      { method: "POST" },
+    );
+    if (projectId !== currentProjectId) return;
+    const job = record(record(payload)?.job);
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("关键帧重试任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(document.getElementById("script-status"), `镜头 ${shotId} 的 ${frame} 重试任务已提交；另一帧保持不变，不会自动生成提示词或视频。`, "success");
+    announce("单帧重试任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    workflowAction = "";
+    updateEditorControls();
+  }
+}
+
+function renderProductionCard(shot, options = {}) {
   const draft = getProductionDraft(shot);
   const plan = record(shot.plan);
   const attempts = Array.isArray(shot.attempts)
@@ -2153,7 +2840,9 @@ function renderProductionCard(shot) {
     warning.setAttribute("role", "alert");
     card.append(warning);
   }
+  card.append(renderKeyframeControls(shot));
   card.append(renderFirstFrameDependencies(shot));
+  if (!options.combined) card.append(renderShotReferenceStatus(shot));
 
   const promptField = makeElement("div", "field production-field");
   const promptLabel = makeElement("label", "", "视频提示词（plan.prompt）");
@@ -2211,17 +2900,64 @@ function renderProductionCard(shot) {
     makeElement("p", "field-hint", "保存通过当前 base_revision 提交，旧 attempts 会保留但可能过期。生成视频和重拍只创建新任务；不会自动接受或重拍。"),
   );
 
+  const acceptedAttempt = attempts.find(
+    (attempt) => Number(attempt.attempt) === Number(shot.selected_attempt) && attempt.accepted === true,
+  ) || attempts.find((attempt) => attempt.accepted === true);
+  const latestAttempt = attempts.slice().sort(
+    (left, right) => Number(left.attempt) - Number(right.attempt),
+  ).at(-1);
+  const gate = record(currentProject.workflow_gate);
+  const isVideoAcceptance = Boolean(
+    gate
+    && gate.stage === "video_acceptance"
+    && asText(gate.shot_id, "") === shot.id,
+  );
+  const defaultAttempt = isVideoAcceptance
+    ? latestAttempt
+    : (acceptedAttempt || latestAttempt);
+  let shownAttempt = defaultAttempt;
+  if (attemptSelections.has(shot.id)) {
+    const selectedNumber = Number(attemptSelections.get(shot.id));
+    const selectedAttempt = attempts.find((attempt) => Number(attempt.attempt) === selectedNumber);
+    if (selectedAttempt) {
+      shownAttempt = selectedAttempt;
+    } else {
+      attemptSelections.delete(shot.id);
+    }
+  }
+
   const attemptsHeading = makeElement("div", "attempts-heading");
   attemptsHeading.append(
     makeElement("h4", "", `生成记录（${attempts.length}）`),
-    makeElement("p", "field-hint", "逐版查看视频、联系表、技术检查与 Agent 问题；只有当前版本且技术通过的记录可接受。"),
+    makeElement("p", "field-hint", "默认显示已接受的版本；视频验收时显示最新待验收版本；没有已接受版本时显示最新版本。可手动切换查看旧版本。"),
   );
+  if (attempts.length > 1) {
+    const selectorLabel = makeElement("label", "field-hint", "查看版本");
+    selectorLabel.htmlFor = `attempt-selector-${shot.id}`;
+    const selector = makeElement("select", "text-input attempt-selector");
+    selector.id = `attempt-selector-${shot.id}`;
+    for (const attempt of attempts) {
+      const attemptNumber = Number(attempt.attempt);
+      const label = `版本 ${attemptNumber}`
+        + (Number(shot.selected_attempt) === attemptNumber ? " · 已接受" : "")
+        + (attempt === latestAttempt ? " · 最新" : "");
+      const option = makeElement("option", "", label);
+      option.value = String(attemptNumber);
+      selector.append(option);
+    }
+    if (shownAttempt) selector.value = String(shownAttempt.attempt);
+    selector.addEventListener("change", () => {
+      attemptSelections.set(shot.id, Number(selector.value));
+      renderWorkspaceFromUrl();
+    });
+    attemptsHeading.append(selectorLabel, selector);
+  }
   card.append(attemptsHeading);
   const attemptGrid = makeElement("div", "attempt-grid");
-  if (attempts.length === 0) {
+  if (!shownAttempt) {
     attemptGrid.append(makeElement("p", "empty-summary", "暂无生成记录。保存提示词后，手动点击“生成视频”。"));
   } else {
-    for (const attempt of attempts) attemptGrid.append(renderAttemptCard(shot, attempt, productionForm));
+    attemptGrid.append(renderAttemptCard(shot, shownAttempt, productionForm));
   }
   card.append(attemptGrid);
   return card;
@@ -2229,6 +2965,7 @@ function renderProductionCard(shot) {
 
 function renderProductionTab(panel) {
   productionForms.clear();
+  keyframeForms.clear();
   const container = makeElement("div", "production-stage");
   const heading = makeElement("div", "shots-heading production-heading");
   const headingText = makeElement("div");
@@ -2249,6 +2986,7 @@ function renderProductionTab(panel) {
   }
   container.append(grid);
   panel.replaceChildren(container);
+  updateKeyframeControls();
   updateProductionControls();
 }
 
@@ -2259,20 +2997,26 @@ function updateProductionControls() {
     if (!shot) continue;
     const plan = record(shot.plan);
     const productionDirty = productionShotIsDirty(shotId);
-    const unsavedConflict = productionDirty || shotIsDirty(shotId) || scriptDirty;
+    const keyframeDirty = keyframeShotIsDirty(shotId);
+    const unsavedConflict = productionDirty || shotIsDirty(shotId) || keyframeDirty || scriptDirty;
+    const keyframeProblem = keyframeWorkflowProblem(shot);
     form.prompt.disabled = blocked || !plan;
     form.storyboard.disabled = blocked || !plan;
     form.save.disabled = blocked || !plan || !productionDirty;
-    form.plan.disabled = blocked || unsavedConflict;
-    form.plan.title = unsavedConflict
-      ? "请先保存剧本、镜头设计和制作提示词，再重新规划。"
-      : "启动 plan_shot 任务；不会生成视频。";
-    form.generate.disabled = blocked || !plan || shot.plan_stale || unsavedConflict;
+    form.plan.disabled = blocked || unsavedConflict || Boolean(keyframeProblem);
+    form.plan.title = keyframeProblem || (unsavedConflict
+      ? "请先保存剧本、镜头设计、制作提示词和关键帧提示词，再重新规划。"
+      : "启动 plan_shot 任务；不会生成视频。");
+    const referenceGate = asText(shot.generate_disabled_reason, "");
+    form.generate.disabled = blocked || !plan || shot.plan_stale || unsavedConflict
+      || Boolean(referenceGate) || Boolean(keyframeProblem);
     form.generate.title = !plan
       ? "请先生成提示词。"
-      : (shot.plan_stale
+      : (keyframeProblem || (shot.plan_stale
         ? "提示词已过期，请重新生成提示词。"
-        : (unsavedConflict ? "请先保存未保存的修改。" : "手动启动一次生成任务；不会自动接受或重拍。"));
+        : (unsavedConflict
+          ? "请先保存未保存的修改。"
+          : (referenceGate || "手动启动一次生成任务；不会自动接受或重拍。"))));
     for (const { button, attempt } of form.attemptButtons) {
       const selected = Number(shot.selected_attempt) === Number(attempt.attempt);
       const gateProblem = attemptGateProblem(shot, attempt);
@@ -2351,8 +3095,18 @@ async function startGenerate(shotId) {
     setFormStatus(status, `镜头 ${shotId} 的提示词已过期，请重新生成提示词。`, "error");
     return;
   }
-  if (productionShotIsDirty(shotId) || shotIsDirty(shotId) || scriptDirty) {
-    setFormStatus(status, "请先保存剧本、镜头设计和制作提示词，再生成视频。", "error");
+  const keyframeProblem = keyframeWorkflowProblem(shot);
+  if (keyframeProblem) {
+    setFormStatus(status, keyframeProblem, "error");
+    return;
+  }
+  const referenceGate = asText(shot.generate_disabled_reason, "");
+  if (referenceGate) {
+    setFormStatus(status, `镜头 ${shotId} 不能生成：${referenceGate}`, "error");
+    return;
+  }
+  if (productionShotIsDirty(shotId) || shotIsDirty(shotId) || keyframeShotIsDirty(shotId) || scriptDirty) {
+    setFormStatus(status, "请先保存剧本、镜头设计、制作提示词和关键帧提示词，再生成视频。", "error");
     return;
   }
 
@@ -2801,6 +3555,474 @@ function renderMasterTab(panel) {
   updateMasterControls();
 }
 
+function workflowReferenceItems() {
+  const assets = Array.isArray(currentProject?.reference_assets)
+    ? currentProject.reference_assets.filter((asset) => record(asset)?.id)
+    : [];
+  const remaining = new Map(assets.map((asset) => [asset.id, asset]));
+  const items = [];
+  const add = (id, kind, owner, planned) => {
+    const asset = remaining.get(id);
+    items.push({
+      id,
+      kind,
+      owner,
+      prompt: asset && typeof asset.prompt === "string"
+        ? asset.prompt
+        : asText(planned?.prompt, ""),
+      url: asset?.url || null,
+      review: asset?.review || null,
+      references: asset?.references || planned?.reference_ids || [],
+    });
+    remaining.delete(id);
+  };
+  const plan = record(currentProject?.reference_plan);
+  const characters = plan && Array.isArray(plan.characters) ? plan.characters : [];
+  for (const value of characters) {
+    const character = record(value);
+    if (!character) continue;
+    const views = Array.isArray(character.views) ? character.views : [];
+    for (const viewValue of views) {
+      const view = record(viewValue);
+      if (!view || !asText(view.id, "")) continue;
+      add(`character:${character.character_id}:${view.id}`, "character", asText(character.character_id, ""), view);
+    }
+  }
+  const scenes = plan && Array.isArray(plan.scenes) ? plan.scenes : [];
+  for (const value of scenes) {
+    const scene = record(value);
+    if (!scene) continue;
+    const images = Array.isArray(scene.images) ? scene.images : [];
+    for (const imageValue of images) {
+      const image = record(imageValue);
+      if (!image || !asText(image.id, "")) continue;
+      add(`scene:${scene.scene_index}:${image.id}`, "scene", String(scene.scene_index), image);
+    }
+  }
+  for (const asset of remaining.values()) {
+    items.push({
+      id: asset.id,
+      kind: asText(asset.kind, "reference"),
+      owner: asText(asset.owner, ""),
+      prompt: asText(asset.prompt, ""),
+      url: asset.url || null,
+      review: asset.review || null,
+      references: asset.references || [],
+    });
+  }
+  return items;
+}
+
+function renderWorkflowImageReview(value, title) {
+  const review = record(value);
+  const section = makeElement("section", "workflow-review");
+  section.append(makeElement("h5", "", title));
+  if (!review) {
+    section.append(makeElement("p", "field-hint", "暂无图片评审。"));
+    return section;
+  }
+  section.append(makeElement(
+    "p",
+    "review-score",
+    `评审结论：${review.accepted === true ? "接受" : "未接受"} · 评分：${asText(review.score, "未知")}`,
+  ));
+  const issues = Array.isArray(review.issues) ? review.issues : [];
+  if (issues.length > 0) {
+    const list = makeElement("ul", "review-issues");
+    for (const issue of issues) list.append(makeElement("li", "", asText(issue, "")));
+    section.append(list);
+  }
+  if (review.feedback) {
+    section.append(makeElement("p", "prompt-feedback", `评审反馈：${review.feedback}`));
+  }
+  return section;
+}
+
+function workflowReferenceDraftKey(projectId, assetId) {
+  return JSON.stringify([projectId, assetId]);
+}
+
+function renderWorkflowReferenceStart() {
+  const items = workflowReferenceItems();
+  if (items.length > 0) return null;
+  const section = makeElement("section", "workflow-gate reference-workflow-start");
+  section.id = "workflow-reference-start";
+  section.setAttribute("aria-labelledby", "workflow-reference-start-title");
+  const title = makeElement("h3", "", "还没有生成参考图");
+  title.id = "workflow-reference-start-title";
+  section.append(
+    title,
+    makeElement(
+      "p",
+      "panel-description",
+      "点击后由 Agent 规划人物各视图和场景参考图，Seedream 生成并交给 LLM 审核；完成后停在参考图 Gate，不会自动生成关键帧，也不会自动开始视频生成。",
+    ),
+  );
+  const start = makeButton("生成人物与场景参考图", "button button--primary", () => {
+    void startWorkflowReferences();
+  });
+  start.id = "generate-workflow-references";
+  start.disabled = isWorkspaceBusy() || isJobActive();
+  section.append(start);
+  return section;
+}
+
+async function startWorkflowReferences() {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  const projectId = currentProjectId;
+  setFormStatus(status, "正在提交参考图规划与生成任务…");
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/workflow/references`,
+      { method: "POST" },
+    );
+    if (projectId !== currentProjectId) return;
+    const job = record(record(payload)?.job);
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("参考图任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(
+      document.getElementById("script-status"),
+      "参考图规划与生成任务已提交；完成后会停在参考图 Gate，不会自动生成关键帧或视频。",
+      "success",
+    );
+    announce("参考图任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    updateEditorControls();
+  }
+}
+
+function renderWorkflowReferenceGate() {
+  const gate = record(currentProject.workflow_gate);
+  const hasGate = Boolean(gate && gate.stage === "references_reviewed");
+  const paused = hasGate && (gate.pause === true || currentProject.workflow_status === "paused");
+  const items = workflowReferenceItems();
+  if (!hasGate && items.length === 0) return null;
+  const pause = record(currentProject.workflow_pause);
+  const section = makeElement("section", `workflow-gate reference-workflow-gate${paused ? " is-paused" : ""}`);
+  section.id = hasGate ? "workflow-reference-gate" : "workflow-reference-assets";
+  section.setAttribute("aria-labelledby", `${section.id}-title`);
+  const title = makeElement(
+    "h3",
+    "",
+    hasGate
+      ? (paused ? "参考图需要编辑或重试" : "参考图已评审，等待你的决定")
+      : "Agent 规划与生成的参考图",
+  );
+  title.id = `${section.id}-title`;
+  section.append(
+    title,
+    makeElement(
+      "p",
+      "panel-description",
+      hasGate
+        ? (paused
+          ? "图片评审未达到要求。可编辑并保存单张提示词，再单独重试；不会自动跳过或启动后续阶段。"
+          : "可逐张检查、编辑提示词或重试。继续只前往镜头选择，不会自动生成关键帧或视频。")
+        : "这些人物和场景参考图由 Agent 规划、Seedream 生成并由 LLM 审核；可编辑提示词或重试单张图片。",
+    ),
+  );
+  if (hasGate && gate.reason) section.append(makeElement("p", "field-hint", gate.reason));
+
+  const groups = [
+    { key: "character", title: "人物参考图", items: items.filter((item) => item.kind === "character") },
+    { key: "scene", title: "场景参考图", items: items.filter((item) => item.kind === "scene") },
+    { key: "other", title: "其他参考图", items: items.filter((item) => item.kind !== "character" && item.kind !== "scene") },
+  ].filter((group) => group.items.length > 0);
+  for (const group of groups) {
+    const groupSection = makeElement("section", "workflow-reference-group");
+    groupSection.id = `workflow-reference-${group.key}-group`;
+    groupSection.append(makeElement("h4", "", group.title));
+    const grid = makeElement("div", "workflow-asset-grid");
+    for (const item of group.items) {
+      const card = makeElement("article", "workflow-asset-card");
+    card.id = `workflow-reference-${item.id}`;
+    card.append(makeElement("h4", "", `${item.kind === "character" ? "角色" : "场景"} · ${item.owner} · ${item.id}`));
+    if (Array.isArray(item.references) && item.references.length > 0) {
+      card.append(
+        makeElement("p", "field-hint", `生成此图使用的参考图：${item.references.join(", ")}`),
+      );
+    }
+    const url = sameOriginMediaUrl(item.url);
+    if (url) {
+      const image = makeElement("img", "workflow-frame-image");
+      image.id = `workflow-reference-image-${item.id}`;
+      image.src = url;
+      image.alt = `参考图 ${item.id}`;
+      image.loading = "lazy";
+      card.append(image);
+    } else {
+      card.append(makeElement("p", "field-hint", "尚无已接受的参考图；可编辑计划提示词并重试。"));
+    }
+    const ownsPause = pause && (pause.image_id === item.id || pause.owner === item.id);
+    const review = item.review || (ownsPause ? pause.review : null);
+    card.append(renderWorkflowImageReview(review, "参考图评审"));
+    if (ownsPause && pause.error) {
+      card.append(makeElement("p", "inline-warning", `${asText(pause.error, "参考图生成暂停")}（已尝试 ${countValue(pause.attempts)} 次）`));
+    }
+
+    const originalPrompt = item.prompt;
+    const draftKey = workflowReferenceDraftKey(currentProjectId, item.id);
+    const field = makeElement("div", "field");
+    const label = makeElement("label", "", "参考图提示词");
+    const prompt = makeTextArea(4);
+    prompt.id = `workflow-reference-prompt-${item.id}`;
+    prompt.value = workflowReferenceDrafts.has(draftKey)
+      ? workflowReferenceDrafts.get(draftKey)
+      : originalPrompt;
+    label.htmlFor = prompt.id;
+    prompt.addEventListener("input", () => {
+      if (prompt.value === originalPrompt) workflowReferenceDrafts.delete(draftKey);
+      else workflowReferenceDrafts.set(draftKey, prompt.value);
+      updateWorkflowReferenceControls();
+    });
+    field.append(label, prompt);
+    card.append(field);
+    const actions = makeElement("div", "form-actions workflow-asset-actions");
+    const save = makeButton("保存提示词", "button button--secondary", () => {
+      void saveWorkflowReferencePrompt(item.id);
+    });
+    save.id = `save-workflow-reference-${item.id}`;
+    const retry = makeButton("重试此参考图", "button button--danger", () => {
+      void retryWorkflowReference(item.id);
+    });
+    retry.id = `retry-workflow-reference-${item.id}`;
+    actions.append(save, retry);
+    let remove = null;
+    if (item.url) {
+      remove = makeButton("删除参考图", "button button--danger", () => {
+        void deleteWorkflowReference(item.id);
+      });
+      remove.id = `delete-workflow-reference-${item.id}`;
+      actions.append(remove);
+    }
+    card.append(actions);
+      workflowReferenceForms.set(item.id, { prompt, save, retry, remove, originalPrompt });
+      grid.append(card);
+    }
+    groupSection.append(grid);
+    section.append(groupSection);
+  }
+  if (groups.length === 0) {
+    section.append(makeElement("p", "empty-summary", "当前没有可显示的参考图计划或资源。"));
+  }
+  if (!hasGate && items.some((item) => !item.url)) {
+    const continueRemaining = makeButton("生成剩余参考图", "button button--primary", () => {
+      void startWorkflowReferences();
+    });
+    continueRemaining.id = "continue-workflow-references";
+    section.append(
+      continueRemaining,
+      makeElement(
+        "p",
+        "field-hint",
+        "只会补生成还缺少图片的条目，已经接受或导入的图片会跳过；不会自动生成关键帧或视频。",
+      ),
+    );
+  }
+  if (hasGate && !paused) {
+    const continueButton = makeButton("继续：前往镜头制作", "button button--primary", () => {
+      navigateStudioTab("shots");
+    });
+    continueButton.id = "continue-reference-gate";
+    section.append(continueButton);
+  }
+  return section;
+}
+
+function updateWorkflowReferenceControls() {
+  const blocked = isJobActive() || isWorkspaceBusy();
+  for (const formMap of [workflowReferenceForms, sceneReferenceForms]) {
+    for (const [assetId, form] of formMap) {
+      const dirty = form.prompt.value !== form.originalPrompt;
+      form.prompt.disabled = blocked;
+      form.save.disabled = blocked || !dirty || !form.prompt.value.trim();
+      form.retry.disabled = blocked || dirty || !form.prompt.value.trim();
+      form.retry.title = dirty
+        ? "请先保存提示词，再重试此参考图。"
+        : "仅重试当前参考图；不会启动关键帧或视频。";
+      if (form.remove) form.remove.disabled = blocked;
+      form.save.title = dirty ? "保存当前参考图提示词；保存后仍需手动点击重试。" : "提示词没有修改。";
+      if (!assetId) form.retry.disabled = true;
+    }
+  }
+  const continueButton = document.getElementById("continue-reference-gate");
+  if (continueButton) continueButton.disabled = blocked;
+  const continueRemaining = document.getElementById("continue-workflow-references");
+  if (continueRemaining) continueRemaining.disabled = blocked;
+}
+
+async function deleteWorkflowReference(assetId) {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const status = document.getElementById("script-status");
+  const projectId = currentProjectId;
+  const confirmed = window.confirm(
+    `确认删除参考图 ${assetId}？\n\n这会从参考计划、当前镜头的关键帧参考列表和旧版参考槽位中移除它；已生成的关键帧和视频图片文件不会被删除。`,
+  );
+  if (!confirmed) return;
+  setFormStatus(status, `正在删除参考图 ${assetId}…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/workflow/references/${encodeURIComponent(assetId)}`,
+      { method: "DELETE" },
+    );
+    if (projectId !== currentProjectId) return;
+    adoptProject(projectFromPayload(payload));
+    renderWorkspaceFromUrl();
+    renderChatProposal();
+    setFormStatus(status, `参考图 ${assetId} 已删除。`, "success");
+    announce(`参考图 ${assetId} 已删除。`);
+  } catch (error) {
+    showProjectError(error, status);
+  } finally {
+    updateEditorControls();
+  }
+}
+
+async function saveWorkflowReferencePrompt(assetId, formMap = workflowReferenceForms) {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const item = workflowReferenceItems().find((entry) => entry.id === assetId);
+  if (!item) return;
+  const status = document.getElementById("script-status");
+  const key = workflowReferenceDraftKey(currentProjectId, assetId);
+  const form = formMap.get(assetId);
+  const prompt = form ? form.prompt.value : (workflowReferenceDrafts.get(key) ?? item.prompt);
+  if (prompt === item.prompt) {
+    setFormStatus(status, "参考图提示词没有待保存修改。");
+    return;
+  }
+  if (!prompt.trim()) {
+    setFormStatus(status, "参考图提示词不能为空。", "error");
+    return;
+  }
+  const projectId = currentProjectId;
+  workflowAction = `save-reference:${assetId}`;
+  setFormStatus(status, `正在保存参考图 ${assetId} 的提示词…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/workflow/references/${encodeURIComponent(assetId)}`,
+      { method: "PATCH", body: JSON.stringify({ prompt }) },
+    );
+    if (projectId !== currentProjectId) return;
+    if (workflowReferenceDrafts.get(key) === prompt) workflowReferenceDrafts.delete(key);
+    adoptProject(projectFromPayload(payload));
+    renderActivePanel();
+    setFormStatus(document.getElementById("script-status"), `参考图 ${assetId} 的提示词已保存；如需新图，请继续点击“重试此参考图”。`, "success");
+    announce("参考图提示词已保存，尚未重试。");
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    workflowAction = "";
+    updateEditorControls();
+  }
+}
+
+async function retryWorkflowReference(assetId, formMap = workflowReferenceForms) {
+  if (!currentProject || isWorkspaceBusy() || isJobActive()) return;
+  const item = workflowReferenceItems().find((entry) => entry.id === assetId);
+  if (!item) return;
+  const status = document.getElementById("script-status");
+  const key = workflowReferenceDraftKey(currentProjectId, assetId);
+  const form = formMap.get(assetId);
+  const prompt = form ? form.prompt.value : (workflowReferenceDrafts.get(key) ?? item.prompt);
+  if (prompt !== item.prompt || workflowReferenceDrafts.has(key)) {
+    setFormStatus(status, "请先保存此参考图的提示词，再重试。", "error");
+    return;
+  }
+  const projectId = currentProjectId;
+  workflowAction = `retry-reference:${assetId}`;
+  setFormStatus(status, `正在提交参考图 ${assetId} 的单图重试任务…`);
+  updateEditorControls();
+  try {
+    const payload = await apiRequest(
+      `/api/projects/${encodeURIComponent(projectId)}/workflow/references/${encodeURIComponent(assetId)}/retry`,
+      { method: "POST" },
+    );
+    if (projectId !== currentProjectId) return;
+    const job = record(record(payload)?.job);
+    if (!job || typeof job.id !== "string" || !job.id) {
+      throw new Error("参考图重试任务接口返回格式不正确。");
+    }
+    currentProject.active_job = job;
+    updateWorkspaceHeader();
+    setFormStatus(document.getElementById("script-status"), `参考图 ${assetId} 的重试任务已提交；其他参考图保持不变，不会自动启动关键帧或视频。`, "success");
+    announce("单张参考图重试任务已提交。每 2 秒刷新一次状态。");
+    startJobPolling();
+  } catch (error) {
+    showProjectError(error, document.getElementById("script-status"));
+  } finally {
+    workflowAction = "";
+    updateEditorControls();
+  }
+}
+
+function renderSceneWorkflowAssets(sceneIndex) {
+  const items = workflowReferenceItems().filter(
+    (item) => item.kind === "scene" && item.owner === String(sceneIndex),
+  );
+  if (items.length === 0) return null;
+  const wrap = makeElement("div", "scene-workflow-assets");
+  for (const item of items) {
+    const card = makeElement("article", "workflow-asset-card scene-workflow-asset");
+    card.id = `scene-reference-${item.id}`;
+    card.append(
+      makeElement("strong", "", `场景参考图 · ${item.id}`),
+    );
+    const url = sameOriginMediaUrl(item.url);
+    if (url) {
+      const image = makeElement("img", "workflow-frame-image");
+      image.id = `scene-reference-image-${item.id}`;
+      image.src = url;
+      image.alt = `场景参考图 ${item.id}`;
+      image.loading = "lazy";
+      card.append(image);
+    } else {
+      card.append(makeElement("p", "field-hint", "尚未生成，可在上方或此处单独重新生成。"));
+    }
+    card.append(renderWorkflowImageReview(item.review, "场景图评审"));
+    const originalPrompt = item.prompt;
+    const draftKey = workflowReferenceDraftKey(currentProjectId, item.id);
+    const label = makeElement("label", "", "场景图提示词");
+    const prompt = makeTextArea(4);
+    prompt.id = `scene-reference-prompt-${item.id}`;
+    prompt.value = workflowReferenceDrafts.has(draftKey)
+      ? workflowReferenceDrafts.get(draftKey)
+      : originalPrompt;
+    label.htmlFor = prompt.id;
+    prompt.addEventListener("input", () => {
+      if (prompt.value === originalPrompt) workflowReferenceDrafts.delete(draftKey);
+      else workflowReferenceDrafts.set(draftKey, prompt.value);
+      updateWorkflowReferenceControls();
+    });
+    const field = makeElement("div", "field");
+    field.append(label, prompt);
+    const actions = makeElement("div", "form-actions workflow-asset-actions");
+    const save = makeButton("保存场景提示词", "button button--secondary", () => {
+      void saveWorkflowReferencePrompt(item.id, sceneReferenceForms);
+    });
+    save.id = `save-scene-reference-${item.id}`;
+    const retry = makeButton("重新生成此场景图", "button button--danger", () => {
+      void retryWorkflowReference(item.id, sceneReferenceForms);
+    });
+    retry.id = `retry-scene-reference-${item.id}`;
+    actions.append(save, retry);
+    field.append(actions);
+    card.append(field);
+    sceneReferenceForms.set(item.id, { prompt, save, retry, originalPrompt });
+    wrap.append(card);
+  }
+  return wrap;
+}
+
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -2811,15 +4033,32 @@ function readFileAsDataUrl(file) {
 }
 
 function renderCastTab(panel) {
+  workflowReferenceForms.clear();
+  sceneReferenceForms.clear();
   const container = makeElement("div", "master-stage");
   container.append(
     makeElement("h3", "", "演员、服装与场景参考图"),
     makeElement(
       "p",
       "panel-description",
-      "上传角色固定演员图、服装参考图和场景环境图（PNG/JPEG，最大 8 MiB），并可指定为独立镜头的首帧。",
+      "为每个角色维护 front / side / back / closeup 参考图，可编辑提示词、手动生成或导入（PNG/JPEG，最大 8 MiB）；也可管理服装、场景图和显式首帧。",
     ),
   );
+  const workflowGate = renderWorkflowReferenceGate();
+  const workflowStart = workflowGate ? null : renderWorkflowReferenceStart();
+  if (workflowGate) container.append(workflowGate);
+  if (workflowStart) container.append(workflowStart);
+  const hasWorkflowReferences = Boolean(record(currentProject.reference_plan))
+    || workflowReferenceItems().length > 0;
+  if (hasWorkflowReferences) {
+    container.append(
+      makeElement(
+        "p",
+        "field-hint",
+        "人物和场景参考图现在由 Agent 参考图计划统一管理：每个提示词对应一张图片；已存在或已导入的图片会被复用，自动生成会跳过已有图片，不会重复生成。",
+      ),
+    );
+  }
   const status = makeElement("p", "form-status");
   container.append(status);
 
@@ -2858,6 +4097,102 @@ function renderCastTab(panel) {
     }
   };
 
+  const referenceViewUrl = (projectId, actor, viewId) => (
+    `/api/projects/${encodeURIComponent(projectId)}/references/actors/${encodeURIComponent(actor)}/views/${encodeURIComponent(viewId)}`
+  );
+
+  const saveReferencePrompt = async (actor, viewId, prompt) => {
+    if (isWorkspaceBusy() || isJobActive()) return;
+    const projectId = currentProjectId;
+    setFormStatus(status, `正在保存 ${actor} / ${viewId} 的提示词…`);
+    try {
+      const payload = await apiRequest(referenceViewUrl(projectId, actor, viewId), {
+        method: "PATCH",
+        body: JSON.stringify({ prompt }),
+      });
+      if (projectId !== currentProjectId) return;
+      const draftKey = referencePromptDraftKey(projectId, actor, viewId);
+      if (referencePromptDrafts.get(draftKey) === prompt) {
+        referencePromptDrafts.delete(draftKey);
+      }
+      adoptProject(projectFromPayload(payload));
+      renderActivePanel();
+      announce(`${actor} 的 ${viewId} 提示词已保存。`);
+    } catch (error) {
+      if (projectId !== currentProjectId) return;
+      setFormStatus(status, `提示词保存失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
+    }
+  };
+
+  const generateReferenceViews = async (actor, views = null) => {
+    if (isWorkspaceBusy() || isJobActive()) return;
+    const projectId = currentProjectId;
+    setFormStatus(status, `正在提交 ${actor} 的人物参考图生成任务…`);
+    try {
+      const options = { method: "POST" };
+      if (views !== null) options.body = JSON.stringify({ views });
+      const payload = await apiRequest(
+        `/api/projects/${encodeURIComponent(projectId)}/references/actors/${encodeURIComponent(actor)}/generate`,
+        options,
+      );
+      if (projectId !== currentProjectId) return;
+      const job = record(record(payload)?.job);
+      if (!job || typeof job.id !== "string" || !job.id || job.kind !== "references") {
+        throw new Error("人物参考图任务接口返回格式不正确。");
+      }
+      currentProject.active_job = job;
+      updateWorkspaceHeader();
+      setFormStatus(
+        status,
+        `${actor} 的人物参考图任务 ${job.id} 已提交；不会自动重试失败视图。`,
+        "success",
+      );
+      announce("人物参考图生成任务已提交。每 2 秒刷新一次状态。");
+      startJobPolling();
+    } catch (error) {
+      if (projectId !== currentProjectId) return;
+      setFormStatus(status, `参考图生成失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
+    }
+  };
+
+  const importReferenceView = async (actor, viewId, file) => {
+    if (isWorkspaceBusy() || isJobActive()) return;
+    const projectId = currentProjectId;
+    setFormStatus(status, `正在导入 ${actor} / ${viewId} 的参考图…`);
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      if (projectId !== currentProjectId) return;
+      const payload = await apiRequest(`${referenceViewUrl(projectId, actor, viewId)}/import`, {
+        method: "POST",
+        body: JSON.stringify({ data_url: dataUrl }),
+      });
+      if (projectId !== currentProjectId) return;
+      adoptProject(projectFromPayload(payload));
+      renderActivePanel();
+      announce(`${actor} 的 ${viewId} 参考图已导入；相关旧版本需重新检查。`);
+    } catch (error) {
+      if (projectId !== currentProjectId) return;
+      setFormStatus(status, `导入失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
+    }
+  };
+
+  const removeReferenceView = async (actor, viewId) => {
+    if (isWorkspaceBusy() || isJobActive()) return;
+    const projectId = currentProjectId;
+    if (!window.confirm(`确认删除 ${actor} 的 ${viewId} 参考图？依赖当前参考图的旧版本将不能接受。`)) return;
+    setFormStatus(status, `正在删除 ${actor} / ${viewId} 的参考图…`);
+    try {
+      const payload = await apiRequest(referenceViewUrl(projectId, actor, viewId), { method: "DELETE" });
+      if (projectId !== currentProjectId) return;
+      adoptProject(projectFromPayload(payload));
+      renderActivePanel();
+      announce(`${actor} 的 ${viewId} 参考图已删除；相关旧版本不能接受。`);
+    } catch (error) {
+      if (projectId !== currentProjectId) return;
+      setFormStatus(status, `删除失败：${error instanceof Error ? error.message : "未知错误"}`, "error");
+    }
+  };
+
   const makeRefSlot = (title, kind, target, url) => {
     const slot = makeElement("div", "unified-ref-slot");
     slot.append(makeElement("span", "field-hint", title));
@@ -2887,6 +4222,89 @@ function renderCastTab(panel) {
     return slot;
   };
 
+  const makeActorReferenceView = (actor, viewId, value, url) => {
+    const view = record(value) || { id: viewId, label: viewId, prompt: "" };
+    const label = asText(view.label, viewId);
+    const blocked = isWorkspaceBusy() || isJobActive();
+    const slot = makeElement("div", "unified-ref-slot actor-reference-view");
+    slot.id = `reference-view-${actor}-${viewId}`;
+    const heading = makeElement("div", "shot-card-heading");
+    heading.append(makeElement("strong", "", `${label} (${viewId})`));
+    const badges = makeElement("div", "shot-badges");
+    if (view.source) {
+      badges.append(makeElement("span", "status-badge", view.source === "generated" ? "已生成" : "已导入"));
+    }
+    if (view.stale) badges.append(makeElement("span", "status-badge is-warning", "已过期"));
+    heading.append(badges);
+    slot.append(heading);
+
+    const safeUrl = sameOriginMediaUrl(url);
+    if (safeUrl) {
+      const image = makeElement("img", "unified-ref-thumb");
+      image.src = safeUrl;
+      image.alt = `${actor} ${label}`;
+      image.loading = "lazy";
+      slot.append(image);
+    } else {
+      slot.append(makeElement("p", "field-hint", "尚未生成或导入图片。"));
+    }
+    if (view.error) slot.append(makeElement("p", "inline-warning", `上次生成错误：${view.error}`));
+
+    const promptField = makeElement("div", "field");
+    const promptLabel = makeElement("label", "", `${label}生成提示词`);
+    const prompt = makeTextArea(4);
+    prompt.id = `reference-prompt-${actor}-${viewId}`;
+    prompt.name = `reference_prompt_${viewId}`;
+    const promptDraftKey = referencePromptDraftKey(currentProjectId, actor, viewId);
+    const originalPrompt = typeof view.prompt === "string" ? view.prompt : "";
+    prompt.value = referencePromptDrafts.has(promptDraftKey)
+      ? referencePromptDrafts.get(promptDraftKey)
+      : originalPrompt;
+    prompt.addEventListener("input", () => {
+      if (prompt.value === originalPrompt) referencePromptDrafts.delete(promptDraftKey);
+      else referencePromptDrafts.set(promptDraftKey, prompt.value);
+    });
+    prompt.disabled = blocked;
+    promptLabel.htmlFor = prompt.id;
+    promptField.append(promptLabel, prompt);
+    slot.append(promptField);
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = "image/png,image/jpeg";
+    fileInput.hidden = true;
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files[0]) {
+        void importReferenceView(actor, viewId, fileInput.files[0]);
+      }
+    });
+    const savePrompt = makeButton("保存提示词", "button button--secondary", () => {
+      if (prompt.value === originalPrompt) {
+        setFormStatus(status, `${actor} / ${viewId} 的提示词没有修改。`);
+        return;
+      }
+      void saveReferencePrompt(actor, viewId, prompt.value);
+    });
+    const generate = makeButton(view.image ? "重新生成" : "生成视图", "button button--secondary", () => {
+      void generateReferenceViews(actor, [viewId]);
+    });
+    const importButton = makeButton("导入视图", "button button--secondary", () => fileInput.click());
+    savePrompt.disabled = blocked;
+    generate.disabled = blocked;
+    importButton.disabled = blocked;
+    const row = makeElement("div", "form-actions");
+    row.append(savePrompt, generate, fileInput, importButton);
+    if (view.image) {
+      const remove = makeButton("删除视图", "button button--secondary", () => {
+        void removeReferenceView(actor, viewId);
+      });
+      remove.disabled = blocked;
+      row.append(remove);
+    }
+    slot.append(row);
+    return slot;
+  };
+
   const charSec = makeElement("section", "master-summary unified-section");
   charSec.append(makeElement("h3", "", "角色参考"));
   if (characters.length === 0) {
@@ -2894,21 +4312,43 @@ function renderCastTab(panel) {
   } else {
     const grid = makeElement("div", "unified-grid");
     for (const ch of characters) {
-      const card = makeElement("div", "unified-card");
+      const card = makeElement("div", "unified-card actor-reference-card");
       card.append(
         makeElement("strong", "", `${asText(ch.name, ch.id)} (${ch.id})`),
         makeElement("p", "field-hint", asText(ch.description, "")),
-        makeRefSlot("固定演员图", "actor", ch.id, refUrls.actors?.[ch.id]),
-        makeRefSlot("服装参考图", "costume", ch.id, refUrls.costumes?.[ch.id]),
       );
+      const generateAll = makeButton("生成人物参考图", "button button--primary", () => {
+        void generateReferenceViews(ch.id);
+      });
+      generateAll.disabled = isWorkspaceBusy() || isJobActive();
+      generateAll.title = "仅为缺少图片的视图排队；已有图片请在对应视图中明确重新生成。修改提示词后请先保存。";
+      card.append(generateAll);
+
+      const galleries = record(refs.actor_views) || {};
+      const rawViews = Array.isArray(galleries[ch.id]) ? galleries[ch.id] : [];
+      const byId = new Map(rawViews.map((view) => [record(view)?.id, view]));
+      const urlGroups = record(refUrls.actor_views) || {};
+      const viewUrls = record(urlGroups[ch.id]) || {};
+      const viewIds = ["front", "side", "back", "closeup"];
+      for (const viewId of viewIds) {
+        card.append(makeActorReferenceView(ch.id, viewId, byId.get(viewId), viewUrls[viewId]));
+      }
+      card.append(makeRefSlot("服装参考图", "costume", ch.id, refUrls.costumes?.[ch.id]));
       grid.append(card);
     }
     charSec.append(grid);
   }
-  container.append(charSec);
+  if (!hasWorkflowReferences) container.append(charSec);
 
   const sceneSec = makeElement("section", "master-summary unified-section");
-  sceneSec.append(makeElement("h3", "", "场景环境参考"));
+  sceneSec.append(
+    makeElement("h3", "", "场景环境参考"),
+    makeElement(
+      "p",
+      "field-hint",
+      "Agent 计划并生成的多张场景参考图显示在上方“Agent 规划与生成的参考图”区域；还没有生成时，请先点击上方“生成人物与场景参考图”。此处保留单张场景环境图的手动上传/替换。",
+    ),
+  );
   if (scenes.length === 0) {
     sceneSec.append(makeElement("p", "field-hint", "暂无场景。请先在“剧本”页生成分镜。"));
   } else {
@@ -2920,17 +4360,41 @@ function renderCastTab(panel) {
         makeElement("strong", "", `场景 ${idx + 1} · ${asText(sc.location || sc.title, "未命名场景")}`),
         makeRefSlot("场景环境图", "scene", key, refUrls.scenes?.[key]),
       );
+      const generatedScenes = renderSceneWorkflowAssets(idx);
+      if (generatedScenes) card.append(generatedScenes);
       grid.append(card);
     });
     sceneSec.append(grid);
   }
-  container.append(sceneSec);
+  if (!hasWorkflowReferences) container.append(sceneSec);
 
-  const allRefs = [
-    ...Object.entries(refs.actors || {}).map(([k, v]) => [`演员: ${k}`, v]),
-    ...Object.entries(refs.costumes || {}).map(([k, v]) => [`服装: ${k}`, v]),
-    ...Object.entries(refs.scenes || {}).map(([k, v]) => [`场景 ${Number(k) + 1}`, v]),
-  ];
+  const staleReferencePaths = new Set();
+  for (const views of Object.values(refs.actor_views || {})) {
+    if (!Array.isArray(views)) continue;
+    for (const view of views) {
+      const current = record(view);
+      if (current?.stale && typeof current.image === "string" && current.image) {
+        staleReferencePaths.add(current.image);
+      }
+    }
+  }
+  const allRefsByPath = new Map();
+  const addRefOption = (label, rel) => {
+    if (typeof rel === "string" && rel && !staleReferencePaths.has(rel)
+        && !allRefsByPath.has(rel)) {
+      allRefsByPath.set(rel, label);
+    }
+  };
+  for (const [actor, views] of Object.entries(refs.actor_views || {})) {
+    if (!Array.isArray(views)) continue;
+    for (const view of views) {
+      addRefOption(`演员: ${actor} (${asText(record(view)?.id, "view")})`, record(view)?.image);
+    }
+  }
+  for (const [actor, rel] of Object.entries(refs.actors || {})) addRefOption(`演员: ${actor}`, rel);
+  for (const [key, rel] of Object.entries(refs.costumes || {})) addRefOption(`服装: ${key}`, rel);
+  for (const [key, rel] of Object.entries(refs.scenes || {})) addRefOption(`场景 ${Number(key) + 1}`, rel);
+  const allRefs = Array.from(allRefsByPath, ([rel, label]) => [label, rel]);
   const hardCutShots = (currentProject.shots || []).filter((s) => s.continuity === "hard_cut");
   if (allRefs.length > 0 && hardCutShots.length > 0) {
     const bindSec = makeElement("section", "master-summary unified-section");
@@ -2944,7 +4408,7 @@ function renderCastTab(panel) {
       const sel = makeElement("select", "field-input");
       const noneOpt = document.createElement("option");
       noneOpt.value = "";
-      noneOpt.textContent = "不使用参考首帧（纯文生视频）";
+      noneOpt.textContent = "不使用显式首帧（按人物参考图动态路由）";
       sel.append(noneOpt);
       for (const [label, rel] of allRefs) {
         const opt = document.createElement("option");
@@ -2976,6 +4440,7 @@ function renderCastTab(panel) {
   }
 
   panel.replaceChildren(container);
+  updateWorkflowReferenceControls();
 }
 
 function renderSoundTab(panel) {
@@ -3363,6 +4828,7 @@ async function loadProject({ preserveEditor = false, fromPoll = false } = {}) {
         if (titleInput) titleInput.value = draftTitle;
         if (scriptInput) scriptInput.value = draftScript;
       }
+      if (activeTab === "cast") renderCastTab(tabPanels.get("cast"));
       if (activeTab === "shots") renderShotsTab(tabPanels.get("shots"));
       if (activeTab === "production") renderProductionTab(tabPanels.get("production"));
       if (activeTab === "master") renderMasterTab(tabPanels.get("master"));
@@ -3417,6 +4883,7 @@ async function openWorkspace(projectId) {
   planningShotId = "";
   savingProductionShotId = "";
   generatingShotId = "";
+  workflowAction = "";
   acceptingAttemptKey = "";
   mixing = false;
   chatSending = false;
@@ -3428,6 +4895,11 @@ async function openWorkspace(projectId) {
   productionDrafts.clear();
   productionSyncWarnings.clear();
   productionForms.clear();
+  workflowReferenceForms.clear();
+  sceneReferenceForms.clear();
+  workflowReferenceDrafts.clear();
+  keyframeForms.clear();
+  keyframePromptDrafts.clear();
   renderWorkspaceShell(projectId);
   const project = await loadProject();
   if (project && isJobActive()) startJobPolling();

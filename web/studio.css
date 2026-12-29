@@ -1610,3 +1610,203 @@ select.text-input:disabled {
   gap: 0.9rem;
   margin-top: 0.9rem;
 }
+
+.shot-scene-references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 8px 0;
+}
+
+.shot-scene-references .unified-ref-slot {
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Scene reference frames are full images, not cover-cropped banners. */
+.shot-scene-references .unified-ref-thumb {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 240px;
+  object-fit: contain;
+}
+
+.shot-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.8rem 0 1rem;
+}
+
+.shot-switcher-select {
+  min-width: min(420px, 100%);
+}
+
+.combined-shot-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.attempts-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.attempt-selector {
+  max-width: 280px;
+}
+
+/* Manual shared-workflow gates and per-shot keyframe controls. */
+.workflow-gate-summary-slot:empty {
+  display: none;
+}
+
+.workflow-gate-summary-slot {
+  margin-bottom: 14px;
+}
+
+.workflow-gate,
+.keyframe-controls,
+.workflow-pause {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #3e5f88;
+  border-radius: 9px;
+  background: #111a26;
+}
+
+.workflow-gate h3,
+.workflow-gate h4,
+.keyframe-controls h4,
+.workflow-pause h4,
+.workflow-asset-card h4,
+.workflow-review h5 {
+  margin: 0;
+  color: #e5ecf5;
+  overflow-wrap: anywhere;
+}
+
+.workflow-gate > .button {
+  margin-top: 12px;
+}
+
+.workflow-gate.is-paused,
+.workflow-pause {
+  border-color: #76522d;
+  background: #211a12;
+}
+
+.reference-workflow-gate {
+  margin: 18px 0;
+}
+
+.workflow-asset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  align-items: start;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.workflow-asset-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #2d3743;
+  border-radius: 8px;
+  background: #101318;
+}
+
+.workflow-frame-image {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  margin-top: 12px;
+  border: 1px solid #2b3541;
+  border-radius: 7px;
+  background: #080a0d;
+  object-fit: contain;
+}
+
+.workflow-review {
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 7px;
+  background: #171d25;
+}
+
+.workflow-asset-actions {
+  margin-top: 4px;
+}
+
+.keyframe-controls {
+  margin: 16px 0;
+  border-color: #35404d;
+  background: #111419;
+}
+
+.keyframe-actions {
+  margin-top: 12px;
+}
+
+.keyframe-gate,
+.workflow-pause {
+  margin-top: 14px;
+}
+
+.keyframe-grid {
+  margin-bottom: 14px;
+}
+
+.workflow-gate-summary {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .keyframe-actions,
+  .workflow-asset-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .keyframe-actions .button,
+  .workflow-asset-actions .button,
+  .workflow-gate > .button {
+    width: 100%;
+  }
+}
+
+.workflow-reference-group {
+  margin-top: 16px;
+}
+
+.workflow-reference-group > h4 {
+  margin: 0 0 10px;
+  font-size: 0.95rem;
+}
+
+.keyframe-references {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.keyframe-references > p {
+  flex: 1 0 100%;
+  margin: 0;
+}
+
+.keyframe-reference-image {
+  width: 120px;
+  height: auto;
+  max-height: 120px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border, #262c36);
+}

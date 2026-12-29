@@ -142,9 +142,9 @@ def test_script_stage_warns_about_stale_plans_and_summarizes_scenes_and_characte
 def test_workspace_tabs_use_url_query_state_and_accessible_tab_semantics():
     js = read_web("studio.js")
 
-    for tab in ("script", "shots", "production", "master"):
+    for tab in ("script", "shots", "master"):
         assert f'id: "{tab}"' in js
-    for label in ("剧本", "镜头设计", "视频制作", "成片"):
+    for label in ("剧本", "镜头制作", "成片"):
         assert label in js
     assert 'params.get("tab")' in js
     assert 'params.set("tab"' in js
@@ -197,14 +197,12 @@ def test_shots_tab_has_editable_cards_url_pagination_stale_badges_and_plan_jobs(
         "saveShot",
         "startPlanShot",
         "shot-card",
-        "shot-page-size",
-        "shots-pagination",
+        "shot-switcher-select",
+        "navigateShot",
     ):
         assert symbol in js
-    assert 'params.get("page")' in js
-    assert 'params.set("page"' in js
-    assert 'params.get("per_page")' in js
-    assert 'params.set("per_page"' in js
+    assert 'params.get("shot")' in js
+    assert 'params.set("shot"' in js
     for label in (
         "节拍",
         "角色",
@@ -419,3 +417,23 @@ def test_studio_javascript_behavioral_regressions():
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_all_frontend_pages_load_shared_image_lightbox(client: TestClient):
+    for path in ("/studio", "/tasks", "/"):
+        page = client.get(path)
+        assert page.status_code == 200, path
+        assert "/image-lightbox.js" in page.text, path
+        assert "/image-lightbox.css" in page.text, path
+
+    script = client.get("/image-lightbox.js")
+    assert script.status_code == 200
+    assert "addEventListener(\"click\"" in script.text
+    assert "closest(\"img\")" in script.text
+    assert "Escape" in script.text
+    assert 'aria-modal' in script.text
+
+    css = client.get("/image-lightbox.css")
+    assert css.status_code == 200
+    assert "image-lightbox" in css.text
+    assert "max-width: calc(100vw - 56px)" in css.text
