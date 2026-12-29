@@ -9,7 +9,7 @@ from h3_refiner import load_refiner
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
-from train_h3_head import encode_clip
+from train_h3_head import clip_pixels
 from train_h3_refiner import face_drift, sample
 
 MEAN = (0.485, 0.456, 0.406)
@@ -25,9 +25,28 @@ def unpack(rows, shape):
     )
 
 
-def identity_loss(pixels, grid, indices, encoder, reference):
+def aligned_crops(pixels, grid, indices):
     frames = pixels[0].transpose(0, 1).index_select(0, indices)
-    crops = F.grid_sample(frames, grid, align_corners=False)
+    return F.grid_sample(frames, grid, align_corners=False)
+
+
+def edge_loss(predicted, target, grid):
+    """Match signed luminance gradients without rewarding noise or padded borders."""
+    weights = predicted.new_tensor([0.299, 0.587, 0.114])[None, :, None, None]
+    error = ((predicted - target) * weights).sum(1)
+    valid = (grid.abs() < 1).all(-1)
+    total = error.new_zeros(())
+    count = error.new_zeros(())
+    for axis in (1, 2):
+        a, b = valid.unfold(axis, 2, 1).unbind(-1)
+        mask = a & b
+        total = total + (error.diff(dim=axis).abs() * mask).sum()
+        count = count + mask.sum()
+    return total / count.clamp_min(1)
+
+
+def identity_loss(pixels, grid, indices, encoder, reference):
+    crops = aligned_crops(pixels, grid, indices)
     distance = 1 - F.cosine_similarity(encoder(crops), reference[None])
     return (
         0.75 * distance.mean()
@@ -41,8 +60,8 @@ def channels(values, x):
     )
 
 
-def objective(head, batch, vae, encoder, ref, k, identity_weight):
-    (x, y, mask, frames, w, *options), clean, grid, indices = batch
+def objective(head, batch, vae, encoder, ref, k, identity_weight, edge_weight=0.0):
+    (x, y, mask, frames, w, *options), clean, grid, indices, target = batch
     delta = head(x[k : k + 1], mask, frames, *options)
     err = delta - y[k : k + 1]
     flow = (err.square().mean((0, 2)) * w).sum()
@@ -55,7 +74,11 @@ def objective(head, batch, vae, encoder, ref, k, identity_weight):
     decoded = vae.decode(z.to(vae.dtype), return_dict=False)[0].float()
     rgb = (decoded * channels(STD, z) + channels(MEAN, z)).clamp(0, 1)
     face = identity_loss(rgb, grid, indices, encoder, ref)
-    return flow + 12 * face_drift(delta, frames, w) + identity_weight * face, face, flow
+    total = flow + 12 * face_drift(delta, frames, w) + identity_weight * face
+    if not edge_weight:
+        return total, face, flow
+    edge = edge_loss(aligned_crops(rgb, grid, indices), target, grid)
+    return total + edge_weight * edge, face, flow, edge
 
 
 def validate_clips(rows, metadata):
@@ -77,6 +100,7 @@ def validate_clips(rows, metadata):
 
 def run(a):
     from diffusers import AutoencoderKLMiniMaxH3
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
 
     rows = json.loads(a.manifest.read_text())
     with safe_open(a.grids, framework="pt") as f:
@@ -97,10 +121,16 @@ def run(a):
     groups = {"train": [], "validation": [], "test": []}
     for i, r in enumerate(rows):
         data = sample(r, "face", device)
-        clean = encode_clip(vae, r, (320, 192), MEAN, STD).to(device)
-        groups[r["split"]].append(
-            (data, clean, grids[f"grid{i}"], grids[f"indices{i}"])
+        pixels = clip_pixels(r, (320, 192)).to(device)
+        with torch.no_grad():
+            clean = encode_vae_condition(vae, pixels, MEAN, STD).to(device)
+        grid, indices = grids[f"grid{i}"], grids[f"indices{i}"]
+        target = (
+            aligned_crops(pixels.float() / 255, grid, indices)
+            if a.edge_weight
+            else None
         )
+        groups[r["split"]].append((data, clean, grid, indices, target))
     x, y = groups["train"][0][0][:2]
     projection = torch.nn.Linear(x.size(-1), y.size(-1), device=device)
     kind, head = load_refiner(a.initial, projection)
@@ -111,7 +141,14 @@ def run(a):
 
     def evaluate(batch, k):
         return objective(
-            head, batch, vae, encoder, grids["reference"], k, a.identity_weight
+            head,
+            batch,
+            vae,
+            encoder,
+            grids["reference"],
+            k,
+            a.identity_weight,
+            a.edge_weight,
         )
 
     @torch.no_grad()
@@ -138,8 +175,15 @@ def run(a):
         if i % count == 0:
             order = torch.randperm(count, generator=generator).tolist()
         batch = groups["train"][order[i % count]]
-        loss, face, _flow = evaluate(batch, 1 + (i // count) % 2)
+        loss, face, _flow, *detail = evaluate(batch, 1 + (i // count) % 2)
         if i == 0:
+            if detail:
+                edge_grad = torch.autograd.grad(
+                    detail[0], head.expand.weight, retain_graph=True
+                )[0].norm()
+                print("edge gradient", edge_grad.item(), flush=True)
+                if not edge_grad.isfinite() or edge_grad <= 0:
+                    raise ValueError("no edge gradient")
             grad = torch.autograd.grad(face, head.expand.weight, retain_graph=True)[
                 0
             ].norm()
@@ -152,7 +196,11 @@ def run(a):
         if (i + 1) % a.validate_every == 0 or i + 1 == a.steps:
             metrics = score("validation")
             print("step", i + 1, "validation", metrics, flush=True)
-            if metrics[0] < best[0] and metrics[1] < best[1]:
+            if (
+                metrics[0] < best[0]
+                and metrics[1] < best[1]
+                and (not a.edge_weight or metrics[3] <= best[3])
+            ):
                 best = metrics
                 state = {
                     key: v.detach().cpu().clone()
@@ -170,6 +218,7 @@ def run(a):
                 "rank": str(head.reduce.out_features),
                 "format_version": "realizer-refiner-1",
                 "identity_weight": str(a.identity_weight),
+                "edge_weight": str(a.edge_weight),
             },
         )
     else:
@@ -183,10 +232,13 @@ if __name__ == "__main__":
     p.add_argument("--root", default="/models/MiniMax-H3")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--identity-weight", type=float, default=0.1)
+    p.add_argument("--edge-weight", type=float, default=0.0)
     p.add_argument("--lr", type=float, default=0.00005)
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--validate-every", type=int, default=4)
     a = p.parse_args()
+    if not 0 <= a.edge_weight < float("inf"):
+        p.error("edge weight must be finite and nonnegative")
     if a.validate_every < 1:
         p.error("validation interval must be positive")
     if a.output.exists() or a.steps < 1 or not 0 < a.identity_weight < float("inf"):

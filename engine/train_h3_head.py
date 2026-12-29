@@ -11,9 +11,8 @@ CLIP_FRAMES = 22
 
 
 @torch.no_grad()
-def encode_clip(vae, row, size, pixel_mean, pixel_std):
+def clip_pixels(row, size):
     import cv2
-    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
 
     width, height = size
     cap = cv2.VideoCapture(row["video"])
@@ -39,7 +38,14 @@ def encode_clip(vae, row, size, pixel_mean, pixel_std):
             )
     finally:
         cap.release()
-    pixels = torch.stack(frames).permute(3, 0, 1, 2)[None].to(vae.device)
+    return torch.stack(frames).permute(3, 0, 1, 2)[None]
+
+
+@torch.no_grad()
+def encode_clip(vae, row, size, pixel_mean, pixel_std):
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
+
+    pixels = clip_pixels(row, size).to(vae.device)
     return encode_vae_condition(vae, pixels, pixel_mean, pixel_std)
 
 

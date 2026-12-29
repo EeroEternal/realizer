@@ -216,3 +216,33 @@ def test_face_share_is_masked_and_sample_local(grid):
     out = torch.zeros(2, 24, 8)
     refine_video(out, x, torch.arange(24), head, *cond)
     torch.testing.assert_close(out, head(x, *cond))
+
+
+def test_aligned_edge_loss_uses_only_valid_pairs(grid):
+    from train_h3_identity import edge_loss
+
+    coords = torch.zeros(1, 3, 4, 2)
+    coords[:, :, 0] = -2
+    target = torch.zeros(1, 3, 3, 4)
+    target[:, :, :, 2:] = 1
+    pred = target.clone()
+    pred[:, :, :, 0] = 50
+    assert edge_loss(pred, target, coords).item() == 0
+    assert edge_loss(target + 0.125, target, coords).item() == 0
+    # Opposite edge polarity has the same sharpness but must incur loss.
+    pred = (1 - target).requires_grad_()
+    loss = edge_loss(pred, target, coords)
+    assert loss.item() == pytest.approx(0.5)
+    loss.backward()
+    assert pred.grad.isfinite().all() and pred.grad.abs().sum() > 0
+    assert not pred.grad[:, :, :, 0].any()
+    assert edge_loss(pred, target, coords - 3).item() == 0
+
+
+def test_aligned_crop_uses_requested_frames(grid):
+    from train_h3_identity import aligned_crops
+
+    rgb = torch.arange(4, dtype=torch.float32).view(1, 1, 4, 1, 1).expand(1, 3, 4, 6, 8)
+    aligned = aligned_crops(rgb, torch.zeros(2, 3, 3, 2), torch.tensor([3, 1]))
+    assert aligned.shape == (2, 3, 3, 3)
+    assert (aligned[0] == 3).all() and (aligned[1] == 1).all()
