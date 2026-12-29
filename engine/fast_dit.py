@@ -1696,3 +1696,23 @@ class FastH3Transformer(nn.Module):
         if not return_dict:
             return (video_output, audio_output)
         return MiniMaxH3TransformerOutput(sample=video_output, audio_sample=audio_output)
+
+
+def gather_vae_tiles(crop, rank, heights, widths):
+    """Use equal collective sizes even when the VAE grid splits unevenly."""
+    rows, cols = len(heights), len(widths)
+    row, col = divmod(rank, cols)
+    if crop.shape[-2:] != (heights[row], widths[col]):
+        raise ValueError("unexpected decoded tile size")
+    dh, dw = max(heights) - heights[row], max(widths) - widths[col]
+    if dh or dw:
+        crop = F.pad(crop, (0, dw, 0, dh))
+    gathered = [torch.empty_like(crop) for _ in range(rows * cols)] if rank == 0 else None
+    dist.gather(crop, gathered, dst=0)
+    if gathered is None:
+        return None
+    strips = []
+    for r, h in enumerate(heights):
+        tiles = [gathered[r * cols + c][..., :h, :w] for c, w in enumerate(widths)]
+        strips.append(torch.cat(tiles, dim=-1))
+    return torch.cat(strips, dim=-2)
