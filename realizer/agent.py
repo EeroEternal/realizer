@@ -1195,7 +1195,7 @@ def _opencode_args(
     archived: bool = True,
     session_id: str | None = None,
 ) -> list[str]:
-    args = [binary, "run"]
+    args = [binary, "run", prompt]
     if standalone:
         args.append("--standalone")
     args += ["--format", "json"]
@@ -1211,7 +1211,6 @@ def _opencode_args(
         args += ["--session", session_id]
     for path in files:
         args += ["--file", str(path)]
-    args.append(prompt)
     return args
 
 

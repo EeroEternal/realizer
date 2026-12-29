@@ -163,7 +163,7 @@ def test_opencode_args_include_profile_model_and_attachment(tmp_path: Path):
     assert args[args.index("--agent") + 1] == "director"
     assert args[args.index("--model") + 1] == "tokenhub/deepseek-v4-1-flash-261214"
     assert args[args.index("--file") + 1] == str(frame)
-    assert args[-1] == "hello"
+    assert args[2] == "hello"
 
 
 def test_storyboard_prompt_is_persisted(tmp_path: Path):
