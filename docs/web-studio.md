@@ -9,6 +9,28 @@ REALIZER_H3_PROVIDER=mock REALIZER_DATA_DIR=data/v28 \
 
 打开[电影工作室](http://127.0.0.1:18088/studio)。首次进入会看到《伞下回音》的四张示意图。修改动作或切换场景后，无法匹配示例的镜头显示待拍摄。AI 编剧生成文字分镜，不会生成新的插画。
 
+## Agent Film 项目工作区：共享流程与人工 gate
+
+项目式 Agent Film 工作区与 `realizer-agent-film` 共用 `realizer/workflow/` 的阶段、状态和外部服务 ports。`WorkflowState` 是参考图、关键帧、提示词、视频 attempts 与 gate/pause 的规范状态；CLI 的 `AgentFilmRunner` 和 Studio 的 `ProjectService` 分别负责推进命令与持久化。本节说明项目工作区，后面的“一键成片”仍是既有 V3.1 流程。
+
+- **`AutoPolicy`** 只用于自动 CLI：自动推进所有阶段，每镜使用 `first_last`，按既有技术/Agent 评审规则自动接受或重拍，并写入兼容的 `report.json`。
+- **`StudioPolicy`** 用于项目工作区：分镜后可自动执行参考图生成/审核，但成功即停在 `references_reviewed`；每镜关键帧必须由用户选择并启动，成功即停在 `keyframes_reviewed`；`plan_shot`、视频生成、视频接受与合成都需要单独点击。图片 gate job 显示 `succeeded` 不代表继续生成，参考图或关键帧成功不会创建视频 attempt 或 master。
+- **重试与编辑**以单张参考图或单个首/尾帧为范围。先保存提示词，再显式重试；其他无关素材保持不变，被替换素材的下游关键帧/视频按依赖关系失效，也不会自动触发提示词或视频 job。每张图片每个重试周期最多 3 次尝试，耗尽后显示 pause 与具体错误。
+
+### 首帧-only 连续性
+
+每镜可选 `first_last`（首帧+尾帧）或 `first_only`（仅首帧）。后者不生成当前镜头尾帧，视频以 `fl2va` 发送首帧但不发送尾帧。连续镜头的仅首帧模式按以下顺序寻找首帧：
+
+1. 来源镜头已生成并审核的尾帧；
+2. 来源镜头已接受视频的末帧；
+3. 两者都不存在则明确阻止并提示恢复方法。
+
+阻止时不会自动生成替代帧、退回 `t2va` 或启动视频。恢复来源后需要手动重试；自动 CLI 始终使用首帧+尾帧。
+
+### 旧项目与旧路由
+
+新工作流字段以增量方式写入 `project.json`，不会破坏性迁移旧项目。没有共享工作流字段、`keyframes=null` 的旧镜头继续使用已有 `t2va`/`ref2va`/`i2v` 路由，既有演员视图、导入参考图和已接受 attempts 仍有效并可合成。用户显式为某镜头启动关键帧流程后，该镜头才进入新 `fl2va` 路径；旧 attempt 历史仍保留，stale/state revision 规则继续决定能否接受。完整自动化约定见 [Agent Film 文档](agent-film.md)。
+
 ## 一键成片
 
 点击 **一键成片**，输入创意，选择镜头数量、编剧服务和拍摄参数。默认使用本机 CPU 编剧，绘制预览草图，生成模拟视频。需要真实视频时手动选 FastH3。一次制作的生成段数上限为镜头数量乘以每镜首轮候选数与重拍次数之和。

@@ -26,3 +26,6 @@ data/
 .wrangler/
 .dev.vars*
 cloud/public/
+
+# Isolated worktrees
+.worktrees/

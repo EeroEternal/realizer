@@ -61,7 +61,7 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `REALIZER_H3_PROVIDER` | `minimax` | `minimax` 官方 API；`sand` Sand AI（Ark 兼容端点）；`mock` 离线占位片段 |
+| `REALIZER_H3_PROVIDER` | `minimax` | `minimax` 官方 API；`sand` Sand AI；`seedance` TokenHub Seedance 2.6 Flash；`omni` 本地 FastH3；`mock` 离线占位片段 |
 | `REALIZER_H3_API_KEY` | — | 也接受 `MINIMAX_API_KEY` |
 | `REALIZER_H3_BASE_URL` | `https://api.minimax.cn/v2` | 国际站用 `https://api.minimax.io/v2` |
 | `REALIZER_H3_MODEL` | `MiniMax-H3` | 见下方变体表 |
@@ -80,9 +80,9 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_AGENT_WORKDIR` | 空 | agent 子进程工作目录；空表示仓库根目录 |
 | `REALIZER_AGENT_TIMEOUT` | `300` | 单次 agent 调用超时（秒） |
 | `REALIZER_AGENT_STANDALONE` | `true` | 每次调用用独立 OpenCode server，不复用后台服务 |
-| `REALIZER_AGENT_SKILLS` | `h3-prompt-writing,universal-cinematic-video-prompting` | 启动时安装到 `.opencode/skills` 的两个 skill |
+| `REALIZER_AGENT_SKILLS` | `h3-prompt-writing,universal-cinematic-video-prompting` | 启动时安装 skill；`seedance` 模式自动以 `seedance-2-6-flash` 替换 H3 prompt skill |
 | `REALIZER_AGENT_COMMAND` | 空 | `agent_type=command` 时的命令模板；占位符 `{prompt_file}` `{system_file}` `{model}` `{agent}` `{files}` |
-| `REALIZER_IMAGE_MODEL` | 空 | 可选；写进导演系统提示词里的图片模型名称 |
+| `REALIZER_IMAGE_MODEL` | 空 | 人物参考图使用的 Seedream 模型，例如 `doubao-seedream-5-5-261028`；也写进导演系统提示词 |
 | `REALIZER_LLM_BASE_URL` / `API_KEY` / `MODEL` | OpenAI 兼容 | 例：`https://api.minimax.io/v1` + `MiniMax-M4` |
 | `REALIZER_LLM_REASONING_EFFORT` | 空 | M 系列思考深度 `low`–`max`；导演建议 `low`（实测 6–9 秒/次） |
 | `REALIZER_LLM_VISION` | `true` | 把上一段末帧作为图像喂给导演；接口不支持图像时自动退回纯文本 |
@@ -96,6 +96,12 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_SAND_MODEL` | `magi-2` | 目前文档只列了这一个模型 |
 | `REALIZER_SAND_POLL_INTERVAL` | `10` | 文档要求单个任务每 10 秒轮询一次 |
 | `REALIZER_SAND_ENHANCE_PROMPT` | `false` | 为 `true` 时才发送 `enhance_prompt`（端点拒绝未知创建字段） |
+| `REALIZER_SEEDANCE_API_KEY` | — | 仅 `provider=seedance`；留空回落 `REALIZER_LLM_API_KEY` |
+| `REALIZER_SEEDANCE_BASE_URL` | `https://ai-tokenhub.com/api/v3` | TokenHub Ark 兼容 API |
+| `REALIZER_SEEDANCE_MODEL` | `doubao-seedance-2-6-flash-261215` | Seedance 2.6 Flash |
+| `REALIZER_SEEDANCE_POLL_INTERVAL` | `10` | 单个任务轮询间隔（秒） |
+| `REALIZER_SEEDANCE_GENERATE_AUDIO` | `true` | 请求生成音频 |
+| `REALIZER_SEEDANCE_WATERMARK` | `false` | 是否请求水印 |
 
 预生成缓冲不是环境变量，而是**每会话**的开关：建会话时传 `prefetch` / `max_speculative`（0–4，默认 1），
 或之后 `POST /api/sessions/{id}/prefetch`；CLI 用 `--prefetch`。
@@ -117,11 +123,11 @@ REALIZER_LLM_API_KEY=...          # opencode.json 用 {env:REALIZER_LLM_API_KEY}
 
 启动 LLM 导演时会做两件事：
 
-1. 把 `skills/h3-prompt-writing/` 和 `skills/universal-cinematic-video-prompting/` 安装到 `.opencode/skills/`；
+1. 把启用的 prompt skills 安装到 `.opencode/skills/`；默认是 `h3-prompt-writing` + `universal-cinematic-video-prompting`，`seedance` 模式自动安装 `seedance-2-6-flash` + universal；
 2. 生成 `.opencode/agents/<profile>.md`，其系统提示词说明：
    - 导演的身份和职责；
    - 图片/视觉模型（导演自身，支持看上一段末帧）和当前配置的视频模型（H3 / Sand / 本地 FastH3 / mock）；
-   - 两个已安装 skill 的用途与加载要求；
+   - 已安装 skill 的用途与加载要求（seedance 模式使用 `seedance-2-6-flash`）；
    - `plan_scene` / `plan_shot` / `review_shot` / `predict_next_intent` / `check_drift` 任务和 JSON 输出格式。
    - `plan_scene` 从完整剧本提取角色、场景和分镜；`review_shot` 直接拿视频路径，用 shell/ffmpeg 自行抽帧检查完整 take。
 
@@ -211,6 +217,19 @@ cd /home/dlb/realizer
 
 每个任务的前 5 张输入图免费，所以“末帧续拍”不产生额外输入费用；超出后按图计费
 （H3 $0.04 / Highspeed $0.03 / Lite $0.02 每张，其余变体未建模）。
+
+### 另一个生成模型：TokenHub Seedance 2.6 Flash
+
+`REALIZER_H3_PROVIDER=seedance` 使用 TokenHub 的 Seedance 2.6 Flash（Ark 兼容任务 API）：
+
+- 创建：`POST https://ai-tokenhub.com/api/v3/contents/generations/tasks`
+- 查询：`GET https://ai-tokenhub.com/api/v3/contents/generations/tasks/{id}`
+- 模型：`doubao-seedance-2-6-flash-261215`
+- 支持首帧、首尾帧、多模态参考（图片/视频/音频），最多 10 张参考图、5 个参考视频、5 段参考音频；时长最长 30 秒
+- 当前 Realizer 配置：`generate_audio` 默认开启，`watermark` 默认关闭；首帧镜头自动使用 `ratio=adaptive`
+- 本地图片以 data URI 发送；本地参考视频会被拒绝（需要公开 HTTPS URL）
+
+进入该模式后，Agent 会自动安装并使用 `skills/seedance-2-6-flash/SKILL.md`，不再安装 H3 prompt skill。
 
 ### 另一个生成模型：Sand AI（magi-2）
 
