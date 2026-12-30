@@ -115,10 +115,10 @@ def select(layers, policy):
     }
 
 
-def lip_gap(points):
+def lip_gap(points, *, min_width=32):
     axis = points[291] - points[61]
     width2 = float(axis @ axis)
-    if width2 < 32**2:
+    if width2 < min_width**2:
         return None
     return (
         abs(float((points[14] - points[13]) @ np.array([-axis[1], axis[0]]))) / width2
