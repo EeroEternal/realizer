@@ -65,6 +65,58 @@ def flow_field(points, shape, *, sparse):
     return torch.cat(data)
 
 
+def track_grids(boxes, shape, device):
+    """Map token centers to and from a common, face-relative crop."""
+    from h3_layers import feather_box
+
+    frames, height, width = shape
+    rect = torch.tensor(boxes, device=device, dtype=torch.float32)
+    rect = F.interpolate(rect.T[None], size=frames, mode="linear", align_corners=True)
+    rect = rect[0].T[:, None, None]
+    origin = rect[..., :2]
+    extent = rect[..., 2:] - origin
+
+    def centers(h, w):
+        y, x = torch.meshgrid(
+            (torch.arange(h, device=device) + 0.5) / h,
+            (torch.arange(w, device=device) + 0.5) / w,
+            indexing="ij",
+        )
+        return torch.stack((x, y), -1)
+
+    xy = centers(height, width)
+    mask = feather_box(*xy.unbind(-1), *rect.unbind(-1))
+    # Quantize only the displacement. Interpolating to a crop and back
+    # smooths high-frequency features even when the face is stationary.
+    center = origin + extent * 0.5
+    scale = center.new_tensor([width, height])
+    offset = ((center - center.mean(0)) * scale).round() / scale
+    return mask.flatten(), ((xy + offset) * 2 - 1, (xy - offset) * 2 - 1)
+
+
+def aligned_mean(z, w, grids):
+    """Accumulate masked features per sample, normalizing after backprojection."""
+    gather, scatter = grids
+    frames, height, width = scatter.shape[:3]
+    batch, _, _, rank = z.shape
+
+    def sample(data, grid):
+        return F.grid_sample(
+            data.flatten(0, 1),
+            grid.repeat(batch, 1, 1, 1),
+            mode="nearest",
+            align_corners=False,
+        ).unflatten(0, (batch, frames))
+
+    packed = torch.cat((z * w, w.expand(batch, -1, -1, -1)), -1)
+    packed = packed.transpose(2, 3).reshape(batch, frames, rank + 1, height, width)
+    summed = sample(packed, gather).sum(1, keepdim=True)
+    back = sample(summed.expand(-1, frames, -1, -1, -1), scatter)
+    back = back.flatten(3).transpose(2, 3)
+    support = back[..., -1:]
+    return torch.where(support > 1e-6, back[..., :-1] / support.clamp_min(1e-6), z)
+
+
 class TemporalFace(nn.Module):
     """Pool face tokens per frame and mix temporal context by self-attention."""
 
@@ -75,7 +127,7 @@ class TemporalFace(nn.Module):
         self.expand = nn.Linear(2 * rank, out_dim, bias=False)
         nn.init.zeros_(self.expand.weight)
 
-    def forward(self, x, mask, frames, temporal_share=0.0):
+    def forward(self, x, mask, frames, temporal_share=0.0, grids=None):
         # x has shape (noise samples, video tokens, hidden dim).
         a = self.reduce(x.float())
         z = a.reshape(len(x), frames, -1, a.size(-1))
@@ -86,7 +138,9 @@ class TemporalFace(nn.Module):
         context = F.scaled_dot_product_attention(
             q, k, v, attn_mask=(denom > 0).transpose(1, 2)
         )
-        if temporal_share:
+        if grids is not None:
+            a = torch.lerp(z, aligned_mean(z, w, grids), temporal_share).reshape_as(a)
+        elif temporal_share:
             # For stationary portraits, share the projected local features only
             # across frames covering the same spatial token. Keep the original
             # attention context so the head can still express frame-level changes.
@@ -145,7 +199,20 @@ def parse_condition(kind, spec):
         share = region.pop("temporal_share", 0.0)
         if type(share) not in (int, float) or not 0 <= share <= 1:
             raise ValueError("temporal_share must be in [0,1]")
-        actor_spec(region)
+        if "track_boxes" in region:
+            boxes = region.pop("track_boxes")
+            if not isinstance(boxes, list) or not 2 <= len(boxes) <= 512:
+                raise ValueError("expected 2 to 512 uniformly spaced face boxes")
+            if set(region) - {"strength"} or not share:
+                raise ValueError(
+                    "track_boxes requires positive temporal_share and no other region"
+                )
+            for box in boxes:
+                actor_spec(dict(region, box=box))
+                if min(box[2] - box[0], box[3] - box[1]) < 1e-5:
+                    raise ValueError("face box too small")
+        else:
+            actor_spec(region)
         if spec.get("adaptive"):
             raise ValueError("adaptive injection requires actor_region")
         return spec
@@ -159,6 +226,9 @@ def prepare_condition(kind, spec, pos):
 
         region = parse_condition(kind, spec).copy()
         share = region.pop("temporal_share", 0.0)
+        if "track_boxes" in region:
+            field, grids = track_grids(region["track_boxes"], shape, pos.device)
+            return field * region.get("strength", 1.0), shape[0], share, grids
         field = actor_mask(pos, region)
         if share:
             return field, shape[0], share
@@ -167,14 +237,18 @@ def prepare_condition(kind, spec, pos):
     return field, shape[0]
 
 
-def refine_video(output, hidden, indices, head, field, frames, temporal_share=0.0):
+def refine_video(
+    output, hidden, indices, head, field, frames, temporal_share=0.0, grids=None
+):
     """Only the target suffix is generated. Never modify conditioning frames."""
     if not 0 < len(field) <= len(indices) or len(field) % frames:
         raise ValueError("invalid target grid")
     rows = indices[-len(field) :]
     features = hidden.index_select(1, rows)
     if temporal_share:
-        delta = head(features, field, frames, temporal_share=temporal_share)
+        delta = head(
+            features, field, frames, temporal_share=temporal_share, grids=grids
+        )
     else:
         delta = head(features, field, frames)
     output[:, -len(field) :] += delta.to(output.dtype)

@@ -92,3 +92,17 @@ def test_music_ducks_only_during_dialogue_and_recovers(tmp_path):
     before, during, after = rms(2000), rms(10400), rms(26000)
     assert before[0] < 0.002 and during[0] > 0.05
     assert during[1] < before[1] * 0.65 and after[1] > before[1] * 0.9
+
+
+def test_track_export_preserves_endpoints_and_rejects_gaps():
+    from realizer.film_performance import face_condition
+
+    samples = [{"face_box": [i / 1000, -0.01, 0.9, 1.05]} for i in range(601)]
+    spec = face_condition(samples, 0.35)
+    assert len(spec["track_boxes"]) == 512
+    assert spec["track_boxes"][0] == [0, 0, 0.9, 1]
+    assert spec["track_boxes"][-1] == [0.6, 0, 0.9, 1]
+    assert spec["temporal_share"] == 0.35
+    samples[11] = {}
+    with pytest.raises(ValueError, match="frame 11"):
+        face_condition(samples, 0.35)

@@ -126,9 +126,13 @@ def actor_mask(positions, spec):
         rect[0], rect[1], (t / max(1, frames - 1))[:, None]
     ).unbind(-1)
     x, y = (x + 0.5) / width, (y + 0.5) / height
+    return feather_box(x, y, left, top, right, bottom) * strength
+
+
+def feather_box(x, y, left, top, right, bottom):
     dx = torch.minimum(x - left, right - x) / (right - left)
     dy = torch.minimum(y - top, bottom - y) / (bottom - top)
-    return (torch.minimum(dx, dy) * 6).clamp(0, 1) * strength
+    return (torch.minimum(dx, dy) * 6).clamp(0, 1)
 
 
 def local_actor(rows, mask, start, length):
