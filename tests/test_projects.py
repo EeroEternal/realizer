@@ -517,7 +517,7 @@ def test_apply_storyboard_edit_is_prompt_only_invalidation():
     assert result.shots[0].plan_stale is False
 
 
-def test_apply_shot_design_edit_sets_plan_stale_and_invalidates_shot():
+def test_apply_shot_design_edit_invalidates_shot_but_not_plan_stale():
     project = _production_project()
 
     result = apply_changes(
@@ -529,7 +529,7 @@ def test_apply_shot_design_edit_sets_plan_stale_and_invalidates_shot():
     assert result.shots[0].state_revision == 1
     assert result.shots[0].selected_attempt is None
     assert result.shots[0].stale is True
-    assert result.shots[0].plan_stale is True
+    assert result.shots[0].plan_stale is False
     assert result.shots[0].attempts == project.shots[0].attempts
     assert result.shots[1] == project.shots[1]
 
@@ -550,7 +550,7 @@ def test_apply_continuity_edit_can_clear_source_without_rewriting_recorded_plan(
     assert edited.from_shot is None
     assert edited.state_revision == 1
     assert edited.stale is True
-    assert edited.plan_stale is True
+    assert edited.plan_stale is False
     assert edited.plan == original_plan
     assert edited.plan is not None
     assert edited.plan.effective_continuity == "from_shot"
@@ -574,7 +574,7 @@ def test_apply_character_edit_invalidates_only_referencing_shots():
     assert result.scene_plan.characters[0].name == "Older Wang Miao"
     assert result.shots[0].state_revision == 1
     assert result.shots[0].stale is True
-    assert result.shots[0].plan_stale is True
+    assert result.shots[0].plan_stale is False
     assert result.shots[1] == project.shots[1]
 
 
@@ -599,7 +599,7 @@ def test_apply_scene_metadata_edit_invalidates_only_shots_in_that_scene():
     assert result.scene_plan.scenes[1].location == "Street"
     assert result.shots[0].state_revision == 1
     assert result.shots[0].stale is True
-    assert result.shots[0].plan_stale is True
+    assert result.shots[0].plan_stale is False
     assert result.shots[1] == project.shots[1]
 
 
@@ -614,7 +614,7 @@ def test_apply_reorder_invalidates_only_changed_frame_dependencies():
     shots = {shot.id: shot for shot in result.shots}
     assert shots["shot_3"].state_revision == 1
     assert shots["shot_3"].stale is True
-    assert shots["shot_3"].plan_stale is True
+    assert shots["shot_3"].plan_stale is False
     assert shots["shot_2"].state_revision == 0
     assert shots["shot_2"].stale is False
     assert shots["shot_2"].plan_stale is False
@@ -630,7 +630,7 @@ def test_apply_remove_invalidates_shot_whose_predecessor_changed():
     assert result.shots[0].state_revision == 0
     assert result.shots[1].state_revision == 1
     assert result.shots[1].stale is True
-    assert result.shots[1].plan_stale is True
+    assert result.shots[1].plan_stale is False
 
 
 def test_apply_rejects_removing_a_referenced_shot_without_mutating_input():

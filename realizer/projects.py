@@ -667,12 +667,7 @@ def _changed_scene_indexes(
     return changed
 
 
-def _invalidate_changed_shots(
-    before: Project,
-    after: Project,
-    *,
-    keyframe_edit_shots: frozenset[str] = frozenset(),
-) -> None:
+def _invalidate_changed_shots(before: Project, after: Project) -> None:
     old_shots = {shot.id: shot for shot in before.shots}
     old_dependencies = _frame_dependencies(before.shots)
     new_dependencies = _frame_dependencies(after.shots)
@@ -680,9 +675,7 @@ def _invalidate_changed_shots(
     changed_scenes = _changed_scene_indexes(before.scene_plan, after.scene_plan)
 
     invalidated: set[str] = set()
-    plan_invalidated: set[str] = set()
     prompt_invalidated: set[str] = set()
-    keyframe_invalidated: set[str] = set()
     for shot in after.shots:
         old_shot = old_shots.get(shot.id)
         if old_shot is None:
@@ -702,10 +695,6 @@ def _invalidate_changed_shots(
         reference_changed = (
             old_shot.scene_reference_shots != shot.scene_reference_shots
         )
-        keyframes_changed = (
-            old_shot.keyframes != shot.keyframes
-            or shot.id in keyframe_edit_shots
-        )
         character_context_changed = bool(
             changed_characters.intersection(shot.characters)
         )
@@ -717,15 +706,6 @@ def _invalidate_changed_shots(
             invalidated.add(shot.id)
         if prompt_changed:
             prompt_invalidated.add(shot.id)
-        if (
-            design_changed
-            or dependency_changed
-            or character_context_changed
-            or scene_context_changed
-        ):
-            plan_invalidated.add(shot.id)
-        if shot.id in plan_invalidated or reference_changed:
-            keyframe_invalidated.add(shot.id)
 
     for shot in after.shots:
         if shot.id not in invalidated:
@@ -734,19 +714,12 @@ def _invalidate_changed_shots(
         shot.selected_attempt = None
         shot.selected_frame = None
         shot.stale = True
-        if shot.id in plan_invalidated:
-            shot.plan_stale = True
         if shot.keyframes is not None:
             after.workflow_status = "running"
             after.workflow_gate = None
             after.workflow_pause = None
             shot.workflow_gate = None
-            if shot.id in keyframe_invalidated:
-                # Design/reference edits must not delete expensive keyframe
-                # images or the user's keyframe prompts.  Mark downstream video
-                # state stale and let the user retry/regenerate explicitly.
-                shot.plan_stale = True
-            elif shot.id in prompt_invalidated:
+            if shot.id in prompt_invalidated:
                 if shot.plan is None:
                     # Clearing the plan is not a prompt edit: retain fixed
                     # frames, but require plan_shot before any generation.
@@ -769,17 +742,7 @@ def apply_changes(project: Project, changes: ProjectChanges) -> Project:
         editable_changed = _editable_project_snapshot(
             project
         ) != _editable_project_snapshot(candidate)
-        keyframe_edit_shots = frozenset(
-            shot_id
-            for shot_id, shot_changes in changes.shots.items()
-            if "keyframes" in shot_changes.model_fields_set
-            and shot_changes.keyframes is not None
-        )
-        _invalidate_changed_shots(
-            project,
-            candidate,
-            keyframe_edit_shots=keyframe_edit_shots,
-        )
+        _invalidate_changed_shots(project, candidate)
 
         if editable_changed:
             candidate.revision += 1

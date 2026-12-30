@@ -489,7 +489,10 @@ The user message is a JSON object with a `task` field:
   `beat`, `continuity`, `characters`, `dialogue`, `duration` and
   `scene_reference_shots` are editable design fields. You may change any field
   allowed by `ProjectChanges`; the user's request and the current project file
-  decide what needs to change. Keyframe prompts can
+  decide what needs to change. When you change design fields for a shot that
+  already has `plan.prompt` or `storyboard_prompt`, also update those prompt
+  fields in the same edit so the video prompt continues to match the shot
+  design; do not leave the old video prompt behind. Keyframe prompts can
   only be edited when keyframes already exist; a reused first frame and a
   first-only shot have no editable corresponding prompt. The keyframe reference
   list is `shots.<shot_id>.keyframes.reference_image_ids`; reference assets use

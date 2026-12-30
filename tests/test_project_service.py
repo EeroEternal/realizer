@@ -4087,7 +4087,7 @@ def test_new_flow_edits_invalidate_prompt_or_keyframes_by_scope(tmp_path):
         assert design_edited.shots[0].keyframes == keyframes
         assert design_edited.shots[0].workflow_status == "prompt_ready"
         assert design_edited.shots[0].plan is not None
-        assert design_edited.shots[0].plan_stale is True
+        assert design_edited.shots[0].plan_stale is False
         assert design_edited.shots[0].stale is True
         assert design_edited.workflow_gate is None
 
