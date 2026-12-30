@@ -269,3 +269,30 @@ def test_temporal_tracker_follows_measured_shift_not_target(monkeypatch):
     wrong = projection_error("test", tracks, temporal=True)
     assert wrong["samples"][-1]["median_px"] == pytest.approx(96, abs=0.1)
     assert wrong["samples"][-1]["matched"] == good["samples"][-1]["matched"]
+
+
+@pytest.mark.parametrize(
+    "stride, indices", [(3, [0, 3, 4]), (2, [0, 2, 4]), (10, [0, 4])]
+)
+def test_sampled_pan_includes_last_frame_at_actual_time(monkeypatch, stride, indices):
+    from realizer.film_camera_eval import compare_track, measure
+
+    image = np.random.default_rng(7).integers(0, 256, (160, 672, 3), dtype=np.uint8)
+
+    class Capture:
+        frames = iter(np.roll(image, i * 2, axis=1) for i in range(5))
+
+        def read(self):
+            frame = next(self.frames, None)
+            return frame is not None, frame
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda path: Capture())
+    result = measure("pan", stride, trace=True)
+    assert result["trace_times"] == [i / 4 for i in indices]
+    assert result["x_pct"] == pytest.approx(100 * 8 / 672, abs=0.03)
+    assert result["x_linear_max_error_pct"] < 0.03
+    reference = {"x_trace_pct": [0, 100 * 8 / 672], "inlier_pct": 100}
+    assert compare_track(reference, result)["x_rmse_pct"] < 0.03

@@ -26,11 +26,17 @@ def estimate_step(previous, image, mask=None):
 
 def motion(frames, *, trace=False):
     """Accumulate robust similarity transforms. Camera-right should shift scenery left."""
+    return _indexed_motion(enumerate(frames), trace=trace)
+
+
+def _indexed_motion(frames, *, trace):
+    indices = []
     total = np.eye(3)
     fractions = []
     horizontal = [0.0]
     previous = None
-    for image in frames:
+    for index, image in frames:
+        indices.append(index)
         h, w = image.shape
         if previous is not None:
             if image.shape != previous.shape:
@@ -46,10 +52,18 @@ def motion(frames, *, trace=False):
     dx, dy, _ = total @ center - center
     # Image-plane diagnostics for a level, constant-speed lateral shot only.
     # Reverse travel is measured relative to the observed net direction.
-    linear = np.linspace(0, horizontal[-1], len(horizontal))
+    times = np.asarray(indices) / indices[-1]
+    linear = times * horizontal[-1]
     backtrack = (np.abs(np.diff(horizontal)).sum() - abs(horizontal[-1])) / 2
     return {
-        **({"x_trace_pct": [float(x) for x in horizontal]} if trace else {}),
+        **(
+            {
+                "x_trace_pct": [float(x) for x in horizontal],
+                "trace_times": times.tolist(),
+            }
+            if trace
+            else {}
+        ),
         "x_pct": round(float(100 * dx / w), 2),
         "y_pct": round(float(100 * dy / h), 2),
         "zoom_pct": round(float(100 * (np.linalg.norm(total[:2, 0]) - 1)), 2),
@@ -117,28 +131,34 @@ def measure(path, stride=3, *, anchor=None, trace=False):
 
     endpoints = []
 
+    def gray(frame):
+        h, w = frame.shape[:2]
+        small = cv2.resize(
+            frame, (672, round(672 * h / w)), interpolation=cv2.INTER_AREA
+        )
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
     def sampled():
         i = 0
+        last = None
         while True:
             ok, frame = cap.read()
             if not ok:
-                return
-            if anchor is not None:
-                if i == 0:
-                    endpoints.append(frame)
-                    endpoints.append(frame)
-                else:
-                    endpoints[-1] = frame
+                break
+            if i == 0 and anchor is not None:
+                endpoints.append(frame)
+            last = frame
             if i % stride == 0:
-                h, w = frame.shape[:2]
-                small = cv2.resize(
-                    frame, (672, round(672 * h / w)), interpolation=cv2.INTER_AREA
-                )
-                yield cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                yield i, gray(frame)
             i += 1
+        if last is not None:
+            if anchor is not None:
+                endpoints.append(last)
+            if (i - 1) % stride:
+                yield i - 1, gray(last)
 
     try:
-        result = motion(sampled(), trace=trace)
+        result = _indexed_motion(sampled(), trace=trace)
         if anchor is not None:
             first, last = (cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in endpoints)
             result["anchor"] = anchor_motion(first, last, anchor)
@@ -155,7 +175,10 @@ def compare_track(reference, candidate):
 
     def curve(row):
         values = row["x_trace_pct"]
-        return np.interp(x, np.linspace(0, 1, len(values)), values)
+        times = row.get("trace_times")
+        if times is None:
+            times = np.linspace(0, 1, len(values))
+        return np.interp(x, times, values)
 
     error = curve(candidate) - curve(reference)
     return {
