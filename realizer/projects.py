@@ -742,19 +742,10 @@ def _invalidate_changed_shots(
             after.workflow_pause = None
             shot.workflow_gate = None
             if shot.id in keyframe_invalidated:
-                if keyframes_changed:
-                    # The edit explicitly supplied new keyframe prompts or
-                    # reference ids.  Preserve that authoritative keyframe edit
-                    # instead of clearing it and letting the next planner
-                    # silently restore the old references.
-                    shot.plan_stale = True
-                else:
-                    shot.keyframes = None
-                    shot.plan = None
-                    shot.storyboard_prompt = None
-                    shot.plan_stale = True
-                    shot.status = "needs_plan"
-                    shot.workflow_status = "needs_keyframes"
+                # Design/reference edits must not delete expensive keyframe
+                # images or the user's keyframe prompts.  Mark downstream video
+                # state stale and let the user retry/regenerate explicitly.
+                shot.plan_stale = True
             elif shot.id in prompt_invalidated:
                 if shot.plan is None:
                     # Clearing the plan is not a prompt edit: retain fixed
