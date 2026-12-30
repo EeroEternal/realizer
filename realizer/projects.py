@@ -762,6 +762,17 @@ def apply_changes(project: Project, changes: ProjectChanges) -> Project:
             project
         ) != _editable_project_snapshot(candidate)
         _invalidate_changed_shots(project, candidate)
+        for shot in candidate.shots:
+            if (
+                shot.workflow_status == "needs_keyframes"
+                and shot.keyframes is not None
+                and _keyframes_complete(shot)
+            ):
+                shot.workflow_status = (
+                    "prompt_ready"
+                    if shot.plan is not None and not shot.plan_stale
+                    else "keyframes_reviewed"
+                )
 
         if editable_changed:
             candidate.revision += 1

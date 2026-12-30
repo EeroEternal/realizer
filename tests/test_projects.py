@@ -920,6 +920,7 @@ def test_redact_absolute_paths_removes_unc_and_unquoted_whitespace_paths():
 
 def test_apply_keyframe_prompt_edit_preserves_keyframe_media():
     project = Project.model_validate(_project_payload())
+    project.shots[0].workflow_status = "needs_keyframes"
     project.shots[0].keyframes = KeyframeSet(
         mode="first_last",
         first_frame="shots/shot_1/first.png",
@@ -1230,3 +1231,4 @@ def test_apply_keyframe_mode_edit_switches_to_first_only():
     assert result.shots[0].keyframes is not None
     assert result.shots[0].keyframes.mode == "first_only"
     assert result.shots[0].keyframes.first_prompt == "First prompt"
+    assert result.shots[0].workflow_status in {"keyframes_reviewed", "prompt_ready"}
