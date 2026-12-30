@@ -2363,6 +2363,12 @@ function keyframeWorkflowProblem(shot) {
   }
   const gate = record(shot.workflow_gate);
   if (gate?.pause) return "关键帧流程已暂停，请先处理暂停原因。";
+  const kf = record(shot.keyframes);
+  if (kf) {
+    const complete = Boolean(kf.first_frame_url)
+      && (kf.mode !== "first_last" || Boolean(kf.last_frame_url));
+    if (!complete) return "关键帧不完整，请先重试缺失的首帧或尾帧。";
+  }
   if (record(shot.keyframes) && shot.workflow_status === "needs_keyframes") {
     return "关键帧尚未完成评审，请先处理关键帧。";
   }

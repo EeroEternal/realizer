@@ -2352,3 +2352,29 @@ test("workflow reference cards can delete an existing reference asset", async ()
     "/api/projects/project-1/workflow/references/scene%3A0%3Awide",
   );
 });
+
+
+test("incomplete first_last keyframes block video generation", async () => {
+  const project = makeProductionProject();
+  project.shots[0] = {
+    ...project.shots[0],
+    workflow_status: "prompt_ready",
+    keyframes: {
+      mode: "first_last",
+      first_frame_url: "/api/projects/project-1/media/shots/shot_1/first.png",
+      last_frame_url: null,
+      first_prompt: "first",
+      last_prompt: "last",
+      reference_image_ids: [],
+      first_source: "generated",
+      last_source: "generated",
+    },
+  };
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=shots&shot=shot_1",
+  });
+  const button = byId(harness.app, "generate-shot-shot_1");
+  assert.equal(button.disabled, true);
+  assert.match(button.title, /关键帧不完整/);
+});

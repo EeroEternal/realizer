@@ -667,6 +667,17 @@ def _changed_scene_indexes(
     return changed
 
 
+def _keyframes_complete(shot: ProjectShot) -> bool:
+    keyframes = shot.keyframes
+    if keyframes is None:
+        return True
+    if not keyframes.first_frame:
+        return False
+    if keyframes.mode == "first_last" and not keyframes.last_frame:
+        return False
+    return True
+
+
 def _invalidate_changed_shots(before: Project, after: Project) -> None:
     old_shots = {shot.id: shot for shot in before.shots}
     old_dependencies = _frame_dependencies(before.shots)
@@ -732,6 +743,10 @@ def _invalidate_changed_shots(before: Project, after: Project) -> None:
                     # allow generation with exactly the saved text.
                     shot.plan_stale = False
                     shot.workflow_status = "prompt_ready"
+        if shot.keyframes is not None and not _keyframes_complete(shot):
+            # Preserve the missing-frame state so the UI requires retrying the
+            # unfinished keyframe instead of allowing video generation.
+            shot.workflow_status = "needs_keyframes"
 
 
 def apply_changes(project: Project, changes: ProjectChanges) -> Project:
