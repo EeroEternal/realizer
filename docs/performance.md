@@ -53,3 +53,24 @@ uv run --extra performance realizer-performance data/run/master.mp4 --model data
 工具在前后各半秒内搜索下颌张开程度与对白响度变化的相关峰。audio_lag_ms 为正表示声音较晚，负值表示声音较早，分辨率约为一帧。绝对偏差超过 100 毫秒时返回 check_offset，否则为 near_zero。没有传入对白时返回 no_dialogue。对白过短、嘴部动作不足、缺失太多或相关峰不明确时返回 inconclusive。即使相关性很高，也不能证明每个音素匹配。程序不会自动移动音轨或淘汰候选。
 
 《末班渡轮》第二镜实测覆盖 124 帧，嘴角信号在第 4.333 秒达到峰值。该镜头没有明确说话动作，配入无关对白后返回 inconclusive。用已知延迟的模拟嘴部动作验证了提前、同步和滞后三种情形，尚未用带人工同步标注的真人对白评估误差。
+
+## 修复单人对白特写
+
+先按上文准备 `data/models/face.task`。下面的命令使用 CPU、FFmpeg 和本地 GFPGAN 1.4 ONNX 权重。模型文件单独存放，需自行确认使用许可。
+
+```bash
+curl -fLsS https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx -o data/models/gfpgan_1.4.onnx
+echo 'accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385  data/models/gfpgan_1.4.onnx' | sha256sum -c -
+uv run --extra performance --with onnxruntime --with Pillow python -m realizer.film_face_restore data/shot.mp4 \
+  --weights data/models/gfpgan_1.4.onnx --strength 0.56 --out data/restored.mp4
+```
+
+输入应为固定帧率、宽高为偶数、音轨可封装进 MP4 的单个连续镜头。工具在原分辨率下输出 H.264 并复制音轨。已有输出文件不会被覆盖。宽景中人脸较小或有前景人物时，可追加 `--roi 766 242 640 480`，四个数依次是原画面内检测区域的左上角横坐标、纵坐标、宽、高，单位均为像素。区域须覆盖演员在整个镜头中的运动范围。任何一帧检测不到唯一人脸都会中止并报告帧号。工具不判断演员身份，切镜前应先分段。
+
+每帧按眼睛、鼻尖和嘴角对齐。工具用光流对齐前后各两帧，降低遮挡区域的权重，并减弱眼睛和嘴部的修复，以保留眨眼和发音动作。`--strength` 的范围为 0 到 1。较高数值可能改变五官和牙齿，需对照原片检查。
+
+### 《茶未凉》车窗重拍记录
+
+这次试拍使用重新制作的首帧，独立于[冻结基准](experiments/magi2_local_benchmark.md)。MAGI-2 NVFP4 的配置为 1280×720、12 步、seed 1951、5 秒、12.5 fps。将结果插帧至 24 fps 后，从第 2 帧开始取 102 帧（从 0 计数）。该条素材的 SyncNet 检测显示声音约晚 40 ms，因此音频从第 3 帧对应的位置开始截取。导出后重新测得偏移为 0 ms。其他素材需要独立测量。
+
+成片采用车窗重拍镜头和轻度修复的老人特写。与旧首帧的 SFace 相似度中位数从原镜头的 0.916 降到重拍的 0.773（每 3 帧采样，共 34 帧）。重拍改变了表情和部分面部特征，比较时应同时检查人物连续性与高清细节。
