@@ -802,3 +802,47 @@ python -m realizer.film_plate_eval gate124/manifest.json candidate.mp4
 | 0.65 | 1.547 | 0.466 |
 
 四个种子都在 0.65 时取得本组最小动态误差。只在同一布景上做了比较，建议将 0.65 作为有可靠动态参考时的试验值。原始两条静态引导样片换机复跑后 MP4 校验和一致。
+
+## 从已完成的电影报告提出另一版剪辑
+
+`realizer.film_sequence` 在本地读取 `realizer-film` 生成的 `report.json`。从生成时的工作目录运行，保留原来的素材路径。先准备上文的 MediaPipe 和 SFace 权重。输出目录必须是新目录。
+
+```bash
+uv run --extra performance --extra cast python -m realizer.film_sequence \
+  data/movie/report.json data/movie/sequence.json --out data/movie/review-1
+```
+
+下例中的镜号从 1 开始。将候选名换成报告内实际的 `takes[].name`，肖像路径相对策略文件解析。也可复用项目演员的 `portraits`。
+
+```json
+{
+  "width": 32,
+  "initial": {"elder": "home"},
+  "portraits": {"elder": ["elder.png"]},
+  "shots": {
+    "1": {"takes": {
+      "a": {"updates": {"cup": "down"}},
+      "b": {"updates": {"cup": "raised"}}
+    }},
+    "2": {"locked": true},
+    "3": {"actor": "elder", "require_closure": true, "takes": {
+      "a": {
+        "requires": {"cup": "down", "elder": "home"},
+        "once": ["farewell-wave"],
+        "roi": [766, 242, 640, 480],
+        "visible": [0, 49],
+        "closures": [{"frame": 17, "phone": "p"}]
+      },
+      "b": {"reject": "上次审片发现牙齿闪烁"}
+    }}
+  }
+}
+```
+
+- 只选通过检查且仍在磁盘上的合格版本。作为后镜锚点的镜头和复用的镜头会锁定。其他人工确认的版本请设 `locked`。一旦填写某镜的 `takes`，未列出的候选不参与。道具、位置、一次性动作和瑕疵来自标注，无法从像素自动推断。
+- `roi` 是检测区域的左上角坐标及宽高。`visible` 按原素材从第 0 帧起计，含起始帧、不含结束帧。每三帧取一次身份样本，覆盖率至少 70%。可设 `minimum_similarity` 约束相似度第十百分位。每帧取与所有参考图匹配的最大余弦相似度。用同一组参考图比较各候选。
+- 对普通话或英语，可标注 b、p、m 的起音帧。英文原声也可在候选中用 `"english": "Bye, Mom."` 代替 `closures`，用 PocketSphinx 对齐。仅针对片中可见说话者，后配音须先另行对齐。检查约 45 毫秒窗口内的最小唇间距与嘴宽之比（默认上限 0.05），以及随后约 250 毫秒内是否张口。阈值是实验参数，不能证明所有音节自然。对没有双唇音的台词不要设置 `require_closure`。
+- 在原评分上，身份偏差按 20 倍的余弦距离扣分，闭唇按平均间距与上限的比例最多扣 5 分。同一演员跨镜头的特征距离另乘 15 扣分。束搜索最多保留 `width` 条路径，分数相同时优先保留原选。查看 `review.json` 中的排除理由、`blocked_at` 和 `pruned`。发生剪枝时不能保证全局最优。
+- 增加 `--render` 会调用已有混音器生成独立的 `preview.mp4` 和时间线。预览不会修改原始报告、审批或线上影片。检查替换镜头的光线、服装和对白，再决定是否采用。
+
+在《茶未凉》23 段回放中，给 29 个候选相同的基础分。单张旧参考图偏向有瑕疵的旧版。补充高清参考图并人工排除两个已知瑕疵版本后，车窗重拍与修复版的相似度中位数分别为 0.891 和 0.880。两次实验的参考集不同，不能把差值当作模型提升。
