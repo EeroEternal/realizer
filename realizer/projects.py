@@ -861,7 +861,7 @@ def diff_changes(
                 )
         old_keyframes = old_shot.get("keyframes") or {}
         new_keyframes = new_shot.get("keyframes") or {}
-        for field in ("first_prompt", "last_prompt", "reference_image_ids"):
+        for field in ("mode", "first_prompt", "last_prompt", "reference_image_ids"):
             _append_diff(
                 entries,
                 f"{path}.keyframes.{field}",

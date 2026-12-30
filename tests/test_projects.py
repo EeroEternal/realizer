@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from realizer.workflow import KeyframeSet
 
 from realizer.projects import (
+    diff_changes,
     NewShot,
     Project,
     ProjectAttempt,
@@ -1232,3 +1233,27 @@ def test_apply_keyframe_mode_edit_switches_to_first_only():
     assert result.shots[0].keyframes.mode == "first_only"
     assert result.shots[0].keyframes.first_prompt == "First prompt"
     assert result.shots[0].workflow_status in {"keyframes_reviewed", "prompt_ready"}
+
+
+def test_diff_includes_keyframe_mode_change():
+    project = _production_project()
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_last",
+        first_frame="shots/shot_1/first.png",
+        last_frame="shots/shot_1/last.png",
+        first_source="generated",
+        last_source="generated",
+        first_prompt="First prompt",
+        last_prompt="Last prompt",
+    )
+
+    diff = diff_changes(
+        project,
+        ProjectChanges(shots={"shot_1": {"keyframes": {"mode": "first_only"}}}),
+    )
+    assert any(
+        entry["path"] == "shots.shot_1.keyframes.mode"
+        and entry["before"] == "first_last"
+        and entry["after"] == "first_only"
+        for entry in diff
+    )
