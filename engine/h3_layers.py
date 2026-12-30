@@ -90,6 +90,7 @@ def actor_spec(spec):
     if not isinstance(spec, dict) or set(spec) - {
         "box",
         "end_box",
+        "track_boxes",
         "strength",
         "adaptive",
     }:
@@ -100,7 +101,15 @@ def actor_spec(spec):
     box = spec.get("box")
     end = spec.get("end_box", box)
     strength = spec.get("strength", 1.0)
-    for rect in (box, end):
+    boxes = (box, end)
+    if "track_boxes" in spec:
+        if "box" in spec or "end_box" in spec:
+            raise ValueError("cannot mix a face track with endpoint boxes")
+        boxes = spec["track_boxes"]
+        if not isinstance(boxes, list) or not 2 <= len(boxes) <= 512:
+            raise ValueError("expected 2 to 512 uniformly spaced face boxes")
+        box, end = boxes[0], boxes[-1]
+    for rect in boxes:
         if (
             not isinstance(rect, (list, tuple))
             or len(rect) != 4
@@ -108,9 +117,19 @@ def actor_spec(spec):
             or not (0 <= rect[0] < rect[2] <= 1 and 0 <= rect[1] < rect[3] <= 1)
         ):
             raise ValueError("expected normalized face boxes")
+        if "track_boxes" in spec and min(rect[2] - rect[0], rect[3] - rect[1]) < 1e-5:
+            raise ValueError("face box too small")
     if type(strength) not in (int, float) or not 0 <= strength <= 2:
         raise ValueError("actor strength must be in [0,2]")
     return box, end, strength
+
+
+def sample_track(boxes, frames, device):
+    """Use the same normalized time axis in actor layers and the face refiner."""
+    rect = torch.tensor(boxes, device=device, dtype=torch.float32)
+    return nn.functional.interpolate(
+        rect.T[None], size=frames, mode="linear", align_corners=True
+    )[0].T
 
 
 def actor_mask(positions, spec):
@@ -121,10 +140,14 @@ def actor_mask(positions, spec):
         values, index = axis.unique(sorted=True, return_inverse=True)
         axes.append((index.float(), len(values)))
     (t, frames), (y, height), (x, width) = axes
-    rect = torch.tensor([box, end], dtype=torch.float32, device=positions.device)
-    left, top, right, bottom = torch.lerp(
-        rect[0], rect[1], (t / max(1, frames - 1))[:, None]
-    ).unbind(-1)
+    if "track_boxes" in spec:
+        rect = sample_track(spec["track_boxes"], frames, positions.device)
+        left, top, right, bottom = rect.index_select(0, t.long()).unbind(-1)
+    else:
+        rect = torch.tensor([box, end], dtype=torch.float32, device=positions.device)
+        left, top, right, bottom = torch.lerp(
+            rect[0], rect[1], (t / max(1, frames - 1))[:, None]
+        ).unbind(-1)
     x, y = (x + 0.5) / width, (y + 0.5) / height
     return feather_box(x, y, left, top, right, bottom) * strength
 

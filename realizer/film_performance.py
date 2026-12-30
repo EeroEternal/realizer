@@ -220,7 +220,16 @@ def phrase_timing(samples, audio, fps, phones, width, height):
     return phrases
 
 
-def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, face_boxes=False, vad_model: Path | None = None, phones=None) -> dict:
+def restore_face_coordinates(face, roi, width, height):
+    """Map crop landmarks to the original normalized frame, including relative depth."""
+    x, y, w, h = roi
+    for point in face:
+        point.x = (x + point.x * w) / width
+        point.y = (y + point.y * h) / height
+        point.z *= w / width
+
+
+def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, face_boxes=False, face_roi=None, vad_model: Path | None = None, phones=None) -> dict:
     import cv2
     import mediapipe as mp
 
@@ -243,6 +252,12 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
                 ok, frame = capture.read()
                 if not ok:
                     break
+                if face_roi is not None:
+                    x, y, w, h = face_roi
+                    height, width = frame.shape[:2]
+                    if min(x, y) < 0 or min(w, h) <= 0 or x + w > width or y + h > height:
+                        raise ValueError("face ROI outside source frame")
+                    frame = frame[y:y + h, x:x + w]
                 scale = min(1, 768 / max(frame.shape[:2]))
                 frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 image = mp.Image(
@@ -256,6 +271,8 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
                 samples.append({k: round(v, 4) if v is not None else None for k, v in sample.items()})
                 if (lips or face_boxes) and len(result.face_landmarks) == 1:
                     face = result.face_landmarks[0]
+                    if face_roi is not None:
+                        restore_face_coordinates(face, face_roi, width, height)
                     if lips:
                         samples[-1]["lips"] = [(face[i].x, face[i].y, face[i].z) for i in (61,291,13,14)]
                     if face_boxes:
@@ -339,21 +356,30 @@ def export_aligned(video: Path, dialogue: Path, output: Path, report: dict) -> d
 
 def face_condition(samples, share):
     """Build an H3 condition from one visible face on an uncut rehearsal."""
-    if not 0 < share <= 1 or len(samples) < 2:
+    if not 0 < share <= 1:
         raise ValueError("expected 0 < face share <= 1 and at least two frames")
+    return {"track_boxes": face_track(samples), "temporal_share": share}
+
+
+def face_track(samples):
+    if len(samples) < 2:
+        raise ValueError("expected at least two frames")
     boxes = []
     for i, sample in enumerate(samples):
         if not sample.get("face_box"):
             raise ValueError(f"missing unique face on frame {i}")
-        box = np.asarray(sample["face_box"], dtype=float).clip(0, 1)
-        if box.shape != (4,) or not np.isfinite(box).all() or min(box[2:] - box[:2]) < 1e-5:
+        box = np.asarray(sample["face_box"], dtype=float)
+        if box.shape != (4,) or not np.isfinite(box).all():
+            raise ValueError(f"invalid face region on frame {i}")
+        box = box.clip(0, 1)
+        if min(box[2:] - box[:2]) < 1e-5:
             raise ValueError(f"invalid face region on frame {i}")
         boxes.append(box)
     # Keep the endpoints and uniform timing for long shots.
     timeline = np.linspace(0, len(boxes) - 1, min(len(boxes), 512))
     coords = np.stack([np.interp(timeline, np.arange(len(boxes)), axis)
                        for axis in np.asarray(boxes).T], axis=1)
-    return {"track_boxes": coords.tolist(), "temporal_share": share}
+    return coords.tolist()
 
 
 def main() -> int:
@@ -364,6 +390,9 @@ def main() -> int:
     cli.add_argument("--vad-model", type=Path, help="optional 16 kHz Silero VAD model")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--aligned", type=Path, help="new video with only the aligned dialogue track")
+    cli.add_argument("--face-roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
+                     help="detect a single speaker inside a source pixel rectangle")
+    cli.add_argument("--actor-strength", type=float, help="export tracked H3 actor memory region, 0 < strength <= 2")
     cli.add_argument("--face-share", type=float, help="export tracked H3 refiner condition, 0 < share <= 1")
     cli.add_argument("--transcript", help="exact English words for local phoneme-guided lip adjustment")
     cli.add_argument(
@@ -372,6 +401,8 @@ def main() -> int:
     )
     cli.add_argument("--retime-onsets", action="store_true", help="locally delay early phrase-opening vowels")
     args = cli.parse_args()
+    if args.actor_strength is not None and not 0 < args.actor_strength <= 2:
+        cli.error("--actor-strength must be in (0, 2]")
     if args.retime_onsets and not args.preserve_audio:
         cli.error("--retime-onsets requires --preserve-audio")
     if args.preserve_audio and (
@@ -388,9 +419,17 @@ def main() -> int:
         cli.error("output already exists")
     try:
         result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript),
-                         vad_model=args.vad_model, face_boxes=args.face_share is not None)
+                         vad_model=args.vad_model, face_roi=args.face_roi,
+                         face_boxes=args.face_share is not None or args.actor_strength is not None)
+        if args.face_roi is not None:
+            result["face_roi"] = args.face_roi
         if args.face_share is not None:
             result["refiner"] = face_condition(result["samples"], args.face_share)
+        if args.actor_strength is not None:
+            result["actor_region"] = {
+                "track_boxes": face_track(result["samples"]),
+                "strength": args.actor_strength,
+            }
         if args.transcript:
             from .film_visemes import render_visemes
 
@@ -402,7 +441,7 @@ def main() -> int:
             if args.retime_onsets:
                 reviewed = analyze(
                     args.aligned, args.model, args.aligned, lips=True,
-                    vad_model=args.vad_model, phones=result["aligned"]["phones"],
+                    vad_model=args.vad_model, face_roi=args.face_roi, phones=result["aligned"]["phones"],
                 )
                 result["output_timing"] = {
                     "full": reviewed["lip_timing"], "phrases": reviewed["phrases"]
