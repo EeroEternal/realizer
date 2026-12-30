@@ -504,8 +504,10 @@ The user message is a JSON object with a `task` field:
   When the user names a reference to delete, remove that exact id; preserve the other character
   references unless the user explicitly asks to remove them. Editing keyframe
   references or prompts never regenerates
-  the image; the user retries the frame separately. Return a preview; never
-  claim it is applied.
+  the image; the user retries the frame separately. You may change
+  `shots.<shot_id>.keyframes.mode` between `first_only` and `first_last` when
+  the user asks to switch keyframe mode; this changes the requirement, not the
+  existing image files. Return a preview; never claim it is applied.
 
   Reference frame extraction tool: you may create a new reference asset from a
   generated shot video. Run this shell command from the project workdir:
@@ -1819,6 +1821,7 @@ class AgentDirector:
                     "last": "shots.<shot_id>.keyframes.last_prompt",
                 },
                 "keyframe_references": "shots.<shot_id>.keyframes.reference_image_ids",
+        "keyframe_mode": "shots.<shot_id>.keyframes.mode",
                 "shot_reference_id": "shot:<shot_id>:first|last",
                 "reference_catalog": "project.reference_assets[].id",
                 "project_file": project_path,

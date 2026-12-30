@@ -340,6 +340,7 @@ class ShotPromptChanges(BaseModel):
 class KeyframePromptChanges(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["first_only", "first_last"] | None = None
     first_prompt: str | None = None
     last_prompt: str | None = None
     reference_image_ids: list[str] | None = None
@@ -447,6 +448,7 @@ def _editable_shot_dump(shot: ProjectShot) -> dict[str, Any]:
     )
     dump["keyframes"] = (
         {
+            "mode": shot.keyframes.mode,
             "first_prompt": shot.keyframes.first_prompt,
             "last_prompt": shot.keyframes.last_prompt,
             "reference_image_ids": list(shot.keyframes.reference_image_ids),
@@ -545,6 +547,8 @@ def _apply_change_fields(project: Project, changes: ProjectChanges) -> None:
                 raise ProjectValidationError(
                     f"shot {shot_id} has no keyframes to edit"
                 )
+            if keyframe_changes.mode is not None:
+                shot.keyframes.mode = keyframe_changes.mode
             first_prompt = keyframe_changes.first_prompt
             if first_prompt is not None and first_prompt.strip():
                 if shot.keyframes.first_source != "generated":

@@ -1646,3 +1646,32 @@ def test_opencode_review_uses_shared_session_for_images(tmp_path):
     assert review.accepted is True
     assert runtime.calls
     assert runtime.calls[0][1] == [candidate.resolve()]
+
+
+def test_edit_project_can_switch_keyframe_mode():
+    content = json.dumps(
+        {
+            "reply": "Switched to first_only.",
+            "changes": {"shots": {"shot_11": {"keyframes": {"mode": "first_only"}}}},
+        }
+    )
+    runtime = ScriptedRuntime([content])
+    director = AgentDirector(
+        Settings(agent_model="test", h3_provider="mock"),
+        runtime=ScriptedRuntime([]),
+        editor_runtime=runtime,
+    )
+
+    result = asyncio.run(
+        director.edit_project(
+            {"title": "Film", "shots": [{"id": "shot_11", "beat": "A beat"}]},
+            "把 shot_11 改成只生成首帧",
+            [],
+        )
+    )
+
+    assert result["changes"]["shots"]["shot_11"]["keyframes"]["mode"] == "first_only"
+    payload = json.loads(runtime.calls[0][0][runtime.calls[0][0].index("{") :])
+    assert payload["edit_contract"]["keyframe_mode"] == (
+        "shots.<shot_id>.keyframes.mode"
+    )

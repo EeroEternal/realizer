@@ -1207,3 +1207,26 @@ def test_explicit_keyframe_edit_survives_design_and_scene_reference_changes():
     assert result.shots[1].keyframes is not None
     assert result.shots[1].keyframes.first_prompt == "New prompt"
     assert result.shots[1].keyframes.reference_image_ids == ["shot:shot_1:last"]
+
+
+def test_apply_keyframe_mode_edit_switches_to_first_only():
+    project = _production_project()
+    project.shots[0].keyframes = KeyframeSet(
+        mode="first_last",
+        first_frame="shots/shot_1/first.png",
+        last_frame="shots/shot_1/last.png",
+        first_source="generated",
+        last_source="generated",
+        first_prompt="First prompt",
+        last_prompt="Last prompt",
+        reference_image_ids=["scene:0:wide"],
+    )
+
+    result = apply_changes(
+        project,
+        ProjectChanges(shots={"shot_1": {"keyframes": {"mode": "first_only"}}}),
+    )
+
+    assert result.shots[0].keyframes is not None
+    assert result.shots[0].keyframes.mode == "first_only"
+    assert result.shots[0].keyframes.first_prompt == "First prompt"
