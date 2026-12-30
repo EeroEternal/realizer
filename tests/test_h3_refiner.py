@@ -246,3 +246,83 @@ def test_aligned_crop_uses_requested_frames(grid):
     aligned = aligned_crops(rgb, torch.zeros(2, 3, 3, 2), torch.tensor([3, 1]))
     assert aligned.shape == (2, 3, 3, 3)
     assert (aligned[0] == 3).all() and (aligned[1] == 1).all()
+
+
+def test_face_track_follows_moving_tokens_and_keeps_prefix(grid):
+    spec = {"track_boxes": [[0, 0, 0.5, 1], [0.5, 0, 1, 1]], "temporal_share": 1.0}
+    cond = prepare_condition("face", spec, grid)
+    mask = cond[0].view(3, 2, 4)
+    assert mask[0, 0].tolist() == [1, 1, 0, 0]
+    assert mask[2, 0].tolist() == [0, 0, 1, 1]
+    head = make_head("face", 8, 8, 8)
+    with torch.no_grad():
+        head.reduce.weight.copy_(torch.eye(8))
+        head.expand.weight.zero_()
+        head.expand.weight[:, :8].copy_(torch.eye(8))
+    x = torch.zeros(2, 3, 2, 4, 8)
+    for t in range(3):
+        x[:, t, :, t] = t + 1.0
+        x[:, t, :, t + 1] = t + 6.0
+    x[1] *= 10
+    hidden = torch.cat([torch.zeros(2, 3, 8), x.reshape(2, -1, 8)], 1).requires_grad_()
+    out = torch.zeros_like(hidden)
+    refine_video(out, hidden, torch.arange(27), head, *cond)
+    assert not out[:, :3].any()
+    result = out[:, 3:].view_as(x)
+    for t in range(3):
+        torch.testing.assert_close(result[0, t, :, t], torch.full((2, 8), 2.0))
+        torch.testing.assert_close(result[0, t, :, t + 1], torch.full((2, 8), 7.0))
+    torch.testing.assert_close(result[1], result[0] * 10)
+    assert not result[:, mask == 0].any()
+    result[0, 0, 0, 0].sum().backward()
+    assert hidden.grad.isfinite().all()
+    assert hidden.grad[0, -6].abs().sum() > 0
+    assert not hidden.grad[1].any()
+
+
+def test_scale_and_occlusion_do_not_darken_constant_track(grid):
+    from engine.h3_refiner import aligned_mean
+
+    spec = {
+        "track_boxes": [[0, 0, 0.5, 0.5], [0.2, 0.1, 0.9, 0.95], [0.7, 0.4, 0.99, 0.8]],
+        "temporal_share": 0.3,
+    }
+    field, frames, _, grids = prepare_condition("face", spec, grid)
+    z = torch.ones(2, frames, 8, 3)
+    torch.testing.assert_close(aligned_mean(z, field.view(1, frames, 8, 1), grids), z)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"track_boxes": []},
+        {"track_boxes": [[0, 0, 1, 1]] * 2, "box": [0, 0, 1, 1]},
+        {"track_boxes": [[0, 0, 1, 1], [-0.2, 0, 0.5, 1]]},
+        {"track_boxes": [[0, 0, 1, 1]] * 2, "temporal_share": 0},
+    ],
+)
+def test_invalid_face_tracks(grid, invalid):
+    with pytest.raises(ValueError):
+        parse_condition("face", {"temporal_share": 0.4, **invalid})
+
+
+def test_stationary_track_preserves_fractional_box_features(grid):
+    spec = {"track_boxes": [[0.11, 0.04, 0.93, 0.89]] * 2, "temporal_share": 0.35}
+    field, frames, share, grids = prepare_condition("face", spec, grid)
+    head = make_head("face", 8, 4, 8)
+    torch.nn.init.normal_(head.expand.weight)
+    x = torch.randn(2, 24, 8)
+    torch.testing.assert_close(
+        head(x, field, frames, share, grids), head(x, field, frames, share)
+    )
+
+
+def test_track_from_cached_crops_checks_frame_order(grid):
+    from eval_face_track import follow
+
+    centers = torch.linspace(-0.2, 0.2, 22)[:, None, None, None].expand(22, 3, 3, 2)
+    track = follow([0.25, 0.25, 0.75, 0.75], centers, torch.arange(22))
+    assert track[0] == pytest.approx([0.15, 0.15, 0.65, 0.65])
+    assert track[-1] == pytest.approx([0.35, 0.35, 0.85, 0.85])
+    with pytest.raises(ValueError, match="22 frames"):
+        follow([0.25, 0.25, 0.75, 0.75], centers, torch.arange(22).flip(0))

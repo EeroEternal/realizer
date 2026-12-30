@@ -337,6 +337,25 @@ def export_aligned(video: Path, dialogue: Path, output: Path, report: dict) -> d
     return {"file": str(output), "dialogue_shift_ms": -lag}
 
 
+def face_condition(samples, share):
+    """Build an H3 condition from one visible face on an uncut rehearsal."""
+    if not 0 < share <= 1 or len(samples) < 2:
+        raise ValueError("expected 0 < face share <= 1 and at least two frames")
+    boxes = []
+    for i, sample in enumerate(samples):
+        if not sample.get("face_box"):
+            raise ValueError(f"missing unique face on frame {i}")
+        box = np.asarray(sample["face_box"], dtype=float).clip(0, 1)
+        if box.shape != (4,) or not np.isfinite(box).all() or min(box[2:] - box[:2]) < 1e-5:
+            raise ValueError(f"invalid face region on frame {i}")
+        boxes.append(box)
+    # Keep the endpoints and uniform timing for long shots.
+    timeline = np.linspace(0, len(boxes) - 1, min(len(boxes), 512))
+    coords = np.stack([np.interp(timeline, np.arange(len(boxes)), axis)
+                       for axis in np.asarray(boxes).T], axis=1)
+    return {"track_boxes": coords.tolist(), "temporal_share": share}
+
+
 def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("video", type=Path)
@@ -345,6 +364,7 @@ def main() -> int:
     cli.add_argument("--vad-model", type=Path, help="optional 16 kHz Silero VAD model")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--aligned", type=Path, help="new video with only the aligned dialogue track")
+    cli.add_argument("--face-share", type=float, help="export tracked H3 refiner condition, 0 < share <= 1")
     cli.add_argument("--transcript", help="exact English words for local phoneme-guided lip adjustment")
     cli.add_argument(
         "--preserve-audio", action="store_true",
@@ -367,7 +387,10 @@ def main() -> int:
     if args.out.exists():
         cli.error("output already exists")
     try:
-        result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript), vad_model=args.vad_model)
+        result = analyze(args.video, args.model, args.dialogue, lips=bool(args.transcript),
+                         vad_model=args.vad_model, face_boxes=args.face_share is not None)
+        if args.face_share is not None:
+            result["refiner"] = face_condition(result["samples"], args.face_share)
         if args.transcript:
             from .film_visemes import render_visemes
 

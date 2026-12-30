@@ -229,3 +229,31 @@ python -m realizer.film_identity_trials --baseline off \
 ```
 
 每组独立匹配人脸帧，再将所有种子和参考图交给同一个筛选器。若任一组证据不足，保留基线。输出中 path 是候选名称，video 是实际文件路径，trial 是从零开始的文件序号。上节六版复测共得到四份评分，最终选择 off。edge25 的最差损失差为 +0.008950，仍逊于基线。
+
+### 移动人脸的可选精修实验
+
+旧版 `temporal_share` 在相同画面坐标共享低秩特征。演员横移时，新选项先将检测框中心的位移取整到视频 token 网格，在移动坐标中按掩码加权汇总，再投回每帧。框尺寸只影响覆盖范围，不校正旋转、缩放或表情。未指定跟踪框时保留原路径和权重格式。该功能默认关闭。
+
+先对无剪切的单人预演镜头运行以下命令。
+
+```bash
+uv run --extra performance --extra cast realizer-performance rehearsal.mp4 \
+  --model data/models/face.task --out tracked.json --face-share 0.35
+jq '{refiner}' tracked.json
+```
+
+将输出对象放入已加载 face 精修头的 H3 请求 `extra_params`。训练清单的 `condition` 可使用 `tracked.json` 中的 `refiner` 字段。输入应与生成镜头的裁剪、时长及动作对应。缺脸或多人会中断导出。框按时间均匀排列，数量为 2 至 512，坐标顺序为归一化左、上、右、下。需要正的 `temporal_share`，不能与 `box`、`end_box` 或 `adaptive` 混用。
+
+在包含特征缓存的实验目录运行以下命令。三种模式共用相同的移动掩码、权重和目标残差。对齐网格按清单顺序匹配，每条须有连续 22 帧。验证指标是模型输出残差的加权均方误差，越低越好。
+
+```bash
+python "$repo/engine/eval_face_track.py" clips.json aligned.safetensors drift.safetensors
+python "$repo/engine/eval_face_track.py" clips.json aligned.safetensors drift.safetensors --split test
+```
+
+| 角色 1005 | 样本数 | 关闭共享 | 固定共享 0.35 | 整格跟踪 0.35 |
+|---|---:|---:|---:|---:|
+| validation | 12 | 0.220684 | 0.220714 | 0.220714 |
+| test | 12 | 0.233300 | 0.233315 | 0.233315 |
+
+早期按框双线性缩放再投回的实验在同一 test 上为 0.235751，只有 1 条优于固定共享。观察该结果后才改用整格位移，所以此表属于回归检查。小幅移动片段中没有观测到额外收益。部署前仍需用其他演员的大幅运动镜头验证身份、嘴形、闪烁和主观画质。
