@@ -149,3 +149,57 @@ def test_unreviewed_take_does_not_bypass_explicit_rejection(tmp_path):
     result = fs.review(report, policy)
     assert result["blocked_at"] == 1
     assert result["shots"][0]["takes"]["bad"]["excluded"] == "skin artifacts"
+
+
+def test_view_centers_preserve_turns_and_ignore_duplicate_portraits():
+    vectors = np.array([[1.0, 0], [0, 1.0], [-1.0, 0], [1.0, 0]])
+    labels = ["front", "front", "screen_left", "front"]
+    centers = fs.view_centers(vectors, labels)
+    np.testing.assert_allclose(centers, [[2**-0.5, 2**-0.5], [-1, 0]])
+    np.testing.assert_allclose(centers, fs.view_centers(vectors[::-1], labels[::-1]))
+    assert (vectors[2] @ centers.T).max() == pytest.approx(1)
+    assert fs.Policy().portrait_mode == "best"
+
+
+def test_view_centers_reject_unusable_gallery():
+    with pytest.raises(ValueError, match="inconsistent"):
+        fs.view_centers([[1, 0], [-1, 0]], ["front", "front"])
+    with pytest.raises(ValueError, match="empty"):
+        fs.view_centers([], [])
+
+
+@pytest.mark.parametrize("mode, count", [("best", 3), ("view_centers", 2)])
+def test_review_uses_requested_gallery(tmp_path, monkeypatch, mode, count):
+    from contextlib import nullcontext
+
+    from realizer import film_identity as identity
+
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    take = {
+        "name": "original",
+        "score": 90,
+        "eligible": True,
+        "status": "selected",
+        "inspection": {"passed": True, "clip_path": str(path)},
+    }
+    report = {
+        "project": {"actors": {"lead": {"portraits": ["a", "b", "c"]}}},
+        "shots": [{"selected": "original", "takes": [take]}],
+    }
+    monkeypatch.setattr(identity, "detector", nullcontext)
+    monkeypatch.setattr(identity, "sface_encoder", object)
+    monkeypatch.setattr(identity, "images", iter)
+    portraits = iter([([1, 0], "front"), ([0, 1], "front"), ([-1, 0], "screen_left")])
+    monkeypatch.setattr(identity, "extract", lambda *_: next(portraits))
+
+    def analyze(path, notes, reader, encoder, refs, policy):
+        assert refs.shape == (count, 2)
+        return refs[0], {"median": 1.0, "closures": []}
+
+    monkeypatch.setattr(fs, "analyze", analyze)
+    policy = fs.Policy(portrait_mode=mode, shots={1: fs.Rules(actor="lead")})
+    result = fs.review(report, policy)
+    audit = result["shots"][0]["takes"]["original"]
+    assert audit["portrait_mode"] == mode
+    assert audit["portrait_views"] == {"front": 2, "screen_left": 1}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,7 @@ class Policy(Spec):
     width: int = Field(default=32, ge=1, le=512)
     initial: dict[Label, Label] = Field(default_factory=dict)
     portraits: dict[Label, list[Asset]] = Field(default_factory=dict)
+    portrait_mode: Literal["best", "view_centers"] = "best"
     minimum_similarity: float | None = Field(default=None, ge=-1, le=1)
     max_gap: float = Field(default=0.05, gt=0, lt=1)
     shots: dict[Annotated[int, Field(ge=1)], Rules] = Field(default_factory=dict)
@@ -162,6 +164,24 @@ def check_closures(gaps, events, fps, threshold):
     return result
 
 
+def view_centers(vectors, views):
+    """One unit SFace prototype per observed view, ignoring exact repeats."""
+    groups = {}
+    for vector, view in zip(vectors, views, strict=True):
+        groups.setdefault(view, []).append(vector)
+    if not groups:
+        raise ValueError("empty portrait gallery")
+    centers = []
+    for view in sorted(groups):
+        unique = np.unique(np.stack(groups[view]), axis=0)
+        center = unique.mean(axis=0)
+        norm = np.linalg.norm(center)
+        if not np.isfinite(norm) or norm < 1e-6:
+            raise ValueError(f"inconsistent portrait embeddings for {view}")
+        centers.append(center / norm)
+    return np.stack(centers)
+
+
 def analyze(path, notes, reader, encoder, refs, policy):
     import cv2
 
@@ -238,6 +258,7 @@ def review(report, policy):
     layers = []
     audit = []
     profiles = {}
+    view_counts = {}
     with ExitStack() as stack:
         for i, shot in enumerate(shots, 1):
             rules = policy.shots.get(i, Rules())
@@ -270,12 +291,19 @@ def review(report, policy):
                 if not pics:
                     raise ValueError(f"no reference for {actor}")
                 refs = []
+                views = []
                 for pic in pics:
                     ref = extract(next(images([Path(pic)])), reader, encoder)
                     if ref is None:
                         raise ValueError(f"unclear reference for {actor}")
                     refs.append(ref[0])
-                profiles[actor] = np.stack(refs)
+                    views.append(ref[1])
+                view_counts[actor] = dict(Counter(views))
+                profiles[actor] = (
+                    view_centers(refs, views)
+                    if policy.portrait_mode == "view_centers"
+                    else np.stack(refs)
+                )
             options = []
             details = {}
             for take in sorted(takes, key=lambda t: t["name"] != current):
@@ -314,6 +342,8 @@ def review(report, policy):
                         policy,
                     )
                     evidence.update(metrics)
+                    evidence["portrait_mode"] = policy.portrait_mode
+                    evidence["portrait_views"] = view_counts[actor]
                     if vector is None or (
                         policy.minimum_similarity is not None
                         and metrics["p10"] < policy.minimum_similarity
