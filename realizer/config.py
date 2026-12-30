@@ -58,9 +58,9 @@ class Settings(BaseModel):
     h3_resolution: str = "768P"
     h3_ratio: str = "16:9"
     h3_duration: int = 6
-    # Upper bound for a single shot, applied after the model's own limit.
-    # Keeps a long session from being eaten by a few 15-second clips.
-    h3_max_duration: int = 15
+    # Optional upper bound for a single shot. 0 means no deployment cap; the
+    # active model's own duration limit still applies.
+    h3_max_duration: int = 0
     h3_poll_interval: float = 3.0
     h3_poll_timeout: float = 900.0
     # Backoff base for retrying free calls (query / download).
@@ -184,7 +184,7 @@ class Settings(BaseModel):
             h3_resolution=_env("REALIZER_H3_RESOLUTION", default="768P"),
             h3_ratio=_env("REALIZER_H3_RATIO", default="16:9"),
             h3_duration=_env_int("REALIZER_H3_DURATION", 6),
-            h3_max_duration=_env_int("REALIZER_H3_MAX_DURATION", 15),
+            h3_max_duration=_env_int("REALIZER_H3_MAX_DURATION", 0),
             h3_poll_interval=_env_float("REALIZER_H3_POLL_INTERVAL", 3.0),
             h3_poll_timeout=_env_float("REALIZER_H3_POLL_TIMEOUT", 900.0),
             h3_retry_delay=_env_float("REALIZER_H3_RETRY_DELAY", 2.0),

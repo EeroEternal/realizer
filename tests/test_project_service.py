@@ -561,7 +561,7 @@ def test_plan_scene_flattens_script_plan_and_uses_runner_constraints(tmp_path):
             {
                 "max_shots": 10,
                 "min_duration_s": 4,
-                "max_duration_s": 12,
+                "max_duration_s": 30,
                 "style": "",
                 "acceptance": (
                     "visual + technical; exact on-screen text and dialogue "

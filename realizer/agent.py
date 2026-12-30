@@ -165,7 +165,7 @@ def model_info(settings: Settings) -> dict[str, str]:
         video = (
             f"MiniMax {settings.h3_model} (official H3 V2 API; "
             f"{settings.h3_resolution}; default {settings.h3_duration}s, "
-            f"up to {settings.h3_max_duration}s; "
+            f"up to {settings.h3_max_duration or 15}s; "
             f"audio {'enabled' if settings.h3_audio else 'disabled'})"
         )
         family = "h3"
@@ -761,7 +761,8 @@ Rules:
 - Derive the cast from the whole script, not just the first beat. Fill
   `gender` from pronouns and context; do not assume an ambiguous name is male.
 - Include characters who only appear in photographs, messages or phone calls.
-- Split a short scene into 5-10 shots, each 4-12 seconds. Keep one continuous
+- Split a short scene into 5-10 shots, each 4-30 seconds, within the active
+  video model's duration limit. Keep one continuous
   action per shot. The first shot of the script is `hard_cut`. Use
   `continue_previous` for continuous action, `from_shot` with an earlier shot
   id when returning to an earlier setup, and `hard_cut` for a new location/time
@@ -1692,7 +1693,7 @@ class AgentDirector:
             or {
                 "max_shots": 10,
                 "min_duration_s": 4,
-                "max_duration_s": 12,
+                "max_duration_s": 30,
                 "acceptance": (
                     "visual + technical; exact on-screen text and dialogue "
                     "audio are handled in post-production"

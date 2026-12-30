@@ -2446,7 +2446,7 @@ class ProjectService:
         constraints = {
             "max_shots": 10,
             "min_duration_s": 4,
-            "max_duration_s": 12,
+            "max_duration_s": 30,
             "style": "",
             "acceptance": (
                 "visual + technical; exact on-screen text and dialogue "

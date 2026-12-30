@@ -87,7 +87,7 @@ def test_empty_and_overlong_prompts_are_rejected():
 
 
 def test_clamp_plan_respects_model_limits():
-    plan = ShotPlan(prompt="x", mode="t2v", duration=99, resolution="4K", ratio="nope")
+    plan = ShotPlan(prompt="x", mode="t2v", duration=30, resolution="4K", ratio="nope")
     clamped = clamp_plan(plan, settings())
     assert clamped.duration == 15
     assert clamped.resolution == "768P"
@@ -523,11 +523,11 @@ def test_sand_i2v_keeps_a_concrete_ratio():
 def test_sand_clamp_falls_back_to_1080p_and_caps_duration():
     from realizer.h3 import clamp_plan
 
-    plan = ShotPlan(prompt="x", mode="t2v", duration=99, resolution="768P", ratio="adaptive")
+    plan = ShotPlan(prompt="x", mode="t2v", duration=30, resolution="768P", ratio="adaptive")
     clamped = clamp_plan(plan, sand_settings())
     assert clamped.resolution == "1080p"
-    # The session cap (h3_max_duration, default 15) is the tighter of the two.
-    assert clamped.duration == 15
+    # No deployment cap by default; Sand's model limit is 20 seconds.
+    assert clamped.duration == 20
     assert clamped.ratio == "16:9"
 
     long_session = sand_settings().model_copy(update={"h3_max_duration": 20})

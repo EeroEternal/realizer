@@ -876,7 +876,7 @@ class AgentFilmRunner:
             constraints = {
                 "max_shots": self.max_shots,
                 "min_duration_s": 4,
-                "max_duration_s": 12,
+                "max_duration_s": 30,
                 "style": self.style or "",
                 "acceptance": (
                     "visual + technical; exact on-screen text and dialogue "

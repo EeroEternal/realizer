@@ -67,7 +67,7 @@ OMNI_MAX_REFERENCE_IMAGES = 12
 # Verified against the live API on 2026-12-11: 1080p, 16:9, text-to-video and
 # first-frame continuation at 5 s and 15 s, plus a 20 s text-to-video shot.
 # 20 s is the top of the range below; whether the API accepts more is unknown.
-# `h3_max_duration` (default 15) still caps a session, so 20 s needs that too.
+# `h3_max_duration` is optional; 0 means the model limit (20 s for Sand) applies.
 SAND_MODEL_LIMITS: dict[str, dict[str, object]] = {
     "magi-2": {"resolutions": {"1080p"}, "min": 4, "max": 20},
 }

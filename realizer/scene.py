@@ -64,7 +64,7 @@ class PlanShot(BaseModel):
     id: ShotId
     beat: str = Field(min_length=1)
     characters: list[str] = Field(default_factory=list)
-    duration: int = Field(default=6, ge=4, le=15)
+    duration: int = Field(default=6, ge=4, le=30)
     dialogue: list[str] = Field(default_factory=list)
     screen_text: list[str] = Field(default_factory=list)
     shot_design: str = ""
