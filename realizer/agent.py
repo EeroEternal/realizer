@@ -1571,7 +1571,7 @@ class AgentDirector:
         state: WorldState,
         files: Sequence[Path],
     ) -> DirectorDecision:
-        """Plan from actual multimodal content when OpenCode drops attachments."""
+        """Fallback multimodal planning when OpenCode/provider cannot forward images."""
         content: list[dict[str, Any]] = [
             {"type": "text", "text": self._message(payload, use_skills=False)}
         ]
@@ -1963,12 +1963,11 @@ class AgentDirector:
         first_frame: Path | None,
         technical: dict[str, Any],
     ) -> ShotReview:
-        """Review extracted full-resolution frames with the multimodal chat LLM.
+        """Fallback video review with extracted full-resolution frames.
 
-        OpenCode 1.18.35 does not forward attached images to this deployment's
-        tokenhub models. The direct chat path sends a contact sheet plus
-        full-resolution first/last frames so small on-screen details can be
-        inspected without asking the model to reason about a video file.
+        Used when the OpenCode session/provider cannot forward the review
+        attachments. The direct path sends a contact sheet plus full-resolution
+        first/last frames so small on-screen details can be inspected.
         """
         with tempfile.TemporaryDirectory(prefix="realizer-review-") as temp:
             directory = Path(temp)
@@ -2147,12 +2146,10 @@ class AgentDirector:
         payload: dict[str, Any],
         files: Sequence[Path],
     ) -> ImageReview:
-        """Use the configured chat LLM directly when the agent runtime lacks image input.
+        """Fallback direct vision when the agent runtime/provider lacks image input.
 
-        OpenCode 1.18.35 does not forward attached images to openai-compatible
-        models in this deployment, even when the model accepts image_url input
-        directly. The direct chat path sends the candidate and references as
-        image_url parts and returns the same ImageReview contract.
+        The direct chat path sends the candidate and references as image_url
+        parts and returns the same ImageReview contract.
         """
         content: list[dict[str, Any]] = [
             {"type": "text", "text": self._message(payload, use_skills=False)}

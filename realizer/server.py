@@ -344,7 +344,7 @@ def _scene_reference_frames(
 def _shot_reference_status(
     service: ProjectService, project: Project, shot: ProjectShot
 ) -> tuple[list[dict[str, Any]], str | None, str | None]:
-    """Return per-actor view state, an H3 mode label, and a UI gate reason."""
+    """Return per-actor view state, an effective video mode label, and a UI gate reason."""
     statuses: list[dict[str, Any]] = []
     missing_fronts: list[str] = []
     for actor in dict.fromkeys(shot.characters):

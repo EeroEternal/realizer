@@ -66,7 +66,7 @@ REALIZER_H3_PROVIDER=mock .venv/bin/python -m realizer.cli --location "Tokyo nig
 | `REALIZER_H3_BASE_URL` | `https://api.minimax.cn/v2` | 国际站用 `https://api.minimax.io/v2` |
 | `REALIZER_H3_MODEL` | `MiniMax-H3` | 见下方变体表 |
 | `REALIZER_H3_RESOLUTION` / `RATIO` / `DURATION` | `768P` / `16:9` / `6` | 超出模型范围时会被钳制到合法值 |
-| `REALIZER_H3_MAX_DURATION` | `15` | 单段时长上限，防止长会话被几段 15 秒吃掉预算 |
+| `REALIZER_H3_MAX_DURATION` | `0` | 单段时长上限；`0` 表示不额外限制，仅使用当前模型自身的时长限制 |
 | `REALIZER_H3_AUDIO` | `true` | `false` 输出无声片段 |
 | `REALIZER_H3_PROMPT_EXPANSION` | 空 | 仅 Max / Max-Turbo：`disabled` / `balanced` / `quality` |
 | `REALIZER_H3_RESPONSE_FORMAT` | `flat` | `flat` 响应带实测 `usage`（输出秒数、输入图数），计费按实测算；`task` 是嵌套结构，无 usage |
@@ -253,8 +253,8 @@ Sand 的参考视频只接受公开 HTTPS URL（图片和音频可以内联 data
 给本地路径会被直接拒绝，而不是发出一个注定 400 的请求。
 
 时长：`magi-2` 实测接受 4–20 秒（5 / 15 / 20 秒都跑过），`SAND_MODEL_LIMITS` 上限即 20；
-更高是否被接受未知。注意会话侧还有 `REALIZER_H3_MAX_DURATION`（默认 15）会二次封顶，
-要用 20 秒必须把它也调到 20。
+更高是否被接受未知。会话侧 `REALIZER_H3_MAX_DURATION` 默认是 0（不额外封顶），
+因此 20 秒会按 Sand 模型自身的上限处理。
 
 ## 目录
 

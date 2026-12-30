@@ -145,7 +145,7 @@ async function loadHealth() {
     const h = await api('/api/health');
     $('health').textContent =
       `${h.h3_provider} · ${h.h3_model} · ${h.h3_resolution} · ${h.h3_duration}s · director=${h.director}` +
-      (h.h3_provider === 'minimax' && !h.h3_key_configured ? ' · 未配置 H3 key' : '');
+      (h.h3_provider === 'minimax' && !h.h3_key_configured ? ' · 未配置视频模型 key' : '');
   } catch (err) { $('health').textContent = '后端不可用'; }
 }
 

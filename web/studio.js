@@ -885,8 +885,8 @@ function renderJobStatus() {
   } else {
     lines.push("项目任务：尚未运行。");
   }
-  lines.push("H3：只有你点击“生成视频”或“重拍”才会启动生成；请单独准备 H3 服务。Agent 评审后仍需手动接受，不会自动接受或重拍。");
-  container.replaceChildren(...lines.map((line) => makeElement("p", line.startsWith("H3：") ? "h3-note" : "", line)));
+  lines.push("视频生成：只有你点击“生成视频”或“重拍”才会启动生成；请先准备当前视频模型服务。Agent 评审后仍需手动接受，不会自动接受或重拍。");
+  container.replaceChildren(...lines.map((line) => makeElement("p", line.startsWith("视频生成：") ? "video-note" : "", line)));
   if (isJobActive()) {
     const cancel = makeButton("取消任务", "button button--danger job-cancel", () => { void cancelActiveJob(); });
     cancel.id = "job-cancel";
@@ -1665,7 +1665,7 @@ function renderShotReferenceStatus(shot) {
   const section = makeElement("section", "unified-ref-slot shot-reference-status");
   section.append(
     makeElement("strong", "", "人物参考图绑定"),
-    makeElement("p", "shot-meta", `有效 H3 模式：${asText(shot.effective_mode, "待规划")}`),
+    makeElement("p", "shot-meta", `有效视频模式：${asText(shot.effective_mode, "待规划")}`),
   );
   const characters = Array.isArray(shot.characters) ? shot.characters : [];
   const sceneRefs = Array.isArray(shot.scene_reference_shots) ? shot.scene_reference_shots : [];

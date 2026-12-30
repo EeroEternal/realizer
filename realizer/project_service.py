@@ -3027,7 +3027,7 @@ class ProjectService:
     def _generation_inputs(
         self, project: Project, shot: ProjectShot
     ) -> GenerationInputs:
-        """Resolve the effective H3 route for ``shot`` at generation time.
+        """Resolve the effective video route for ``shot`` at generation time.
 
         Priority: an explicit/inherited first frame keeps ``fl2va``; otherwise
         character shots use their current reference views via ``ref2va``; the

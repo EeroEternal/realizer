@@ -1,4 +1,4 @@
-"""Actor reference view defaults, migration and H3 prompt manifests.
+"""Actor reference view defaults, migration and video prompt manifests.
 
 Each Studio character owns a small gallery of reference views. ``front`` is the
 generation gate for character consistency; ``side``, ``back`` and ``closeup`` are
