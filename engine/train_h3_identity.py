@@ -47,7 +47,18 @@ def edge_loss(predicted, target, grid):
 
 def identity_loss(pixels, grid, indices, encoder, reference):
     crops = aligned_crops(pixels, grid, indices)
-    distance = 1 - F.cosine_similarity(encoder(crops), reference[None])
+    return feature_distance(encoder(crops), reference)
+
+
+def feature_distance(embeddings, reference):
+    """Compare each valid crop with a shared portrait or its aligned target."""
+    if (
+        embeddings.ndim != 2
+        or not len(embeddings)
+        or reference.shape not in (embeddings.shape[1:], embeddings.shape)
+    ):
+        raise ValueError("expected one portrait or one embedding per aligned frame")
+    distance = 1 - F.cosine_similarity(embeddings, reference.detach(), dim=1)
     return (
         0.75 * distance.mean()
         + 0.25 * distance.topk(max(1, len(distance) // 4)).values.mean()
@@ -60,8 +71,18 @@ def channels(values, x):
     )
 
 
-def objective(head, batch, vae, encoder, ref, k, identity_weight, edge_weight=0.0):
-    (x, y, mask, frames, w, *options), clean, grid, indices, target = batch
+def objective(
+    head,
+    batch,
+    vae,
+    encoder,
+    ref,
+    k,
+    identity_weight,
+    edge_weight=0.0,
+    paired_share=None,
+):
+    (x, y, mask, frames, w, *options), clean, grid, indices, target, *paired = batch
     delta = head(x[k : k + 1], mask, frames, *options)
     err = delta - y[k : k + 1]
     flow = (err.square().mean((0, 2)) * w).sum()
@@ -73,12 +94,21 @@ def objective(head, batch, vae, encoder, ref, k, identity_weight, edge_weight=0.
     )
     decoded = vae.decode(z.to(vae.dtype), return_dict=False)[0].float()
     rgb = (decoded * channels(STD, z) + channels(MEAN, z)).clamp(0, 1)
-    face = identity_loss(rgb, grid, indices, encoder, ref)
-    total = flow + 12 * face_drift(delta, frames, w) + identity_weight * face
-    if not edge_weight:
-        return total, face, flow
-    edge = edge_loss(aligned_crops(rgb, grid, indices), target, grid)
-    return total + edge_weight * edge, face, flow, edge
+    crops = aligned_crops(rgb, grid, indices)
+    features = encoder(crops)
+    face = feature_distance(features, ref)
+    identity = face
+    metrics = [face, flow]
+    total = flow + 12 * face_drift(delta, frames, w)
+    if edge_weight:
+        edge = edge_loss(crops, target, grid)
+        total = total + edge_weight * edge
+        metrics.append(edge)
+    if paired_share is not None:
+        matched = feature_distance(features, paired[0])
+        identity = torch.lerp(face, matched, paired_share)
+        metrics.append(matched)
+    return (total + identity_weight * identity, *metrics)
 
 
 def validate_clips(rows, metadata):
@@ -127,10 +157,16 @@ def run(a):
         grid, indices = grids[f"grid{i}"], grids[f"indices{i}"]
         target = (
             aligned_crops(pixels.float() / 255, grid, indices)
-            if a.edge_weight
+            if a.edge_weight or a.paired_share is not None
             else None
         )
-        groups[r["split"]].append((data, clean, grid, indices, target))
+        paired = ()
+        if a.paired_share is not None:
+            with torch.no_grad():
+                paired = (encoder(target),)
+        groups[r["split"]].append(
+            (data, clean, grid, indices, target if a.edge_weight else None, *paired)
+        )
     x, y = groups["train"][0][0][:2]
     projection = torch.nn.Linear(x.size(-1), y.size(-1), device=device)
     kind, head = load_refiner(a.initial, projection)
@@ -149,6 +185,7 @@ def run(a):
             k,
             a.identity_weight,
             a.edge_weight,
+            a.paired_share,
         )
 
     @torch.no_grad()
@@ -177,7 +214,7 @@ def run(a):
         batch = groups["train"][order[i % count]]
         loss, face, _flow, *detail = evaluate(batch, 1 + (i // count) % 2)
         if i == 0:
-            if detail:
+            if a.edge_weight:
                 edge_grad = torch.autograd.grad(
                     detail[0], head.expand.weight, retain_graph=True
                 )[0].norm()
@@ -200,6 +237,7 @@ def run(a):
                 metrics[0] < best[0]
                 and metrics[1] < best[1]
                 and (not a.edge_weight or metrics[3] <= best[3])
+                and (not a.paired_share or metrics[-1] <= best[-1])
             ):
                 best = metrics
                 state = {
@@ -219,6 +257,7 @@ def run(a):
                 "format_version": "realizer-refiner-1",
                 "identity_weight": str(a.identity_weight),
                 "edge_weight": str(a.edge_weight),
+                "paired_share": str(a.paired_share or 0.0),
             },
         )
     else:
@@ -233,10 +272,17 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--identity-weight", type=float, default=0.1)
     p.add_argument("--edge-weight", type=float, default=0.0)
+    p.add_argument(
+        "--paired-share",
+        type=float,
+        help="fraction of identity loss from aligned source frames, 0 reports only",
+    )
     p.add_argument("--lr", type=float, default=0.00005)
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--validate-every", type=int, default=4)
     a = p.parse_args()
+    if a.paired_share is not None and not 0 <= a.paired_share < 1:
+        p.error("paired share must be in [0, 1)")
     if not 0 <= a.edge_weight < float("inf"):
         p.error("edge weight must be finite and nonnegative")
     if a.validate_every < 1:
