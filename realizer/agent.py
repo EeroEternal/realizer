@@ -507,7 +507,9 @@ The user message is a JSON object with a `task` field:
   the image; the user retries the frame separately. You may change
   `shots.<shot_id>.keyframes.mode` between `first_only` and `first_last` when
   the user asks to switch keyframe mode; this changes the requirement, not the
-  existing image files. Return a preview; never claim it is applied.
+  existing image files. Return a preview; never claim it is applied. In
+  `reply`, describe the result as a proposed preview and ask the user to apply
+  it; do not say "已修改", "已切换" or "已应用".
 
   Reference frame extraction tool: you may create a new reference asset from a
   generated shot video. Run this shell command from the project workdir:
