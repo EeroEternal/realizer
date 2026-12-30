@@ -84,6 +84,11 @@ def extract(frame, reader, encoder=None):
     face = solo_landmarks(rgb, reader)
     if face is None:
         return None
+    return extract_landmarks(rgb, face, encoder)
+
+
+def extract_landmarks(rgb, face, encoder=None):
+    """Compute identity and detail from an already detected solo face."""
     h, w = rgb.shape[:2]
     left, right, nose = face[[33, 263, 1]]
     axis = right - left

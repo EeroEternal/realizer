@@ -123,3 +123,21 @@ export REALIZER_H3_POLL_TIMEOUT=1800
 
 - 与本地 `FastH3`（`omni`）配合分镜路由时，设置 `REALIZER_FILM_BACKENDS=omni,sand` 并启用 `--route`：`long_take` 与 `establishing` 自动路由至本地 `MAGI-2`（`sand`），快节奏动作与分层扩散控制保留在 `FastH3`（`omni`）。
 - 云端 `sand_model="magi-2"` 的 `1080p` 限幅、`SAND_API_KEY` 必填校验与计费估算保持完全不变。
+
+## 4. 《茶未凉》车窗对白重制实验
+
+这组实验使用 FastH3 输出帧作为 MAGI-2 的新输入，和第 2 节的单首帧基准分开记录。安装 `.[performance]`，在 `REALIZER_MODEL_DIR`（默认 `data/models`）准备 MediaPipe 的 `face.task` 和 SFace 2021dec 的 `sface.onnx`。在项目根目录运行以下命令，输出文件须不存在。
+
+```bash
+python -m realizer.film_keyframe \
+  --actor data/h3lab/actor.jpg \
+  --reference data/h3lab/memory/first.png \
+  --out window.png \
+  data/magi2_test/frozen_bench/h3/caseA_soldier_{1951,1952}.mp4
+```
+
+仅在同一场景、相同帧率和分辨率的候选镜头间比较。工具排除首尾各 6 帧、眨眼、张嘴和未检出清晰单人脸的帧，按角色照相似度、原始首帧相似度、清晰度和脸部区域五帧灰度变化的相对排名打分，权重为 0.40、0.30、0.15、−0.15。灰度变化也会受光照影响。输出 PNG 保留整个构图，标准输出给出候选数和从零开始的帧索引。工具不自动发起模型请求。
+
+在两段 864×480、24 fps 的试拍中，102 帧通过筛选，选中种子 1952 的第 7 帧（索引 6）。CPU 复跑导出的 PNG 与最初 GPU 筛选的输入逐字节一致。用该帧和第 1 节的英文提示词运行 MAGI-2 NVFP4，生成种子 1951、12 步、848×480、12.5 fps。新旧两次 MAGI-2 输出均在 65 帧检出人脸，对角色照的身份损失由 0.39650 降至 0.35337。输入和采样步数同时改变，单次结果不能归因于任一项。
+
+成片采用运动补偿补帧到 24 fps、Real-ESRGAN 细节恢复（强度 0.48），并按这条对白的 SyncNet 结果把音轨提前 40 毫秒。网页版取 54.75 至 59.00 秒复测，估计偏移 0 毫秒，±120 毫秒对照通过。其他镜头需独立校时，并人工检查台词和嘴部动作。
