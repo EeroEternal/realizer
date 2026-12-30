@@ -2149,3 +2149,159 @@ input[type="checkbox"] {
     font-size: 22px;
   }
 }
+
+/* Character reference cards and edit dialog */
+.workflow-reference-person {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(70, 91, 119, 0.35);
+}
+
+.workflow-reference-person > h4 {
+  margin: 0 0 10px;
+  color: #cfe0f7;
+  font-size: 14px;
+}
+
+.reference-asset-card {
+  align-items: stretch;
+}
+
+.reference-asset-card .reference-card-image {
+  width: 100%;
+  max-height: 260px;
+  min-height: 140px;
+  object-fit: contain;
+  background: #080b10;
+}
+
+.reference-card-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  margin: 0;
+  border: 1px dashed #354458;
+  border-radius: 8px;
+  background: #0a0e14;
+}
+
+.reference-card-description {
+  margin: 0;
+  color: #c2cfdf;
+  line-height: 1.55;
+}
+
+.reference-asset-card > .button {
+  align-self: flex-start;
+}
+
+.reference-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(3, 6, 10, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.reference-editor-modal {
+  width: min(1080px, 100%);
+  max-height: min(90vh, 900px);
+  overflow: auto;
+  border: 1px solid #3c5069;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #151d28, #0e141c);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
+}
+
+.reference-editor-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid #2b3a4c;
+  background: rgba(17, 25, 35, 0.96);
+  backdrop-filter: blur(14px);
+}
+
+.reference-editor-header h3 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.reference-editor-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 22px;
+  padding: 22px;
+}
+
+.reference-editor-preview {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  border: 1px solid #293748;
+  border-radius: 12px;
+  background: #070a0e;
+}
+
+.reference-editor-image {
+  display: block;
+  max-width: 100%;
+  max-height: 64vh;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+.reference-editor-details {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.reference-editor-details > h4 {
+  margin: 0;
+  color: #dce8f8;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.reference-editor-details .field {
+  margin-top: 4px;
+}
+
+.reference-editor-details .field textarea {
+  min-height: 180px;
+  line-height: 1.65;
+}
+
+.reference-editor-actions {
+  margin-top: 8px;
+}
+
+@media (max-width: 820px) {
+  .reference-editor-backdrop {
+    padding: 10px;
+  }
+
+  .reference-editor-body {
+    grid-template-columns: 1fr;
+    padding: 16px;
+  }
+
+  .reference-editor-image {
+    max-height: 46vh;
+  }
+}

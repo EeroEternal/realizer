@@ -79,6 +79,13 @@ class FakeNode {
     }
   }
 
+  remove() {
+    if (!this.parentNode) return;
+    const index = this.parentNode.children.indexOf(this);
+    if (index >= 0) this.parentNode.children.splice(index, 1);
+    this.parentNode = null;
+  }
+
   replaceChildren(...nodes) {
     for (const child of this.children) child.parentNode = null;
     this.children = [];
@@ -1599,7 +1606,6 @@ test("reference job completion exposes a manual gate without starting keyframes 
   assert.equal(new URL(harness.context.location.href).searchParams.get("tab"), "cast");
   assert.ok(byId(app, "workflow-reference-gate"));
   assert.equal(byId(app, "reference-view-wang_miao-front"), null, "legacy duplicate actor panel is hidden for the unified plan");
-  assert.match(byId(app, "workflow-reference-gate").textContent, /96/);
   assert.equal(
     byId(app, "workflow-reference-image-character:wang_miao:front").src,
     "http://realizer.test/api/projects/project-1/media/references/wang_miao-front.png",
@@ -1636,6 +1642,8 @@ test("reference prompt edits persist before an asset-scoped retry", async () => 
     });
   });
 
+  byId(app, `edit-workflow-reference-${assetId}`).dispatch("click");
+  await settle();
   const prompt = byId(app, `workflow-reference-prompt-${assetId}`);
   prompt.value = "Edited front <prompt>";
   prompt.dispatch("input");
@@ -1654,6 +1662,8 @@ test("reference prompt edits persist before an asset-scoped retry", async () => 
   );
   assert.deepEqual(JSON.parse(patch.options.body), { prompt: "Edited front <prompt>" });
 
+  byId(app, `edit-workflow-reference-${assetId}`).dispatch("click");
+  await settle();
   byId(app, `retry-workflow-reference-${assetId}`).dispatch("click");
   await settle();
   const retries = requests.filter((entry) => entry.path.endsWith("/retry"));
@@ -1692,9 +1702,12 @@ test("paused reference gate renders the planned asset and its review for edit or
 
   const card = byId(app, `workflow-reference-${assetId}`);
   assert.ok(card, "a failed planned asset remains actionable even without an accepted asset");
+  byId(app, `edit-workflow-reference-${assetId}`).dispatch("click");
+  await settle();
   assert.equal(byId(app, `workflow-reference-prompt-${assetId}`).value, "Front <prompt> & light");
-  assert.match(card.textContent, /Wrong silhouette/);
-  assert.match(card.textContent, /Reference review failed after 3 attempts/);
+  const modal = byId(app, "reference-editor");
+  assert.match(modal.textContent, /Wrong silhouette/);
+  assert.match(modal.textContent, /Reference review failed after 3 attempts/);
   assert.ok(byId(app, `retry-workflow-reference-${assetId}`));
   assert.equal(requests.some((entry) => entry.options.method === "POST"), false);
 });
@@ -1960,6 +1973,8 @@ test("reopening the same project clears reference and keyframe prompt drafts", a
     url: "http://realizer.test/studio/project-1?tab=cast",
   });
   const { app, context } = harness;
+  byId(app, "edit-workflow-reference-character:wang_miao:front").dispatch("click");
+  await settle();
   const referencePrompt = byId(app, "workflow-reference-prompt-character:wang_miao:front");
   referencePrompt.value = "Stale reference edit";
   referencePrompt.dispatch("input");
@@ -1976,6 +1991,8 @@ test("reopening the same project clears reference and keyframe prompt drafts", a
   assert.equal(vm.runInContext("workflowReferenceDrafts.size", context), 0);
   assert.equal(vm.runInContext("keyframePromptDrafts.size", context), 0);
   context.navigateStudioTab("cast");
+  byId(app, "edit-workflow-reference-character:wang_miao:front").dispatch("click");
+  await settle();
   assert.equal(
     byId(app, "workflow-reference-prompt-character:wang_miao:front").value,
     "Front <prompt> & light",
@@ -2047,6 +2064,8 @@ test("generated character and scene references stay visible after the reference 
     byId(app, "workflow-reference-image-scene:0:wide").src,
     "http://realizer.test/api/projects/project-1/media/references/scene-0-wide.png",
   );
+  byId(app, "edit-workflow-reference-scene:0:wide").dispatch("click");
+  await settle();
   assert.equal(
     byId(app, "workflow-reference-prompt-scene:0:wide").value,
     "Wide apartment",
@@ -2092,11 +2111,13 @@ test("scene assets expose their prompt and asset-scoped regeneration in the unif
   });
   const { app, requests } = harness;
   const assetId = "scene:0:wide";
+  byId(app, `edit-workflow-reference-${assetId}`).dispatch("click");
+  await settle();
   assert.equal(
     byId(app, `workflow-reference-prompt-${assetId}`).value,
     "Wide apartment",
   );
-  assert.ok(byId(app, `workflow-reference-image-${assetId}`));
+  assert.ok(byId(app, `reference-editor-image-${assetId}`));
   harness.setFetch(async () => jsonResponse({
     job: { id: "job-scene-retry", kind: "references", shot_id: null, status: "queued" },
   }));
@@ -2341,6 +2362,8 @@ test("workflow reference cards can delete an existing reference asset", async ()
   const { app, context, requests } = harness;
   context.confirm = () => true;
   harness.setFetch(async () => jsonResponse({ project }));
+  byId(app, "edit-workflow-reference-scene:0:wide").dispatch("click");
+  await settle();
   const button = byId(app, "delete-workflow-reference-scene:0:wide");
   assert.ok(button);
   button.dispatch("click");
@@ -2377,4 +2400,50 @@ test("incomplete first_last keyframes block video generation", async () => {
   const button = byId(harness.app, "generate-shot-shot_1");
   assert.equal(button.disabled, true);
   assert.match(button.title, /关键帧不完整/);
+});
+
+
+test("character references are grouped by person and edited in a dialog", async () => {
+  const project = makeReferenceGateProject();
+  project.reference_plan.characters.push({
+    character_id: "lin",
+    views: [{ id: "front", prompt: "Lin front", reference_ids: [] }],
+  });
+  project.reference_assets.push({
+    id: "character:lin:front",
+    kind: "character",
+    owner: "lin",
+    prompt: "Lin front",
+    references: [],
+    url: "/api/projects/project-1/media/references/lin-front.png",
+    review: { accepted: true, score: 90, issues: [], feedback: null },
+    attempts: [],
+  });
+  const harness = await makeWorkspace({
+    project,
+    url: "http://realizer.test/studio/project-1?tab=cast",
+  });
+  const { app } = harness;
+
+  assert.ok(byId(app, "workflow-reference-character-wang_miao"));
+  assert.ok(byId(app, "workflow-reference-character-lin"));
+  assert.equal(
+    byId(app, "workflow-reference-prompt-character:wang_miao:front"),
+    null,
+    "the base card exposes only image, description and edit",
+  );
+  assert.equal(byId(app, "retry-workflow-reference-character:wang_miao:front"), null);
+  assert.ok(byId(app, "edit-workflow-reference-character:wang_miao:front"));
+
+  byId(app, "edit-workflow-reference-character:wang_miao:front").dispatch("click");
+  await settle();
+  const modal = byId(app, "reference-editor");
+  assert.ok(modal);
+  assert.ok(byId(app, "reference-editor-image-character:wang_miao:front"));
+  assert.equal(
+    byId(app, "workflow-reference-prompt-character:wang_miao:front").value,
+    "Front <prompt> & light",
+  );
+  assert.ok(byId(app, "retry-workflow-reference-character:wang_miao:front"));
+  assert.ok(byId(app, "delete-workflow-reference-character:wang_miao:front"));
 });

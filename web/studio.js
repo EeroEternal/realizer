@@ -62,6 +62,8 @@ let listRequestGeneration = 0;
 let detailRequestGeneration = 0;
 let pollTimer = null;
 let pollGeneration = 0;
+let workflowReferenceEditor = null;
+let workflowReferenceEditorPreviousFocus = null;
 
 function makeElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -803,6 +805,7 @@ function renderWorkspaceFromUrl() {
 }
 
 function renderActivePanel() {
+  closeWorkflowReferenceEditor();
   const panel = tabPanels.get(activeTab);
   if (!panel) return;
   if (!currentProject) {
@@ -3705,6 +3708,163 @@ async function startWorkflowReferences() {
   }
 }
 
+function workflowReferenceCharacterName(owner) {
+  const scenePlan = record(currentProject?.scene_plan);
+  const characters = scenePlan && Array.isArray(scenePlan.characters)
+    ? scenePlan.characters
+    : [];
+  const found = characters.find((entry) => asText(record(entry)?.id, "") === owner);
+  return asText(record(found)?.name, owner);
+}
+
+function workflowReferenceDescription(item) {
+  const parts = item.id.split(":");
+  if (item.kind === "character") {
+    return `人物参考图 · ${workflowReferenceCharacterName(item.owner)}（${item.owner}）· ${parts[2] || "参考视图"}`;
+  }
+  if (item.kind === "scene") {
+    return `场景参考图 · 场景 ${item.owner} · ${parts[2] || "场景图"}`;
+  }
+  return `参考图 · ${item.owner || item.kind} · ${item.id}`;
+}
+
+function closeWorkflowReferenceEditor() {
+  if (!workflowReferenceEditor) return;
+  workflowReferenceEditor.remove();
+  workflowReferenceEditor = null;
+  if (typeof document.removeEventListener === "function") {
+    document.removeEventListener("keydown", handleWorkflowReferenceEditorKeydown);
+  }
+  if (workflowReferenceEditorPreviousFocus && typeof workflowReferenceEditorPreviousFocus.focus === "function") {
+    workflowReferenceEditorPreviousFocus.focus();
+  }
+  workflowReferenceEditorPreviousFocus = null;
+}
+
+function handleWorkflowReferenceEditorKeydown(event) {
+  if (event.key === "Escape") closeWorkflowReferenceEditor();
+}
+
+function renderWorkflowReferenceCard(item) {
+  const card = makeElement("article", "workflow-asset-card reference-asset-card");
+  card.id = `workflow-reference-${item.id}`;
+  const url = sameOriginMediaUrl(item.url);
+  if (url) {
+    const image = makeElement("img", "workflow-frame-image reference-card-image");
+    image.id = `workflow-reference-image-${item.id}`;
+    image.src = url;
+    image.alt = workflowReferenceDescription(item);
+    image.loading = "lazy";
+    card.append(image);
+  } else {
+    card.append(makeElement("p", "field-hint reference-card-empty", "尚无已接受的参考图"));
+  }
+  card.append(makeElement("p", "field-hint reference-card-description", workflowReferenceDescription(item)));
+  const edit = makeButton("编辑", "button button--secondary", () => {
+    openWorkflowReferenceEditor(item.id);
+  });
+  edit.id = `edit-workflow-reference-${item.id}`;
+  card.append(edit);
+  return card;
+}
+
+function openWorkflowReferenceEditor(assetId) {
+  const item = workflowReferenceItems().find((entry) => entry.id === assetId);
+  if (!item) return;
+  closeWorkflowReferenceEditor();
+  workflowReferenceEditorPreviousFocus = document.activeElement;
+  const overlay = makeElement("div", "reference-editor-backdrop");
+  overlay.id = "reference-editor";
+  overlay.setAttribute("role", "presentation");
+  const modal = makeElement("section", "reference-editor-modal");
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  modal.setAttribute("aria-labelledby", "reference-editor-title");
+  const header = makeElement("div", "reference-editor-header");
+  const title = makeElement("h3", "", "编辑参考图");
+  title.id = "reference-editor-title";
+  const closeButton = makeButton("关闭", "button button--secondary", closeWorkflowReferenceEditor);
+  closeButton.id = "close-reference-editor";
+  header.append(title, closeButton);
+  modal.append(header);
+  const body = makeElement("div", "reference-editor-body");
+  const preview = makeElement("div", "reference-editor-preview");
+  const url = sameOriginMediaUrl(item.url);
+  if (url) {
+    const image = makeElement("img", "reference-editor-image");
+    image.id = `reference-editor-image-${item.id}`;
+    image.src = url;
+    image.alt = workflowReferenceDescription(item);
+    preview.append(image);
+  } else {
+    preview.append(makeElement("p", "field-hint", "尚无已接受的参考图"));
+  }
+  const details = makeElement("div", "reference-editor-details");
+  details.append(makeElement("h4", "", workflowReferenceDescription(item)));
+  if (Array.isArray(item.references) && item.references.length > 0) {
+    details.append(makeElement("p", "field-hint", `生成此图使用的参考图：${item.references.join(", ")}`));
+  }
+  const ownsPause = currentProject.workflow_pause
+    && (currentProject.workflow_pause.image_id === item.id
+      || currentProject.workflow_pause.owner === item.id);
+  const review = item.review || (ownsPause ? currentProject.workflow_pause.review : null);
+  details.append(renderWorkflowImageReview(review, "参考图评审"));
+  if (ownsPause && currentProject.workflow_pause.error) {
+    details.append(makeElement("p", "inline-warning", `${asText(currentProject.workflow_pause.error, "参考图生成暂停")}（已尝试 ${countValue(currentProject.workflow_pause.attempts)} 次）`));
+  }
+  const originalPrompt = item.prompt;
+  const draftKey = workflowReferenceDraftKey(currentProjectId, item.id);
+  const field = makeElement("div", "field");
+  const label = makeElement("label", "", "生成的提示词");
+  const prompt = makeTextArea(5);
+  prompt.id = `workflow-reference-prompt-${item.id}`;
+  prompt.value = workflowReferenceDrafts.has(draftKey)
+    ? workflowReferenceDrafts.get(draftKey)
+    : originalPrompt;
+  label.htmlFor = prompt.id;
+  prompt.addEventListener("input", () => {
+    if (prompt.value === originalPrompt) workflowReferenceDrafts.delete(draftKey);
+    else workflowReferenceDrafts.set(draftKey, prompt.value);
+    updateWorkflowReferenceControls();
+  });
+  field.append(label, prompt);
+  details.append(field);
+  const actions = makeElement("div", "form-actions workflow-asset-actions reference-editor-actions");
+  const save = makeButton("保存提示词", "button button--secondary", () => {
+    void saveWorkflowReferencePrompt(item.id);
+  });
+  save.id = `save-workflow-reference-${item.id}`;
+  const retry = makeButton("重新生成", "button button--danger", () => {
+    void retryWorkflowReference(item.id);
+  });
+  retry.id = `retry-workflow-reference-${item.id}`;
+  actions.append(save, retry);
+  let remove = null;
+  if (item.url) {
+    remove = makeButton("删除参考图", "button button--danger", () => {
+      void deleteWorkflowReference(item.id);
+    });
+    remove.id = `delete-workflow-reference-${item.id}`;
+    actions.append(remove);
+  }
+  details.append(actions);
+  body.append(preview, details);
+  modal.append(body);
+  overlay.append(modal);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeWorkflowReferenceEditor();
+  });
+  const mount = document.getElementById("app") || document.body;
+  mount.append(overlay);
+  workflowReferenceEditor = overlay;
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", handleWorkflowReferenceEditorKeydown);
+  }
+  workflowReferenceForms.set(item.id, { prompt, save, retry, remove, originalPrompt });
+  updateWorkflowReferenceControls();
+  prompt.focus();
+}
+
 function renderWorkflowReferenceGate() {
   const gate = record(currentProject.workflow_gate);
   const hasGate = Boolean(gate && gate.stage === "references_reviewed");
@@ -3737,86 +3897,49 @@ function renderWorkflowReferenceGate() {
   );
   if (hasGate && gate.reason) section.append(makeElement("p", "field-hint", gate.reason));
 
-  const groups = [
-    { key: "character", title: "人物参考图", items: items.filter((item) => item.kind === "character") },
-    { key: "scene", title: "场景参考图", items: items.filter((item) => item.kind === "scene") },
-    { key: "other", title: "其他参考图", items: items.filter((item) => item.kind !== "character" && item.kind !== "scene") },
-  ].filter((group) => group.items.length > 0);
-  for (const group of groups) {
+  workflowReferenceForms.clear();
+  const characterItems = items.filter((item) => item.kind === "character");
+  if (characterItems.length > 0) {
+    const characterGroup = makeElement("section", "workflow-reference-group");
+    characterGroup.id = "workflow-reference-character-group";
+    characterGroup.append(makeElement("h4", "", "人物参考图"));
+    const byOwner = new Map();
+    for (const item of characterItems) {
+      if (!byOwner.has(item.owner)) byOwner.set(item.owner, []);
+      byOwner.get(item.owner).push(item);
+    }
+    for (const [owner, ownerItems] of byOwner) {
+      const person = makeElement("section", "workflow-reference-person");
+      person.id = `workflow-reference-character-${owner}`;
+      person.append(makeElement("h4", "", workflowReferenceCharacterName(owner)));
+      const grid = makeElement("div", "workflow-asset-grid");
+      for (const item of ownerItems) grid.append(renderWorkflowReferenceCard(item));
+      person.append(grid);
+      characterGroup.append(person);
+    }
+    section.append(characterGroup);
+  }
+  const sceneItems = items.filter((item) => item.kind === "scene");
+  if (sceneItems.length > 0) {
     const groupSection = makeElement("section", "workflow-reference-group");
-    groupSection.id = `workflow-reference-${group.key}-group`;
-    groupSection.append(makeElement("h4", "", group.title));
+    groupSection.id = "workflow-reference-scene-group";
+    groupSection.append(makeElement("h4", "", "场景参考图"));
     const grid = makeElement("div", "workflow-asset-grid");
-    for (const item of group.items) {
-      const card = makeElement("article", "workflow-asset-card");
-    card.id = `workflow-reference-${item.id}`;
-    card.append(makeElement("h4", "", `${item.kind === "character" ? "角色" : "场景"} · ${item.owner} · ${item.id}`));
-    if (Array.isArray(item.references) && item.references.length > 0) {
-      card.append(
-        makeElement("p", "field-hint", `生成此图使用的参考图：${item.references.join(", ")}`),
-      );
-    }
-    const url = sameOriginMediaUrl(item.url);
-    if (url) {
-      const image = makeElement("img", "workflow-frame-image");
-      image.id = `workflow-reference-image-${item.id}`;
-      image.src = url;
-      image.alt = `参考图 ${item.id}`;
-      image.loading = "lazy";
-      card.append(image);
-    } else {
-      card.append(makeElement("p", "field-hint", "尚无已接受的参考图；可编辑计划提示词并重试。"));
-    }
-    const ownsPause = pause && (pause.image_id === item.id || pause.owner === item.id);
-    const review = item.review || (ownsPause ? pause.review : null);
-    card.append(renderWorkflowImageReview(review, "参考图评审"));
-    if (ownsPause && pause.error) {
-      card.append(makeElement("p", "inline-warning", `${asText(pause.error, "参考图生成暂停")}（已尝试 ${countValue(pause.attempts)} 次）`));
-    }
-
-    const originalPrompt = item.prompt;
-    const draftKey = workflowReferenceDraftKey(currentProjectId, item.id);
-    const field = makeElement("div", "field");
-    const label = makeElement("label", "", "参考图提示词");
-    const prompt = makeTextArea(4);
-    prompt.id = `workflow-reference-prompt-${item.id}`;
-    prompt.value = workflowReferenceDrafts.has(draftKey)
-      ? workflowReferenceDrafts.get(draftKey)
-      : originalPrompt;
-    label.htmlFor = prompt.id;
-    prompt.addEventListener("input", () => {
-      if (prompt.value === originalPrompt) workflowReferenceDrafts.delete(draftKey);
-      else workflowReferenceDrafts.set(draftKey, prompt.value);
-      updateWorkflowReferenceControls();
-    });
-    field.append(label, prompt);
-    card.append(field);
-    const actions = makeElement("div", "form-actions workflow-asset-actions");
-    const save = makeButton("保存提示词", "button button--secondary", () => {
-      void saveWorkflowReferencePrompt(item.id);
-    });
-    save.id = `save-workflow-reference-${item.id}`;
-    const retry = makeButton("重试此参考图", "button button--danger", () => {
-      void retryWorkflowReference(item.id);
-    });
-    retry.id = `retry-workflow-reference-${item.id}`;
-    actions.append(save, retry);
-    let remove = null;
-    if (item.url) {
-      remove = makeButton("删除参考图", "button button--danger", () => {
-        void deleteWorkflowReference(item.id);
-      });
-      remove.id = `delete-workflow-reference-${item.id}`;
-      actions.append(remove);
-    }
-    card.append(actions);
-      workflowReferenceForms.set(item.id, { prompt, save, retry, remove, originalPrompt });
-      grid.append(card);
-    }
+    for (const item of sceneItems) grid.append(renderWorkflowReferenceCard(item));
     groupSection.append(grid);
     section.append(groupSection);
   }
-  if (groups.length === 0) {
+  const otherItems = items.filter((item) => item.kind !== "character" && item.kind !== "scene");
+  if (otherItems.length > 0) {
+    const groupSection = makeElement("section", "workflow-reference-group");
+    groupSection.id = "workflow-reference-other-group";
+    groupSection.append(makeElement("h4", "", "其他参考图"));
+    const grid = makeElement("div", "workflow-asset-grid");
+    for (const item of otherItems) grid.append(renderWorkflowReferenceCard(item));
+    groupSection.append(grid);
+    section.append(groupSection);
+  }
+  if (items.length === 0) {
     section.append(makeElement("p", "empty-summary", "当前没有可显示的参考图计划或资源。"));
   }
   if (!hasGate && items.some((item) => !item.url)) {
