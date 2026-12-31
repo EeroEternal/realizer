@@ -666,3 +666,41 @@ CPU 复现使用 PyTorch 2.15.0+cpu、diffusers 0.44.0 和 tests/test_h3_packed_
 | 1949 | 0.000075752 | 0.000033997 | 0.00940295 |
 
 这组输入仅验证梯度和分支隔离，没有真实镜头或解码样片。
+
+## P2 · 受限执行一次局部修复提案
+
+离线入口 `engine/h3_lsp_program.py` 默认关闭。调用方固定镜头、模型、检查点、原提示和编辑提示向量、调度器、时间窗及区域标签。只把提案的原始 JSON 文本交给 `execute_program`，避免先解析时丢失重复键。此入口不调用外部服务，也不读写素材。
+
+沿用上文 `replay_packed_prompt` 的单镜头参数，示例使用 5 帧合成输入。区域名指向导演预先批准的完整标签张量，每个张量独立标明目标、保护区和遮挡。
+
+```python
+from h3_lsp_program import Limits, execute_program
+
+source = """
+{"op":"local_prompt_smooth","region":"face","start":0,"stop":5,
+ "strength":1,"predictions":6,"steps":3,"max_delta":0.01}
+"""
+inputs = run.copy()
+regions = {"face": inputs.pop("labels")}
+reference, local, optimized, audit = execute_program(
+    source, regions=regions, limits=Limits(6, max_steps=3, max_delta=0.01),
+    **inputs,
+)
+```
+
+- 每次只接受一个至多 2048 字符的 JSON 对象。只允许表中两种操作，拒绝重复键、额外字段、未知区域和越界值。不能指定文件、代码、设备、整镜重拍或额外控制项。示例 inputs 只含必需的回放参数，省略 include_retake 和 person_guide。
+- 从零计帧，左闭右开区间必须包含在调用方窗口内。按压缩网格投影后必须有可编辑格。strength 在原提示与编辑提示向量间做线性插值，范围为 (0, max_strength]，上限默认 1。它不限制像素变化幅度。
+- predictions 是本次模型前向次数上限，不能超过 max_predictions。预检按实际调度序列从 index 起的剩余长度乘二计费，涵盖原片和局部分支。预算不足直接拒绝。此项不限制耗时、显存或多次调用的累计成本。
+
+| op | 附加字段 | 返回候选 |
+|---|---|---|
+| local_prompt | 无 | local，optimized 为 None |
+| local_prompt_smooth | steps 和 max_delta | local 及其独立 CPU 优化结果，要求可见边界 |
+
+梯度步数和累计改动上限沿用上一节，并受调用方 max_steps、max_delta 限制，两项默认均为零。将 audit 与模型、输入、种子和区域标签版本一起保存，可核对提案、调用方预算、分支位置、预测次数、可编辑格数及可选优化报告。单次调用不选片、不覆盖原片。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_lsp_program.py tests/test_h3_packed_replay.py
+```
+
+沿用上一节的 CPU 模型和输入。1947、1948、1949 三个种子各有 2 个可编辑格，实测各调用模型 4 次。三路视频张量与直接调用回放和优化函数逐项相等，音频保持原样。另测切换区域、缩短时间窗和半强度插值，仅选中的 1 个格发生变化。以上仅验证执行约束，未评测真实镜头的修复效果。
