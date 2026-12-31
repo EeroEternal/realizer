@@ -1246,6 +1246,26 @@ class FP8Linear(nn.Module):
         return out.reshape(*orig_shape[:-1], out.shape[-1])
 
 
+@dataclass(frozen=True)
+class VideoReference:
+    queries: torch.Tensor
+    keys: torch.Tensor
+    strength: float
+
+
+def _mix_video_references(output, q, k, v, references):
+    """Mix disjoint packed query rows without allocating a full attention mask."""
+    for ref in references:
+        guided = F.scaled_dot_product_attention(
+            q.index_select(2, ref.queries),
+            k.index_select(2, ref.keys),
+            v.index_select(2, ref.keys),
+        )
+        original = output.index_select(2, ref.queries)
+        output.index_copy_(2, ref.queries, original.lerp(guided, ref.strength))
+    return output
+
+
 class FusedQKVAttention(nn.Module):
     """Ulysses sequence-parallel self-attention with fused FP8 QKV, cuDNN SDPA & optional Phase 4/6 hooks."""
 
@@ -1339,12 +1359,13 @@ class FusedQKVAttention(nn.Module):
         *,
         text_indices: torch.Tensor | None = None,
         attn_bias_rules: list[dict[str, Any]] | None = None,
+        video_refs: tuple[VideoReference, ...] = (),
         kv_reuse_bank: dict[str, torch.Tensor] | None = None,
         kv_reuse_strength: float = 0.0,
         capture_kv_out: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Controlled attention path for Phase 4 text-token bias & Phase 6 selective KV reuse."""
-        if not attn_bias_rules and not kv_reuse_bank and capture_kv_out is None:
+        if not video_refs and not attn_bias_rules and not kv_reuse_bank and capture_kv_out is None:
             return self.forward(hidden_states, rotary_emb)
 
         B, S_local, _ = hidden_states.shape
@@ -1382,6 +1403,8 @@ class FusedQKVAttention(nn.Module):
         else:
             attn_out = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
 
+        if video_refs:
+            attn_out = _mix_video_references(attn_out, q, k, v, video_refs)
         attn_out = attn_out.transpose(1, 2).contiguous()
         attn_out = self._all_to_all_h2s(attn_out).reshape(B, S_local, self.heads * self.head_dim)
         return self.o_proj(attn_out)
@@ -1462,6 +1485,7 @@ class FastH3Block(nn.Module):
         layer_mod: dict[str, float] | None = None,
         text_indices: torch.Tensor | None = None,
         attn_bias_rules: list[dict[str, Any]] | None = None,
+        video_refs: tuple[VideoReference, ...] = (),
         kv_reuse_bank: dict[str, torch.Tensor] | None = None,
         kv_reuse_strength: float = 0.0,
         capture_kv_out: dict[str, torch.Tensor] | None = None,
@@ -1480,6 +1504,7 @@ class FastH3Block(nn.Module):
             and abs(mlp_scale - 1.0) <= 1e-5
             and abs(res_gate - 1.0) <= 1e-5
             and not attn_bias_rules
+            and not video_refs
             and not kv_reuse_bank
             and capture_kv_out is None
         )
@@ -1504,6 +1529,7 @@ class FastH3Block(nn.Module):
             rotary_emb,
             text_indices=text_indices,
             attn_bias_rules=attn_bias_rules,
+            video_refs=video_refs,
             kv_reuse_bank=kv_reuse_bank,
             kv_reuse_strength=kv_reuse_strength,
             capture_kv_out=capture_kv_out,
@@ -1659,6 +1685,7 @@ class FastH3Transformer(nn.Module):
 
         layer_mods: dict[int, dict[str, float]] = kw.get("layer_mods") or {}
         attn_biases: dict[int, list[dict[str, Any]]] = kw.get("attn_biases") or {}
+        video_references = kw.get("video_references") or {}
         kv_cfg: dict[str, Any] = kw.get("kv_cache_spec") or {}
         kv_capture_layers = set(int(x) for x in (kv_cfg.get("capture_layers") or []))
         kv_reuse_banks: dict[int, dict[str, torch.Tensor]] = kv_cfg.get("reuse_banks") or {}
@@ -1698,7 +1725,8 @@ class FastH3Transformer(nn.Module):
             ab = attn_biases.get(lid)
             rb = kv_reuse_banks.get(lid)
             cap = {} if lid in kv_capture_layers else None
-            if lm is None and ab is None and rb is None and cap is None:
+            refs = video_references.get(lid, ())
+            if lm is None and ab is None and rb is None and cap is None and not refs:
                 h_local = block(h_local, mod, adaln_local, rot_local)
             else:
                 h_local = block.forward_controlled(
@@ -1709,6 +1737,7 @@ class FastH3Transformer(nn.Module):
                     layer_mod=lm,
                     text_indices=text_indices,
                     attn_bias_rules=ab,
+                    video_refs=refs,
                     kv_reuse_bank=rb,
                     kv_reuse_strength=kv_reuse_strength,
                     capture_kv_out=cap,

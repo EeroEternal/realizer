@@ -559,3 +559,36 @@ python -m pytest -q tests/test_lsp_geometry.py tests/test_camera_eval.py tests/t
 ```
 
 CPU 合成回归使用随机种子 11 的纹理，124 帧内分别向右移动 0、18、36 像素，参考轨迹右移 36 像素。搬运组相对两组对照的平均误差差值约为 −18.5、−9.25 像素。这里只验证计量，未运行模型或评判真实画质。
+
+## P1 · 单镜回放中的人物跨帧注意力
+
+沿用上文单卡 FastH3 检查点回放。在同一镜头选一个表演可信的时间格，把参考面部和嘴部在原始 labels 中标为保护区（2），保留遮挡标注（3）。其余时间格中待引导的位置要落在编辑区（1）。先用 project_labels 查看各帧所属的压缩时间格。人工检查同格内所有帧，避免把闭眼、遮挡或过渡口型作为参考。
+
+另备 CPU uint8 张量 regions，形状与 project_labels 返回的 grid 相同，按时间、高、宽排列。每个 32 × 32 空间格只能选一类，0 忽略，1 面部身份区域，2 嘴部。逐格跟踪同一人物，参考格与目标格用相同编码。无法分开嘴和脸时跳过嘴部实验。参考格的非零位置投影后必须为保护区，即使在编辑窗外也检查遮挡。目标自动与编辑窗内可编辑格取交集，每个开启的区域都要有来源和目标。
+
+```python
+from h3_local_repair import project_labels
+from h3_packed_replay import PersonGuide, replay_packed_prompt
+
+grid, bins = project_labels(labels, start=24, stop=72)
+assert regions.shape == grid.shape
+guide = PersonGuide(regions, reference_bin=int(bins[8]), layer=0,
+                    identity=0.25, mouth=0.0)
+reference, guided = replay_packed_prompt(
+    fast_tr, block_state, index=i,
+    scheduler=components.scheduler, audio_scheduler=components.audio_scheduler,
+    edit_prompt_embeds=block_state.prompt_embeds,
+    labels=labels, video_shape=tuple(labels.shape), start=24, stop=72,
+    person_guide=guide,
+)
+```
+
+仅修改局部分支，不与 include_retake 合用。每个剩余去噪步在指定层取当前噪声水平的同类参考视频 K/V，对目标 Q 单独做注意力，再按 [0, 1] 的强度混入原注意力输出。省略 person_guide 或两项强度为零时走原路径。后续层和步骤仍可能在可编辑区域内传播变化，保护区和音频每步由原轨迹恢复。
+
+CPU 复现使用 Diffusers 0.43.0、单层随机权重（1947）与三组合成输入（1947、1948、1949）。测试包含移动换位、遮挡、单步查询行选择、分支隔离和零强度回放。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q -rs tests/test_h3_packed_replay.py tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py tests/test_h3_mask_preflight.py
+```
+
+真实权重实验仍待执行。固定原提示词、检查点、参考格与标注，分别保留关闭、仅身份、仅嘴部、两者开启的原速样片。记录强度和层号，逐种子检查身份漂移、眨眼、口型同步、表情自然度和冻结脸。示例强度仅用于实验。
