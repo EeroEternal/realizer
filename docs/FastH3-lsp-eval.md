@@ -49,3 +49,34 @@ python -m pytest -q tests/test_h3_local_repair.py tests/test_fast_dit_controls.p
 ```
 
 合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。尚未接入真实 FastH3 调度器或验证车窗样片。
+
+## 缺陷定位与人工对照
+
+先由审片人独立标注原速片段，按 `sha256sum window-1947.mkv` 的结果填写 video_sha256。以下为 `human.json` 格式示例，哈希和坐标都是占位值。确认无缺陷时填写空数组。
+
+```json
+{
+  "video_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "findings": [{
+    "category": "identity",
+    "start_s": 1.0, "end_s": 1.5,
+    "box": {"left": 0.45, "top": 0.3, "right": 0.51, "bottom": 0.39},
+    "evidence": "车窗旁士兵左脸出现暗斑"
+  }]
+}
+```
+
+时间窗以秒为单位，含起点、不含终点。矩形左上角原点，横纵坐标分别除以画面宽高，一个时间窗用一个包围框。快速移动时分段标注。类别沿用 period、props、identity、motion、framing、continuity，面部斑点归入 identity。包围框只供定位，不直接当作修复掩膜。
+
+以下第一条命令需配置 GEMINI_API_KEY，会外发 8 fps 静音预览和场景简述，仅在获准外发这些内容时运行。定位默认关闭，不改变有声素材的授权要求。第二条只读本地 JSON，每次对照一个镜头。
+
+```bash
+python -m realizer.film_gemini window-1947.mkv --brief '车窗旁的士兵' \
+  --localize --html review.html > review.json
+python -m realizer.film_defect_eval review.json human.json --threshold 0.5 > scores.json
+python -m pytest -q tests/test_film_gemini.py tests/test_film_defect_eval.py
+```
+
+- 归档原片哈希、生成配置、评审模型、简述、人工标注、评审响应和评分。拒绝哈希不一致、评审未完成、时间越界或缺失定位信息的输入。
+- 同类别且时间 IoU 与区域 IoU 都达到阈值才可配对。先最大化一对一匹配数量，再最大化各对两项 IoU 乘积之和。matches 逐对记录两项 IoU，false_positives 和 false_negatives 分别列出未匹配的预测和人工标注索引。索引从 0 开始，重复预测也计误报。
+- 置信度低于 0.7 或 uncertain 为真的预测列入 manual_review，仍参与评分。用 HTML 定位后回看原速素材，8 fps 预览可能遗漏短时缺陷。0.7 和默认 IoU 阈值 0.5 都是实验初值，尚未用真实样片校准。工具不触发重拍或自动选片。
