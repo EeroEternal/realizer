@@ -52,12 +52,17 @@ def probe_video(path, frames, fps=None, *, size=None):
 
 @contextmanager
 def encode_video(reference, output, rate, width, height):
-    """Accept raw BGR24 frames and retain all reference audio, including tails."""
+    """Accept raw BGR24 frames and retain all reference audio, or pass None for silent review."""
     command = [
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-copyts",
         "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size",
         f"{width}x{height}", "-framerate", rate, "-i", "pipe:0",
-        "-i", str(reference.absolute()), "-map", "0:v:0", "-map", "1:a?",
+    ]
+    if reference is None:
+        command += ["-map", "0:v:0"]
+    else:
+        command += ["-i", str(reference.absolute()), "-map", "0:v:0", "-map", "1:a?"]
+    command += [
         "-c:v", "ffv1", "-c:a", "copy", "-avoid_negative_ts", "disabled", str(output.absolute()),
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:

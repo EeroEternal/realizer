@@ -160,14 +160,27 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("registration", type=Path)
     check.add_argument("--registration-sha256", required=True)
-    check.add_argument("--review-dir", type=Path, help="new directory for full-speed review sheets")
+    outputs = check.add_mutually_exclusive_group()
+    outputs.add_argument("--review-dir", type=Path, help="new directory for full-speed review sheets")
+    outputs.add_argument("--blind-dir", type=Path, help="new directory for blind visual review")
+    tally = commands.add_parser("tally")
+    tally.add_argument("directory", type=Path)
+    tally.add_argument("ballot", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "tally":
+            from .film_lsp_blind import tally
+
+            report = tally(args.directory, args.ballot)
         else:
             report = compare(args.plan, args.baseline, args.registration, args.registration_sha256)
-            if args.review_dir is not None:
+            if args.blind_dir is not None:
+                from .film_lsp_blind import export_blind
+
+                report = export_blind(args.plan.parent, args.blind_dir, report)
+            elif args.review_dir is not None:
                 from .film_lsp_screening import export_screening
 
                 report = export_screening(args.plan.parent, args.review_dir, report)

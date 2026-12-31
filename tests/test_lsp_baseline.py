@@ -210,3 +210,121 @@ def test_screening_rejects_shifted_video_and_cleans_partial_output(plan, monkeyp
         main()
     assert "zero-based" in capsys.readouterr().err
     assert not directory.exists()
+
+
+@requires_media
+def test_blind_review_and_tally(plan, monkeypatch, capsys):
+    directory = plan.parent / "blind"
+    ref = plan.parent / "1947/reference.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-i", str(ref.with_name("replay.mkv")),
+        "-f", "lavfi", "-i", "sine=duration=0.25", "-c:v", "copy", "-c:a", "pcm_s16le",
+        "-metadata", "title=1947-reference", "-y", str(ref),
+    ], check=True)
+    args = screening_args(plan, directory)
+    args[-2] = "--blind-dir"
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads((directory / "comparison.json").read_text())
+    assert report["results"]["1948"]["local"]["drift"]["status"] == "exceeded"
+    public = directory / "review"
+    ballot = json.loads((public / "ballot.json").read_text())
+    assert set(ballot) == {"reviewer", "comparison_sha256", "votes"}
+    assert len(ballot["votes"]) == 9
+    assert {p.name for p in public.iterdir()} == {"ballot.json", *report["blind"]}
+    for vote in ballot["votes"]:
+        assert set(vote) == {"file", "sha256", "choice", "reason"}
+        entry = report["blind"][vote["file"]]
+        path = public / vote["file"]
+        assert vote["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path),
+        ]))
+        assert [s["codec_type"] for s in info["streams"]] == ["video"]
+        assert "1947-reference" not in str(info)
+        seed, order = entry["seed"], entry["order"]
+        capture = cv2.VideoCapture(str(path))
+        try:
+            assert capture.get(cv2.CAP_PROP_FPS) == 24
+            for i in range(4):
+                ok, frame = capture.read()
+                assert ok and frame.shape == (56, 64, 3)
+                y = 20 if seed == "1949" and i == 2 else 8
+                for j, mode in enumerate(order):
+                    delta = {"reference": 0, "retake": 5, "local": 30 if i in (1, 2) else 0}[mode]
+                    assert np.all(frame[24+y, 32*j+y] == int(seed) % 100 + delta)
+            assert not capture.read()[0]
+        finally:
+            capture.release()
+        vote["reason"] = "可见斑点"
+        if "local" in order:
+            winner = "local" if "reference" in order else "retake"
+            vote["choice"] = "AB"[order.index(winner)]
+        else:
+            vote["choice"] = "tie" if seed == "1947" else "unusable"
+
+    ballot["reviewer"] = "human-1"
+    ballot["votes"].reverse()
+    filled = plan.parent / "filled.json"
+    filled.write_text(json.dumps(ballot))
+    monkeypatch.setattr(sys, "argv", ["baseline", "tally", str(directory), str(filled)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["counts"] == {
+        "local_vs_reference": dict(win=3, tie=0, loss=0, unusable=0),
+        "local_vs_retake": dict(win=0, tie=0, loss=3, unusable=0),
+        "retake_vs_reference": dict(win=0, tie=1, loss=0, unusable=2),
+    }
+    assert len(result["results"]) == 9
+    assert all(r["reason"] == "可见斑点" for r in result["results"])
+
+    votes = ballot["votes"]
+    for invalid in [
+        {"votes": votes[:-1]}, {"votes": votes[:-1] + votes[:1]},
+        {"comparison_sha256": "0" * 64}, {"reviewer": " "},
+        *({"votes": [{**votes[0], **edit}, *votes[1:]]}
+          for edit in ({"reason": ""}, {"choice": "local"}, {"sha256": "0" * 64})),
+    ]:
+        filled.write_text(json.dumps({**ballot, **invalid}))
+        with pytest.raises(SystemExit):
+            main()
+        capsys.readouterr()
+    # Even a matching manifest digest cannot excuse a duplicated matchup.
+    manifest = directory / "comparison.json"
+    original = manifest.read_bytes()
+    first, second = (report["blind"][v["file"]] for v in votes[:2])
+    second.update(seed=first["seed"], order=first["order"][::-1])
+    manifest.write_text(json.dumps(report))
+    changed = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    filled.write_text(json.dumps({**ballot, "comparison_sha256": changed}))
+    with pytest.raises(SystemExit):
+        main()
+    assert "repeated comparison" in capsys.readouterr().err
+    manifest.write_bytes(original)
+    filled.write_text(json.dumps(ballot))
+    (public / votes[0]["file"]).write_bytes(b"changed")
+    with pytest.raises(SystemExit):
+        main()
+    assert "video digest changed" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        main()
+    assert (public / votes[0]["file"]).read_bytes() == b"changed"
+
+
+def test_blind_review_cleans_partial_output(plan, monkeypatch):
+    from realizer import film_lsp_blind
+
+    def fail(paths, output, run):
+        output.write_bytes(b"partial")
+        raise ValueError("failed render")
+
+    monkeypatch.setattr(film_lsp_blind, "_render", fail)
+    directory = plan.parent / "blind"
+    args = screening_args(plan, directory)
+    args[-2] = "--blind-dir"
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        main()
+    assert not directory.exists()
