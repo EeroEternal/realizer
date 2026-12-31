@@ -1,8 +1,63 @@
 """Opt-in prompt edits from a single FastH3 denoise loop's pre-step state."""
 
+from dataclasses import dataclass
+
 import torch
-from fast_dit import FastH3Transformer
+from fast_dit import FastH3Transformer, VideoReference
+from h3_local_repair import project_labels
 from h3_scheduler_replay import H3SchedulerReplay
+
+
+@dataclass(frozen=True)
+class PersonGuide:
+    """Tracked packed cells: 0 ignored, 1 identity, 2 mouth."""
+
+    regions: torch.Tensor
+    reference_bin: int
+    layer: int
+    identity: float = 0.0
+    mouth: float = 0.0
+
+    def prepare(self, labels, start, stop, video_rows, layer_count):
+        grid, _ = project_labels(labels, start=start, stop=stop)
+        regions = self.regions
+        if (
+            not isinstance(regions, torch.Tensor)
+            or regions.device.type != "cpu"
+            or regions.dtype != torch.uint8
+            or regions.shape != grid.shape
+            or regions.max().item() > 2
+        ):
+            raise ValueError("expected CPU uint8 person regions matching video grid")
+        if type(self.layer) is not int or not 0 <= self.layer < layer_count:
+            raise ValueError("invalid person guide layer")
+        t = self.reference_bin
+        if type(t) is not int or not 0 <= t < len(grid):
+            raise ValueError("invalid reference bin")
+        # Outside-window cells hide occlusions in the edit grid. Check the
+        # source against the unwindowed annotations and require protection.
+        full, _ = project_labels(labels, start=0, stop=len(labels))
+        if ((regions[t] != 0) & (full[t] != 2)).any():
+            raise ValueError("reference cells must be protected and visible")
+        rows = video_rows.reshape(grid.shape)
+        refs = []
+        for code, strength in enumerate((self.identity, self.mouth), start=1):
+            if type(strength) not in (int, float) or not 0 <= strength <= 1:
+                raise ValueError("invalid person guide strength")
+            if not strength:
+                continue
+            source = regions[t] == code
+            target = (regions == code) & (grid == 1)
+            if not source.any() or not target.any():
+                raise ValueError("missing person reference or editable target")
+            refs.append(
+                VideoReference(
+                    rows[target.to(rows.device)],
+                    rows[t][source.to(rows.device)],
+                    float(strength),
+                )
+            )
+        return {self.layer: tuple(refs)} if refs else {}
 
 
 def _check_layout(layout, video, audio, prompt, nv, na, shape):
@@ -57,6 +112,7 @@ def replay_packed_prompt(
     start: int,
     stop: int,
     include_retake: bool = False,
+    person_guide: PersonGuide | None = None,
 ):
     """Synchronously replay the standard H3 block with a layout-preserving edit.
 
@@ -101,7 +157,26 @@ def replay_packed_prompt(
         ):
             raise ValueError("row plan differs from generated video or audio schedule")
 
-    def factory(embeds):
+    original_kwargs = block_state.attention_kwargs
+    if "video_references" in (original_kwargs or {}):
+        raise ValueError("video_references reserved for person guide")
+    edit_kwargs = original_kwargs
+    if person_guide is not None:
+        if include_retake:
+            raise ValueError("person guide requires local replay without retake")
+        if labels.shape != video_shape:
+            raise ValueError("labels must match source video")
+        refs = person_guide.prepare(
+            labels,
+            start,
+            stop,
+            layout["video_indices"][nv:],
+            len(transformer.transformer_blocks),
+        )
+        if refs:
+            edit_kwargs = {**(original_kwargs or {}), "video_references": refs}
+
+    def factory(embeds, attention_kwargs):
         def predict(i, _vt, _at, current_video, current_audio):
             times, rows = plan[i]
             dv, da = transformer(
@@ -110,7 +185,7 @@ def replay_packed_prompt(
                 encoder_hidden_states=embeds,
                 timestep=times,
                 timestep_indices=rows,
-                attention_kwargs=block_state.attention_kwargs,
+                attention_kwargs=attention_kwargs,
                 return_dict=False,
                 **layout,
             )
@@ -125,6 +200,6 @@ def replay_packed_prompt(
         start=start,
         stop=stop,
         include_retake=include_retake,
-        reference=factory(prompt),
-        edit=factory(edit_prompt_embeds),
+        reference=factory(prompt, original_kwargs),
+        edit=factory(edit_prompt_embeds, edit_kwargs),
     )

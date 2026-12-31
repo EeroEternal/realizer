@@ -12,8 +12,8 @@ Model = pytest.importorskip(
     "diffusers.models.transformers.transformer_minimax_h3"
 ).MiniMaxH3Transformer3DModel
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
-from fast_dit import FastH3Transformer
-from h3_packed_replay import replay_packed_prompt
+from fast_dit import FastH3Transformer, _mix_video_references
+from h3_packed_replay import PersonGuide, replay_packed_prompt
 
 
 @pytest.fixture
@@ -165,3 +165,94 @@ def test_retake_matches_independent_full_mask_replay(packed):
     assert torch.equal(local[0][1:], original[0][1:])
     assert not torch.equal(retake[0][1], original[0][1])
     assert not torch.equal(retake[0][2:], original[0][2:])
+
+
+@pytest.fixture
+def tracked(packed):
+    packed["labels"][:2] = 2
+    packed["labels"][2:] = 1
+    packed["start"] = 2
+    state = packed["block_state"]
+    packed["edit_prompt_embeds"] = state.prompt_embeds
+    state.attention_kwargs = {"text_embed_scale": 1.0}
+    advance(packed, 0)
+    return torch.tensor([[[1, 2]], [[2, 1]]], dtype=torch.uint8)
+
+
+def test_person_attention_uses_only_matching_packed_rows(packed, tracked):
+    guide = PersonGuide(tracked, 0, 0, identity=0.25, mouth=0.5)
+    refs = guide.prepare(packed["labels"], 2, 5, torch.arange(6, 10), 1)[0]
+    v = torch.arange(10.0).reshape(1, 1, 10, 1)
+    out = _mix_video_references(torch.zeros_like(v), v, v, v, refs)
+    assert out.flatten().tolist() == [0.0] * 8 + [3.5, 1.5]
+
+
+@pytest.mark.parametrize("packed", [1947, 1948, 1949], indirect=True)
+def test_person_guide_is_local_and_branch_isolated(packed, tracked):
+    baseline, _ = replay_packed_prompt(**packed)
+    for identity, mouth, changed in [
+        (0, 0, []),
+        (0.3, 0, [3]),
+        (0, 0.4, [2]),
+        (0.3, 0.4, [2, 3]),
+    ]:
+        ref, local = replay_packed_prompt(
+            **packed, person_guide=PersonGuide(tracked, 0, 0, identity, mouth)
+        )
+        assert torch.equal(ref[0], baseline[0])
+        assert torch.equal(ref[1], baseline[1])
+        assert torch.equal(local[1], baseline[1])
+        assert torch.equal(local[0][:2], baseline[0][:2])
+        # Subsequent global attention can spread changes among editable cells.
+        for row in changed:
+            assert not torch.equal(local[0][row], ref[0][row])
+        if not changed:
+            assert torch.equal(local[0], ref[0])
+    assert packed["block_state"].attention_kwargs == {"text_embed_scale": 1.0}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("identity", float("nan")),
+        ("mouth", -0.1),
+        ("identity", 1.01),
+        ("layer", 1),
+        ("reference_bin", -1),
+        ("reference_bin", True),
+        ("regions", torch.ones(2, 2, 1, dtype=torch.uint8)),
+        ("regions", torch.full((2, 1, 2), 3, dtype=torch.uint8)),
+    ],
+)
+def test_person_guide_validation(packed, tracked, field, value):
+    kwargs = {"regions": tracked, "reference_bin": 0, "layer": 0, "identity": 0.3}
+    kwargs[field] = value
+    with pytest.raises(ValueError):
+        replay_packed_prompt(**packed, person_guide=PersonGuide(**kwargs))
+
+
+def test_person_guide_rejects_occlusion_and_retake(packed, tracked):
+    guide = PersonGuide(tracked, 0, 0, identity=0.3)
+    with pytest.raises(ValueError, match="retake"):
+        replay_packed_prompt(**packed, person_guide=guide, include_retake=True)
+    packed["labels"][0, 0, 0] = 3
+    with pytest.raises(ValueError, match="protected"):
+        replay_packed_prompt(**packed, person_guide=guide)
+    packed["labels"][0, 0, 0] = 2
+    packed["labels"][4, 0, -1] = 3
+    with pytest.raises(ValueError, match="editable target"):
+        replay_packed_prompt(**packed, person_guide=guide)
+
+
+@pytest.mark.parametrize("identity,mouth,row", [(0.3, 0, 3), (0, 0.4, 2)])
+def test_last_step_single_layer_changes_only_selected_row(
+    packed, tracked, identity, mouth, row
+):
+    last = len(packed["scheduler"].timesteps) - 1
+    for i in range(1, last):
+        advance(packed, i)
+    packed["index"] = last
+    ref, local = replay_packed_prompt(
+        **packed, person_guide=PersonGuide(tracked, 0, 0, identity, mouth)
+    )
+    assert (local[0] != ref[0]).any(dim=1).nonzero().flatten().tolist() == [row]
