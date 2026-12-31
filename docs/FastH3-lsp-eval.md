@@ -309,3 +309,33 @@ python -m pytest -q tests/test_lsp_baseline.py -k blind
 - counts 按配对累计所有票，每人每个种子各投一票。三个种子、两位评审时，每种配对共六票。判断改善能否跨种子复现时，逐一查看 seeds 下的 comparisons，避免把同一种子的多票当成多次生成。
 - 每组保留原始选择、左右顺序、评审编号、理由和解盲结果。胜、平、负中出现两种以上结果时 disagreement 为 true。有分歧或任一票不可用时 vote_review_required 为 true，全部不可用也需复核。
 - 每个种子的 drift 并列显示无修改回放、VAE 往返、局部修复和整镜重拍的超限与缺测项。票数一致也需独立核对这些项目及身份、对白表现。程序不以多数票选片，不覆盖原片。
+
+## 审片后核算每次采纳修改的成本
+
+可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。
+
+```json
+{
+  "comparison_sha256": "替换为比较文件的64位小写十六进制摘要",
+  "runs": [{
+    "seed": 1947,
+    "shared": [{"gpu_seconds": 21, "peak_gpu_bytes": 8000000000, "checkpoint_bytes": 600000000}],
+    "local": [
+      {"gpu_seconds": 3, "peak_gpu_bytes": 9000000000, "checkpoint_bytes": 0, "failure": "显存不足"},
+      {"gpu_seconds": 8, "peak_gpu_bytes": 7500000000, "checkpoint_bytes": 0}
+    ],
+    "retake": [{"gpu_seconds": 7, "peak_gpu_bytes": 7500000000, "checkpoint_bytes": 0}],
+    "keep": "reference",
+    "reason": "局部修复有接缝，整镜重拍改变了表情"
+  }]
+}
+```
+
+- 从运行日志填写各次尝试。shared 记录原片、基线和两分支共用的工作，local 和 retake 只记各自新增的工作。每组按时间列出失败尝试及原因，最后一项为本次比较所用的成功输出，省略 failure。画面不可用但已生成的结果通过 keep 和 reason 记录。此命令用于三路素材齐全的比较。
+- gpu_seconds 为各卡占用秒数之和，peak_gpu_bytes 为单卡峰值，checkpoint_bytes 为本次新增写入的检查点字节数。复用时填 0，重写按实际写入累计。total 与 by_stage 分别汇总全批和各阶段的时间、显存最大值、累计写入量和重试次数。累计写入量不表示当前磁盘占用。
+- 人工填写 keep 为 reference、local 或 retake，并说明理由。gpu_seconds_per_accepted_edit 用全批 GPU 秒数（含失败及保留原片的种子）除以采纳 local 或 retake 的种子数。全部保留原片时为 null。报告并列保留漂移结果，便于核对超限项。摘要绑定文件版本，无法验证人工读数或判断审片结论，命令不会替换素材。
+
+```bash
+python -m realizer.film_lsp_baseline costs window/blind/comparison.json window/ledger.json > window/costs.json
+python -m pytest -q tests/test_lsp_baseline.py -k costs
+```
