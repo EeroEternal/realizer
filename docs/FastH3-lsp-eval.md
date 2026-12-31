@@ -103,6 +103,24 @@ from h3_packed_replay import replay_packed_prompt
 OMP_NUM_THREADS=1 python -m pytest -q -rs tests/test_h3_packed_replay.py tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py
 ```
 
+## 从解码帧导出保留原音轨的局部候选
+
+先用同版本 FastH3 VAE 和原有后处理将局部分支解码为完整镜头的 RGB 帧。工具不接受 latent，也不负责 VAE 解码。按种子保存无批次维的 uint8 数组，形状为 (帧数, 高, 宽, 3)。若 rgb 是后处理得到的 [0, 1] 浮点数组，沿用 engine/server.py 的量化方式。
+
+```python
+np.save("window/1947/local-rgb.npy", np.clip(rgb * 255.0, 0, 255).astype(np.uint8))
+```
+
+安装带 FFV1 的 ffmpeg 和 ffprobe。在每个种子目录使用同一次生成的 reference.mkv，以下示例只处理 1947。保留输出 JSON 以便与后续 compare 的候选摘要核对。
+
+```bash
+python -m realizer.film_lsp_candidate window/1947/reference.mkv \
+  window/1947/local-rgb.npy window/1947/local.mkv > window/1947/local-export.json
+python -m pytest -q tests/test_lsp_candidate.py tests/test_lsp_baseline.py
+```
+
+原片须为从零开始的恒定帧率视频。程序用 FFV1 无损编码整段画面，直接复制所有原音轨，包括延迟起播的轨道和超过画面末尾的部分。无声原片生成无声候选。导出前核对尺寸、帧数、帧率、逐帧时间戳、解码像素和音轨参数，并逐包比对音频摘要、PTS 和包含采样裁切信息的附加数据。MKV 重封装时，ffprobe 推算的包时长可能有毫秒级舍入差异，因此不比较该字段。若重新封装改变时间戳则拒绝导出。通过检查后在目标目录用硬链接创建新 MKV，不覆盖已有文件。报告包含输入和成片的 SHA-256。音轨一致仍需配合口型和表演复核。
+
 ## 离线缺陷定位复核
 
 每份 JSON 仅评一个镜头中的一种具体缺陷。由独立评审填写，另由人工逐帧标记该缺陷的可见像素为 1。若修复掩膜覆盖整张脸而评审目标是斑点，需另画斑点标注。工具不调用模型、不外发音视频，也不启动修复。原有对白盲评的外发授权流程不变。
