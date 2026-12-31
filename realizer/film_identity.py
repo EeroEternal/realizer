@@ -16,13 +16,14 @@ from PIL import Image, ImageOps
 from .film_sound import models
 
 
-def detector():
+def detector(*, blendshapes=False):
     import mediapipe as mp
 
     vision = mp.tasks.vision
     opts = vision.FaceLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(models() / "face.task")),
         num_faces=2,
+        output_face_blendshapes=blendshapes,
         min_face_detection_confidence=0.55,
     )
     return vision.FaceLandmarker.create_from_options(opts)

@@ -11,22 +11,14 @@ from .film_camera_eval import projection_samples
 from .film_lsp_baseline import StrictModel
 from .film_lsp_eval import _local_file, _sha256
 from .film_lsp_media import probe_video
+from .film_lsp_spans import Screening, Span, affected_frames
 
 SIZE = (320, 192)
 ARMS = ("unguided", "geometry", "transport")
 ARTIFACTS = ("bent_lines", "occlusion_ghosts", "repeated_texture")
 
 
-class Span(StrictModel):
-    start: int = Field(ge=0)
-    stop: int = Field(gt=0)
-    evidence: str = Field(pattern=r"\S")
-
-
-class Review(StrictModel):
-    reviewer: str = Field(pattern=r"\S")
-    playback_rate: float = Field(ge=1, le=1)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+class Review(Screening):
     bent_lines: list[Span] | None
     occlusion_ghosts: list[Span] | None
     repeated_texture: list[Span] | None
@@ -57,23 +49,7 @@ class Plan(StrictModel):
 
 
 def _review(review, digest, frames):
-    if review is None:
-        return None
-    if review.sha256 != digest:
-        raise ValueError("review does not match video SHA-256")
-    counts = {}
-    for key in ARTIFACTS:
-        spans = getattr(review, key)
-        if spans is None:
-            counts[key] = None
-            continue
-        affected = set()
-        for span in spans:
-            if not span.start < span.stop <= frames:
-                raise ValueError(f"invalid {key} frame range")
-            affected.update(range(span.start, span.stop))
-        counts[key] = len(affected)
-    return counts
+    return affected_frames(review, digest, frames, ARTIFACTS)
 
 
 def _paired(streams):
