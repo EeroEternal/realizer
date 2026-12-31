@@ -48,7 +48,37 @@ video_shape 来自生成配置，须与标注完全一致，使用实际 17*n+5 
 python -m pytest -q tests/test_h3_local_repair.py tests/test_fast_dit_controls.py tests/test_lsp_eval.py
 ```
 
-合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。尚未接入真实 FastH3 调度器或验证车窗样片。
+合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。真实车窗样片仍待验证。
+
+### 用 MiniMaxH3Scheduler 回放音视频检查点
+
+使用 Diffusers 0.43.0 时，可在同一模型的预测前捕获两个独立调度器。以下片段放在单样本去噪循环内，i 是下一步的零基索引。传入去掉条件行的生成 latent。不要在 scheduler.step 内捕获，此时模型已完成本步预测。
+
+```python
+from h3_scheduler_replay import H3SchedulerReplay
+
+saved = H3SchedulerReplay(
+    index=i, video=latents[num_condition_video_rows:],
+    audio=audio_latents[num_condition_audio_rows:],
+    scheduler=pipe.scheduler, audio_scheduler=pipe.audio_scheduler,
+    control=proxy.control,
+)
+original, local = saved.replay(
+    device=latents.device, video_shape=(frames, height, width),
+    labels=labels, start=24, stop=72,
+    reference=make_original_predictor, edit=make_edit_predictor,
+)
+```
+
+两个工厂各接收独立的 DenoiseBranch，返回预测函数
+`predict(i, video_t, audio_t, video, audio) -> (video_velocity, audio_velocity)`。
+调用方负责按索引组装条件行、执行冻结模型并只返回生成行的速度，控制状态使用 branch.control。预测函数不得修改输入或推进调度器。适配器保留两个调度器各自已应用 shift 的时间表和当前位置，按视频、音频的顺序执行 step。默认使用全局随机流，与该版本 H3 去噪块一致。仅当原循环向两个 step 显式传入同一生成器时，才向构造函数传入该 generator。初始化噪声用的种子不能替代步前随机状态。
+
+检查点仅在内存中保留，可顺序重复回放。不支持预览或几何引导包装器，不改动服务。以下测试使用真实 CPU 调度器和合成速度，对比三个种子中途恢复与不中断运行的最终 latent，覆盖确定性和随机采样。需要安装 torch、safetensors 和包含 MiniMaxH3Scheduler 的 diffusers。
+
+```bash
+python -m pytest -q -rs tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py
+```
 
 ## 离线缺陷定位复核
 
