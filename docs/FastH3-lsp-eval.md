@@ -24,3 +24,28 @@ python -m pytest -q tests/test_lsp_eval.py
 - pixels 是跨帧累计像素数。mae 是 8 位解码画面三个颜色通道的平均绝对差，max_abs 是最大单通道绝对差。没有样本时两项均为 null。
 - boundary_flicker 测量相邻帧边界交集上带符号残差（候选减原片）的帧间变化，范围为 0 到 510。只比较相同坐标，不补偿运动。快速移动导致边界无重叠时不能据此判断闪烁。
 - 目标区变化量无法证明瑕疵改善。结合原速盲评、身份及对白检查决定是否采用候选。工具不自动选片或覆盖原片。
+
+## 离线局部去噪分支
+
+`engine/h3_local_repair.py` 仅供显式调用，不修改服务默认采样。使用同一 FastH3 镜头的单卡、单样本、步前检查点，保存完整 timesteps、当前 step_index、生成器及可选音频。将 engine 加入 PYTHONPATH，调用示例如下。
+
+```python
+from h3_local_repair import replay_local
+
+(original, audio), (local, local_audio) = replay_local(
+    manager, "window", device=video.device,
+    video_shape=(frames, height, width),
+    labels=torch.from_numpy(np.load("window-1947.npy", allow_pickle=False)),
+    start=24, stop=72, reference=make_original_step, edit=make_edit_step,
+)
+```
+
+两个工厂分别接收独立的 DenoiseBranch，按检查点恢复各自的调度器、控制和随机数状态，返回一步函数 `step(index, timestep, video, audio) -> (video, audio)`。每次必须使用传入的当前样本，沿同一噪声调度前进一步。只在编辑分支改变去噪条件。工厂由采样调用方提供，算子无法验证其内部调度器历史或模型版本。参考分支在 CPU 保存每一步输出，内存占用随剩余步数线性增长。编辑分支在每步后恢复参考分支的非目标 token 和全部音频 latent。最终两组结果均在 CPU 上。成片仍需复用原音轨并核对时长。
+
+video_shape 来自生成配置，须与标注完全一致，使用实际 17*n+5 帧及 32 的整数倍宽高。沿用几何轨迹的等距时间端点，将每帧归入最近的一个时间格，共 5*n+2 格。每格内每个 32×32 块只要出现目标即可编辑，但任何窗外帧、保护或遮挡像素都否决整个对应块。窄窗可能没有可编辑块。该近似映射不能保证 VAE 解码后逐像素隔离，仍须测量边界和背景漂移。
+
+```bash
+python -m pytest -q tests/test_h3_local_repair.py tests/test_fast_dit_controls.py tests/test_lsp_eval.py
+```
+
+合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。尚未接入真实 FastH3 调度器或验证车窗样片。

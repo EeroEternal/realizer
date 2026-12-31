@@ -1,0 +1,116 @@
+"""Opt-in, single-shot FastH3 replay with protected video tokens and reference audio."""
+
+from collections.abc import Callable
+from typing import TypeAlias
+
+import torch
+from fast_dit import DenoiseBranch, DenoiseCheckpointManager
+
+Sample: TypeAlias = tuple[torch.Tensor, torch.Tensor | None]
+Step: TypeAlias = Callable[[int, float, torch.Tensor, torch.Tensor | None], Sample]
+StepFactory: TypeAlias = Callable[[DenoiseBranch], Step]
+
+
+def editable_tokens(labels: torch.Tensor, *, start: int, stop: int) -> torch.Tensor:
+    """Project film_lsp_eval labels onto the packed H3 (time, row, column) grid."""
+    if labels.ndim != 3 or labels.dtype != torch.uint8 or labels.device.type != "cpu":
+        raise ValueError("expected CPU uint8 labels [frames, height, width]")
+    frames, height, width = labels.shape
+    if (
+        frames < 5
+        or (frames - 5) % 17
+        or min(height, width) < 32
+        or height % 32
+        or width % 32
+    ):
+        raise ValueError("expected 17*n+5 frames and spatial multiples of 32")
+    if (
+        type(start) is not int
+        or type(stop) is not int
+        or not 0 <= start < stop <= frames
+    ):
+        raise ValueError("invalid edit window")
+    if labels.max().item() > 3:
+        raise ValueError("unknown region label")
+
+    # Nearest evenly spaced endpoint, as in film_camera_data. Keep short-lived
+    # targets by pooling every source frame, never just the bin's center frame.
+    bins = (frames - 5) // 17 * 5 + 2
+    indices = (torch.arange(frames) * (bins - 1) + (frames - 1) // 2) // (frames - 1)
+    # Max implements priority: occluded/protected > target > background.
+    tiles = labels.reshape(frames, height // 32, 32, width // 32, 32).amax((2, 4))
+    tiles[:start] = 2
+    tiles[stop:] = 2
+    grid = tiles.new_zeros((bins, height // 32, width // 32))
+    grid.scatter_reduce_(0, indices[:, None, None].expand_as(tiles), tiles, "amax")
+    return (grid == 1).reshape(-1, 1)
+
+
+def _check_output(value, template):
+    if template is None and value is None:
+        return
+    if (
+        template is None
+        or not isinstance(value, torch.Tensor)
+        or value.shape != template.shape
+        or value.dtype != template.dtype
+        or value.device != template.device
+    ):
+        raise ValueError("step changed latent layout or audio presence")
+
+
+@torch.no_grad()
+def replay_local(
+    manager: DenoiseCheckpointManager,
+    checkpoint_id: str,
+    *,
+    device: torch.device,
+    labels: torch.Tensor,
+    video_shape: tuple[int, int, int],
+    start: int,
+    stop: int,
+    reference: StepFactory,
+    edit: StepFactory,
+) -> tuple[Sample, Sample]:
+    """Return independent CPU (reference, local) samples from the same pre-step state.
+
+    Each factory builds a fresh scheduler from its branch. One call advances
+    exactly one scheduled step, using the supplied video/audio as current state.
+    """
+    if labels.shape != video_shape:
+        raise ValueError("labels must match source video frames, height and width")
+    mask = editable_tokens(labels, start=start, stop=stop).to(device)
+    trajectory: list[Sample] = []
+    with manager.branch(checkpoint_id, device=device) as branch:
+        state = branch.checkpoint
+        if state.world_size != 1 or state.latents.shape != (mask.shape[0], 96):
+            raise ValueError("expected one packed FastH3 video matching the label grid")
+        if not 0 <= state.step_index < len(state.timesteps):
+            raise ValueError("missing or invalid checkpoint schedule")
+        steps = tuple(enumerate(state.timesteps))[state.step_index :]
+        advance = reference(branch)
+        video, audio = state.latents, state.audio_latents
+        for index, timestep in steps:
+            video, audio = advance(index, timestep, video, audio)
+            _check_output(video, state.latents)
+            _check_output(audio, state.audio_latents)
+            trajectory.append(
+                (
+                    video.to("cpu", copy=True),
+                    None if audio is None else audio.to("cpu", copy=True),
+                )
+            )
+    del advance, branch, state, video, audio
+
+    with manager.branch(checkpoint_id, device=device) as branch:
+        state = branch.checkpoint
+        advance = edit(branch)
+        video, audio = state.latents, state.audio_latents
+        for (index, timestep), (base, sound) in zip(steps, trajectory, strict=True):
+            candidate, candidate_audio = advance(index, timestep, video, audio)
+            _check_output(candidate, state.latents)
+            _check_output(candidate_audio, state.audio_latents)
+            video = torch.where(mask, candidate, base.to(device))
+            # A subsequent in-place step must never mutate the CPU reference.
+            audio = None if sound is None else sound.to(device, copy=True)
+        return trajectory[-1], (video.cpu(), None if audio is None else audio.cpu())
