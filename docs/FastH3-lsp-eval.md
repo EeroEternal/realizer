@@ -632,3 +632,37 @@ python -m pytest -q tests/test_lsp_person.py tests/test_lsp_geometry.py
   }
 }
 ```
+
+## P2 · 在局部回放后用梯度减小编辑残差的空间突变
+
+首个可微目标只用于离线实验。用同一次 FastH3 回放返回的前两路 CPU 样本，沿用该次的原始画幅、标签和时间窗。不要传入其他模型、其他种子或独立生成的参考。函数能核对布局、非编辑区和音轨，无法从张量辨认权重版本。默认流程不会调用此算子。
+
+```python
+from h3_latent_opt import optimize_local
+from h3_packed_replay import replay_packed_prompt
+
+reference, local = replay_packed_prompt(**run)  # include_retake=False
+optimized, report = optimize_local(
+    reference, local, labels=run["labels"], video_shape=run["video_shape"],
+    start=run["start"], stop=run["stop"], steps=3, max_delta=0.01,
+)
+```
+
+- 对每个视频 token 计算候选减原片的残差。只比较同一时间格内上下左右相邻且至少一端可编辑的残差，排除遮挡和窗外格，背景及保护区残差固定为零。没有可见编辑边界时拒绝运行。losses 记录所有入选边的通道均方差，boundary_before 和 boundary_after 只看跨界边。
+- 每步对残差差值平方和的一半求梯度，步长 1/8。仅编辑行建立 FP32 计算图，模型不参与反传。每个分量相对 local 的累计改动限制为 max_delta（0 到 1，左开右闭）。转回原精度后越界的分量沿用上一步。总损失未下降或边界变差就停止，返回最近一次接受的结果，最多试 5 步。保留两路输入和原音轨。
+- report 可直接写入 JSON，和种子、检查点、掩膜、模型及输入版本一起留档。elapsed_seconds 包括优化与设备传输，不含校验和回放。默认 CPU，显存为 null。传 device=torch.device("cuda") 时记录该进程在该设备自上次重置以来的 PyTorch 分配峰值。专用进程可在调用前自行执行 torch.cuda.reset_peak_memory_stats()，峰值仍含驻留权重。
+- 把 optimized 作为独立候选按前文解码并原速审片。压低残差可能削弱有效修改，尤其是狭小区域。仍需比较目标缺陷、边缘闪烁、身份和保护区。不得按此损失自动选片。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_latent_opt.py tests/test_h3_packed_replay.py
+```
+
+CPU 复现使用 PyTorch 2.15.0+cpu、diffusers 0.44.0 和 tests/test_h3_packed_replay.py 的单层随机权重模型（初始化种子 1947）。合成输入 5×32×64，4 步调度的第 1 步前分支（从 0 起），提示向量取负，左半可编辑。按上例三步均被接受。
+
+| 输入种子 | 优化前边界均方差 | 优化后边界均方差 | 最大改动 |
+|---|---:|---:|---:|
+| 1947 | 0.000149129 | 0.000069388 | 0.00999999 |
+| 1948 | 0.000120231 | 0.000054482 | 0.00999999 |
+| 1949 | 0.000075752 | 0.000033997 | 0.00940295 |
+
+这组输入仅验证梯度和分支隔离，没有真实镜头或解码样片。

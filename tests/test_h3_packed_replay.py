@@ -13,6 +13,7 @@ Model = pytest.importorskip(
 ).MiniMaxH3Transformer3DModel
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 from fast_dit import FastH3Transformer, _mix_video_references
+from h3_latent_opt import optimize_local
 from h3_packed_replay import PersonGuide, replay_packed_prompt
 
 
@@ -256,3 +257,29 @@ def test_last_step_single_layer_changes_only_selected_row(
         **packed, person_guide=PersonGuide(tracked, 0, 0, identity, mouth)
     )
     assert (local[0] != ref[0]).any(dim=1).nonzero().flatten().tolist() == [row]
+
+
+@pytest.mark.parametrize("packed", [1947, 1948, 1949], indirect=True)
+@torch.inference_mode()
+def test_optimize_replay_without_model_gradients(packed):
+    advance(packed, 0)
+    reference, local = replay_packed_prompt(**packed)
+    before = local[0].clone()
+    (video, audio), report = optimize_local(
+        reference,
+        local,
+        labels=packed["labels"],
+        video_shape=packed["video_shape"],
+        start=0,
+        stop=5,
+        max_delta=0.01,
+    )
+    assert torch.equal(local[0], before)
+    assert torch.equal(video[1::2], reference[0][1::2])
+    assert torch.equal(audio, reference[1])
+    assert audio.data_ptr() != local[1].data_ptr()
+    assert all(p.grad is None for p in packed["transformer"].parameters())
+    assert report["boundary_after"] < report["boundary_before"]
+    assert 0 < report["actual_max_delta"] <= 0.01
+    assert report["elapsed_seconds"] > 0
+    assert report["cuda_peak_allocated_bytes"] is None
