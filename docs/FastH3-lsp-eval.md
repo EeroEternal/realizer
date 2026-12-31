@@ -420,3 +420,39 @@ python -m pytest -q tests/test_lsp_baseline.py -k dialogue
 python -m realizer.film_lsp_baseline costs window/blind/comparison.json window/ledger.json > window/costs.json
 python -m pytest -q tests/test_lsp_baseline.py -k costs
 ```
+
+## P1 · 茶杯对象记忆与参考图回退
+
+这是可选的离线接口。仅向已批准的镜头登记观测，随 FilmMemory 保存，不自动加入 Ref2VA 或采样。下面用合成描述向量演示同镜遮挡后再现和切回院门。将 cup.png 换成对应帧的茶杯参考图。
+
+```python
+from pathlib import Path
+from realizer.film_project import Shot
+from realizer.memory import FilmMemory, ObjectFeature, ObjectObservation
+
+memory = FilmMemory()
+scenes = memory.scenes
+scenes.record_approved_shot(1, Shot(scene="gate", prompt="院门前的茶杯"))
+scenes.record_objects("gate", 1, [
+    ObjectObservation(
+        object_id="cup", shot_index=1, frame_index=2, view="front",
+        visibility=0.9, bbox=(0.2, 0.3, 0.5, 0.7),
+        reference_image=str(Path("cup.png").resolve()),
+        feature=ObjectFeature(model_version="test-v1", values=(0.25, 0.75)),
+    ),
+    ObjectObservation(
+        object_id="cup", shot_index=1, frame_index=4, view="front", visibility=0,
+    ),
+])
+for shot, frame in [(1, 6), (3, 0)]:
+    anchor = scenes.object_anchor(
+        "gate", "cup", shot_index=shot, frame_index=frame,
+        view="front", model_version="test-v1",
+    )
+    assert anchor.reason == "feature" and anchor.source.time == (1, 2)
+```
+
+- 镜头从 1 计，帧从 0 计。bbox 为以画面左上角为原点的归一化左、上、右、下坐标。visibility 在 0 到 1 之间，0 表示完全不可见，此时不填框、图或特征。只登记可信的可见观测。每次 record_objects 替换整镜标注，重复批准同一镜头时清除旧标注。
+- 仅查找同场景、同对象、严格早于目标帧的最近可见记录。视角和模型版本标签须完全一致。调用方提供小型外观向量，版本标签应包含权重、预处理和特征层版本。接口不验证提取过程，不存放或传递生成 latent。
+- 视角不符、缺少特征或版本不符时，返回的 source.feature 为空，reason 分别为 view_mismatch、no_feature 或 model_mismatch。回退图不存在或没有历史时返回 None。路径只检查文件是否存在，建议使用绝对路径并保留原文件。
+- 运行 `python -m pytest -q tests/test_lsp_object_memory.py` 复现检索测试。合成输入不涉及采样种子。真实样片仍需分别评测遮挡后和切回后的数量、外观与位置。

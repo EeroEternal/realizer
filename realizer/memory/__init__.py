@@ -21,6 +21,7 @@ from .experience_store import (
     evaluate_experience_uplift,
     sanitize_asset_ids,
 )
+from .object_memory import ObjectAnchor, ObjectFeature, ObjectObservation
 from .scene_memory import SceneColorProfile, SceneMemory, SceneStateRecord, measure_frame_color
 
 
@@ -118,6 +119,9 @@ __all__ = [
     "ExperienceStore",
     "ExperimentRecord",
     "FilmMemory",
+    "ObjectAnchor",
+    "ObjectFeature",
+    "ObjectObservation",
     "PolicyVersionEntry",
     "SceneColorProfile",
     "SceneMemory",
