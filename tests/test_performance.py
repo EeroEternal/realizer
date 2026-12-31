@@ -106,3 +106,53 @@ def test_track_export_preserves_endpoints_and_rejects_gaps():
     samples[11] = {}
     with pytest.raises(ValueError, match="frame 11"):
         face_condition(samples, 0.35)
+
+
+def test_face_crop_maps_back_to_full_frame():
+    from types import SimpleNamespace
+
+    from realizer.film_performance import face_track, restore_face_coordinates
+
+    point = SimpleNamespace(x=0.25, y=0.5, z=-0.1)
+    restore_face_coordinates([point], (200, 100, 400, 300), 1000, 500)
+    assert (point.x, point.y, point.z) == pytest.approx((0.3, 0.5, -0.04))
+    with pytest.raises(ValueError, match="frame 0"):
+        face_track([{"face_box": [0, 0, np.inf, 1]}] * 2)
+
+
+def test_actor_track_cli_without_refiner(tmp_path, monkeypatch):
+    import sys
+
+    from realizer import film_performance as performance
+
+    out = tmp_path / "track.json"
+    boxes = [[0, 0, 0.5, 1], [0.5, 0, 1, 1]]
+
+    def analyze(*args, **kwargs):
+        assert kwargs["face_boxes"] and kwargs["face_roi"] == [0, 1, 20, 30]
+        return {"samples": [{"face_box": box} for box in boxes]}
+
+    monkeypatch.setattr(performance, "analyze", analyze)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "review",
+            "clip.mp4",
+            "--model",
+            "face.task",
+            "--out",
+            str(out),
+            "--actor-strength",
+            "0.25",
+            "--face-roi",
+            "0",
+            "1",
+            "20",
+            "30",
+        ],
+    )
+    assert performance.main() == 0
+    report = json.loads(out.read_text())
+    assert report["actor_region"] == {"track_boxes": boxes, "strength": 0.25}
+    assert "refiner" not in report

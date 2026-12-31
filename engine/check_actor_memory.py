@@ -24,7 +24,14 @@ def run():
     )
     rows = torch.arange(len(pos), device=dev) + 1024
     mask = actor_mask(
-        pos, {"box": [0.15, 0.1, 0.5, 0.6], "end_box": [0.38, 0.2, 0.73, 0.7]}
+        pos,
+        {
+            "track_boxes": [
+                [0.15, 0.1, 0.5, 0.6],
+                [0.5, 0.2, 0.85, 0.7],
+                [0.18, 0.1, 0.53, 0.6],
+            ]
+        },
     )
     x = torch.randn(1, 6144, dim, dtype=torch.bfloat16, device=dev)
     dist.broadcast(x, 0)

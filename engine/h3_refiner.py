@@ -67,12 +67,10 @@ def flow_field(points, shape, *, sparse):
 
 def track_grids(boxes, shape, device):
     """Map token centers to and from a common, face-relative crop."""
-    from h3_layers import feather_box
+    from h3_layers import feather_box, sample_track
 
     frames, height, width = shape
-    rect = torch.tensor(boxes, device=device, dtype=torch.float32)
-    rect = F.interpolate(rect.T[None], size=frames, mode="linear", align_corners=True)
-    rect = rect[0].T[:, None, None]
+    rect = sample_track(boxes, frames, device)[:, None, None]
     origin = rect[..., :2]
     extent = rect[..., 2:] - origin
 
@@ -199,20 +197,11 @@ def parse_condition(kind, spec):
         share = region.pop("temporal_share", 0.0)
         if type(share) not in (int, float) or not 0 <= share <= 1:
             raise ValueError("temporal_share must be in [0,1]")
-        if "track_boxes" in region:
-            boxes = region.pop("track_boxes")
-            if not isinstance(boxes, list) or not 2 <= len(boxes) <= 512:
-                raise ValueError("expected 2 to 512 uniformly spaced face boxes")
-            if set(region) - {"strength"} or not share:
-                raise ValueError(
-                    "track_boxes requires positive temporal_share and no other region"
-                )
-            for box in boxes:
-                actor_spec(dict(region, box=box))
-                if min(box[2] - box[0], box[3] - box[1]) < 1e-5:
-                    raise ValueError("face box too small")
-        else:
-            actor_spec(region)
+        if "track_boxes" in region and (not share or "adaptive" in region):
+            raise ValueError(
+                "track_boxes requires positive temporal_share and no adaptive flag"
+            )
+        actor_spec(region)
         if spec.get("adaptive"):
             raise ValueError("adaptive injection requires actor_region")
         return spec

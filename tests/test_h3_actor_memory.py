@@ -386,3 +386,52 @@ def test_temporal_error_preserves_target_motion(monkeypatch):
     assert temporal_error(err, mask, (3, 1, 2)) == 0
     err[2] = 3
     assert temporal_error(err, mask, (3, 1, 2)) == 4
+
+
+def test_memory_follows_returning_face_in_packed_order():
+    pos = torch.cartesian_prod(torch.arange(5), torch.arange(2), torch.arange(4))
+    left, right = [0, 0, 0.5, 1], [0.5, 0, 1, 1]
+    region = {"track_boxes": [left, right, left], "strength": 0.5, "adaptive": True}
+    mask = actor_mask(pos, region)
+    assert mask.view(5, 2, 4)[:, 0].tolist() == [
+        [0.5, 0.5, 0, 0],
+        [0, 0.5, 0.5, 0],
+        [0, 0, 0.5, 0.5],
+        [0, 0.5, 0.5, 0],
+        [0.5, 0.5, 0, 0],
+    ]
+    order = torch.randperm(len(pos))
+    torch.testing.assert_close(actor_mask(pos[order], region), mask[order])
+    torch.testing.assert_close(
+        actor_mask(pos, {"track_boxes": [left, right]}),
+        actor_mask(pos, {"box": left, "end_box": right}),
+    )
+
+
+@pytest.mark.parametrize(
+    "boxes",
+    [
+        None,
+        [],
+        [[0, 0, 1, 1]],
+        [[0, 0, 1, 1]] * 513,
+        [[0, 0, 1, 1], [0, 0, float("inf"), 1]],
+        [[0, 0, 1, 1], [0, 0, 1e-7, 1]],
+    ],
+)
+def test_invalid_memory_track(boxes):
+    with pytest.raises(ValueError):
+        actor_spec({"track_boxes": boxes})
+
+
+def test_endpoint_and_track_conflict_and_replay(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "engine"))
+    from eval_actor_track import evaluate
+
+    left, mid, right = [0, 0, 0.5, 1], [0.25, 0, 0.75, 1], [0.5, 0, 1, 1]
+    with pytest.raises(ValueError):
+        actor_spec({"track_boxes": [left, right], "box": left})
+    result = evaluate([left, mid, right, mid, left], stride=2, height=2, width=4)
+    assert result["held_frames"] == 2
+    assert result["tracked"] == {"outside_fraction": 0, "coverage": 1}
+    assert result["endpoints"]["outside_fraction"] == pytest.approx(0.5)
