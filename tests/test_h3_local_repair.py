@@ -166,3 +166,47 @@ def test_incompatible_checkpoint_rejected(field, value):
     args["manager"].capture(**options)
     with pytest.raises(ValueError):
         replay_local(**args, reference=factory(0, []), edit=factory(1, []))
+
+
+def test_retake_reuses_reference_and_restores_audio_with_empty_mask():
+    args = setup_replay()
+    seen, edits = [], []
+
+    def build(branch):
+        edits.append([])
+        return factory(1, edits[-1])(branch)
+
+    (base, sound), (local, track), (full, audio) = replay_local(
+        **args, reference=factory(0, seen), edit=build, include_retake=True
+    )
+    assert len(seen) == 2 and len(edits) == 2
+    for steps in edits:
+        assert torch.equal(steps[1][3], seen[1][3])
+    torch.testing.assert_close(edits[1][1][2], seen[1][2] + 1)
+    torch.testing.assert_close(full, base + 2)
+    assert torch.equal(local, base)
+    assert torch.equal(audio, sound)
+    audio.zero_()
+    full.zero_()
+    assert torch.equal(track, sound) and sound.count_nonzero() == 3
+    assert torch.equal(local, base) and base.count_nonzero() > 0
+
+
+def test_retake_failure_does_not_leak_state():
+    args = setup_replay(audio=False)
+    rng = torch.get_rng_state()
+    builds = []
+
+    def build(branch):
+        builds.append(branch)
+        if len(builds) == 2:
+            torch.rand(1)
+            branch.checkpoint.latents.fill_(8)
+            raise RuntimeError("retake failed")
+        return factory(1, [])(branch)
+
+    with pytest.raises(RuntimeError, match="retake failed"):
+        replay_local(**args, reference=factory(0, []), edit=build, include_retake=True)
+    assert torch.equal(rng, torch.get_rng_state())
+    with args["manager"].branch("window", device=args["device"]) as branch:
+        assert branch.checkpoint.latents.count_nonzero() == 0

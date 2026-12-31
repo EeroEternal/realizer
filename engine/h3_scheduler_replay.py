@@ -122,6 +122,7 @@ class H3SchedulerReplay:
         labels: torch.Tensor,
         start: int,
         stop: int,
+        include_retake: bool = False,
         reference: PredictFactory,
         edit: PredictFactory,
     ):
@@ -133,6 +134,7 @@ class H3SchedulerReplay:
             labels=labels,
             start=start,
             stop=stop,
+            include_retake=include_retake,
             reference=self._factory(reference),
             edit=self._factory(edit),
         )

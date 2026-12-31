@@ -103,12 +103,30 @@ from h3_packed_replay import replay_packed_prompt
 OMP_NUM_THREADS=1 python -m pytest -q -rs tests/test_h3_packed_replay.py tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py
 ```
 
-## 从解码帧导出保留原音轨的局部候选
+### 从同一检查点追加整镜重拍对照
 
-先用同版本 FastH3 VAE 和原有后处理将局部分支解码为完整镜头的 RGB 帧。工具不接受 latent，也不负责 VAE 解码。按种子保存无批次维的 uint8 数组，形状为 (帧数, 高, 宽, 3)。若 rgb 是后处理得到的 [0, 1] 浮点数组，沿用 engine/server.py 的量化方式。
+对种子 1947、1948、1949 分别执行以下调用。每个种子保留未经干预的原循环输出作为 reference.mkv，另存检查点索引 i、编辑提示词及编码配置。将返回的第一路解码为 replay.mkv，用于测量无修改回放误差。
+
+```python
+replay, local, retake = replay_packed_prompt(
+    fast_tr, block_state, index=i,
+    scheduler=components.scheduler, audio_scheduler=components.audio_scheduler,
+    edit_prompt_embeds=edited_embeds, include_retake=True,
+    labels=labels, video_shape=(frames, height, width), start=24, stop=72,
+)
+```
+
+三路各为一对 CPU 视频、音频 latent。后两路从同一步独立恢复随机状态和调度器，使用相同的编辑提示词，每步恢复参考音频。local 仅在可编辑格内保留修改，retake 允许修改全片所有生成视频行，包括窗外、保护区和遮挡区。这里的整镜重拍沿用检查点前的采样历史。若要从初始噪声开始比较，须在第 0 步预测前调用。
+
+三个回放入口默认都只返回参考和局部两路。启用 include_retake 会多执行一次剩余去噪循环，复用已有参考轨迹。使用底层接口时，edit 工厂会调用两次，每次须独立初始化预测状态。合成测试以覆盖全片的全目标掩膜单独运行两路回放，核对其编辑结果与 retake 一致。
+
+## 从解码帧导出保留原音轨的候选
+
+先用同版本 FastH3 VAE 和原有后处理将局部和整镜分支分别解码为完整镜头的 RGB 帧。工具不接受 latent，也不负责 VAE 解码。按种子保存无批次维的 uint8 数组，形状为 (帧数, 高, 宽, 3)。若 rgb 是后处理得到的 [0, 1] 浮点数组，沿用 engine/server.py 的量化方式。
 
 ```python
 np.save("window/1947/local-rgb.npy", np.clip(rgb * 255.0, 0, 255).astype(np.uint8))
+np.save("window/1947/retake-rgb.npy", np.clip(retake_rgb * 255.0, 0, 255).astype(np.uint8))
 ```
 
 安装带 FFV1 的 ffmpeg 和 ffprobe。在每个种子目录使用同一次生成的 reference.mkv，以下示例只处理 1947。保留输出 JSON 以便与后续 compare 的候选摘要核对。
@@ -116,6 +134,8 @@ np.save("window/1947/local-rgb.npy", np.clip(rgb * 255.0, 0, 255).astype(np.uint
 ```bash
 python -m realizer.film_lsp_candidate window/1947/reference.mkv \
   window/1947/local-rgb.npy window/1947/local.mkv > window/1947/local-export.json
+python -m realizer.film_lsp_candidate window/1947/reference.mkv \
+  window/1947/retake-rgb.npy window/1947/retake.mkv > window/1947/retake-export.json
 python -m pytest -q tests/test_lsp_candidate.py tests/test_lsp_baseline.py
 ```
 

@@ -69,13 +69,16 @@ def replay_local(
     video_shape: tuple[int, int, int],
     start: int,
     stop: int,
+    include_retake: bool = False,
     reference: StepFactory,
     edit: StepFactory,
-) -> tuple[Sample, Sample]:
+) -> tuple[Sample, Sample] | tuple[Sample, Sample, Sample]:
     """Return independent CPU (reference, local) samples from the same pre-step state.
 
     Each factory builds a fresh scheduler from its branch. One call advances
     exactly one scheduled step, using the supplied video/audio as current state.
+    With include_retake, call edit again on a fresh branch and append its
+    unmasked video result. Both edits restore the same audio at every step.
     """
     if labels.shape != video_shape:
         raise ValueError("labels must match source video frames, height and width")
@@ -102,15 +105,25 @@ def replay_local(
             )
     del advance, branch, state, video, audio
 
-    with manager.branch(checkpoint_id, device=device) as branch:
-        state = branch.checkpoint
-        advance = edit(branch)
-        video, audio = state.latents, state.audio_latents
-        for (index, timestep), (base, sound) in zip(steps, trajectory, strict=True):
-            candidate, candidate_audio = advance(index, timestep, video, audio)
-            _check_output(candidate, state.latents)
-            _check_output(candidate_audio, state.audio_latents)
-            video = torch.where(mask, candidate, base.to(device))
-            # A subsequent in-place step must never mutate the CPU reference.
-            audio = None if sound is None else sound.to(device, copy=True)
-        return trajectory[-1], (video.cpu(), None if audio is None else audio.cpu())
+    def run_edit(*, restrict_video: bool) -> Sample:
+        with manager.branch(checkpoint_id, device=device) as branch:
+            state = branch.checkpoint
+            advance = edit(branch)
+            video, audio = state.latents, state.audio_latents
+            for (index, timestep), (base, sound) in zip(steps, trajectory, strict=True):
+                candidate, candidate_audio = advance(index, timestep, video, audio)
+                _check_output(candidate, state.latents)
+                _check_output(candidate_audio, state.audio_latents)
+                video = (
+                    torch.where(mask, candidate, base.to(device))
+                    if restrict_video
+                    else candidate
+                )
+                # A subsequent in-place step must never mutate the CPU reference.
+                audio = None if sound is None else sound.to(device, copy=True)
+            return video.cpu(), None if audio is None else audio.cpu()
+
+    local = run_edit(restrict_video=True)
+    if include_retake:
+        return trajectory[-1], local, run_edit(restrict_video=False)
+    return trajectory[-1], local
