@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -127,3 +128,85 @@ def test_reject_invalid_tolerances(plan, value):
     data["background"]["mae"] = value
     with pytest.raises(ValueError):
         Registration.model_validate(data)
+
+
+requires_media = pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg tools"
+)
+
+
+def screening_args(plan, directory):
+    measured, registration = register(plan, json.dumps(baseline(plan)))
+    return [
+        "baseline", "compare", str(plan), str(measured), str(registration),
+        "--registration-sha256", hashlib.sha256(registration.read_bytes()).hexdigest(),
+        "--review-dir", str(directory),
+    ]
+
+
+@requires_media
+def test_screening(plan, monkeypatch, capsys):
+    directory = plan.parent / "screening"
+    ref = plan.parent / "1947/reference.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-i", str(ref.with_name("replay.mkv")),
+        "-f", "lavfi", "-i", "sine=duration=0.25", "-c:v", "copy", "-c:a", "pcm_s16le",
+        "-y", str(ref),
+    ], check=True)
+    monkeypatch.setattr(sys, "argv", screening_args(plan, directory))
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads((directory / "comparison.json").read_text())
+    assert report["results"]["1948"]["local"]["drift"]["status"] == "exceeded"
+    for seed in (1947, 1948, 1949):
+        entry = report["screening"][str(seed)]
+        path = directory / entry["file"]
+        assert entry["audio_tracks"] == int(seed == 1947)
+        assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        capture = cv2.VideoCapture(str(path))
+        try:
+            assert capture.get(cv2.CAP_PROP_FPS) == 24
+            value = seed % 100
+            for i in range(4):
+                ok, sheet = capture.read()
+                assert ok and sheet.shape == (112, 64, 3)
+                assert np.all(sheet[24:56, :32] == value)
+                assert np.all(sheet[24:56, 32:] == value + 5)
+                overlay = sheet[80:, 32:]
+                if i in (1, 2):
+                    y = 20 if seed == 1949 and i == 2 else 8
+                    assert np.all(sheet[80+y, y] == value + 30)
+                    assert overlay[y, y, 2] > 127
+                    assert np.all(overlay[y, y+1, 1:] > 127)
+                    assert overlay[9, 8, 1] > 127 and overlay[10, 8, 0] > 127
+                else:
+                    assert np.all(overlay == value)
+            assert not capture.read()[0]
+        finally:
+            capture.release()
+
+    def audio(path):
+        return subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a", "-c:a", "copy",
+            "-f", "s16le", "-",
+        ])
+
+    assert audio(ref) == audio(directory / "1947.mkv") != b""
+    with pytest.raises(SystemExit):
+        main()
+    assert report == json.loads((directory / "comparison.json").read_text())
+
+
+@requires_media
+def test_screening_rejects_shifted_video_and_cleans_partial_output(plan, monkeypatch, capsys):
+    directory = plan.parent / "screening"
+    candidate = plan.parent / "1948/local.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-itsoffset", "0.1", "-i", str(candidate.with_name("retake.mkv")),
+        "-c", "copy", "-y", str(candidate),
+    ], check=True)
+    monkeypatch.setattr(sys, "argv", screening_args(plan, directory))
+    with pytest.raises(SystemExit):
+        main()
+    assert "zero-based" in capsys.readouterr().err
+    assert not directory.exists()

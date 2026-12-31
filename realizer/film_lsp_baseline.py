@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 from pathlib import Path
 
 import cv2
@@ -159,14 +160,19 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("registration", type=Path)
     check.add_argument("--registration-sha256", required=True)
+    check.add_argument("--review-dir", type=Path, help="new directory for full-speed review sheets")
     args = parser.parse_args()
     try:
         if args.command == "measure":
             report = baseline(args.plan)
         else:
             report = compare(args.plan, args.baseline, args.registration, args.registration_sha256)
+            if args.review_dir is not None:
+                from .film_lsp_screening import export_screening
+
+                report = export_screening(args.plan.parent, args.review_dir, report)
         print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    except (EOFError, OSError, ValueError, KeyError, TypeError, cv2.error) as exc:
+    except (EOFError, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, cv2.error) as exc:
         parser.error(str(exc))
 
 

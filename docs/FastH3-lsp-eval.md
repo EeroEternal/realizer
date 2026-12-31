@@ -134,3 +134,19 @@ python -m pytest -q tests/test_lsp_baseline.py tests/test_lsp_eval.py tests/test
 ```
 
 比较前核对登记文件、基线报告、配置、OpenCV 版本、输入和基线素材。输出保留每个种子的四组读数及候选摘要。drift.status 为 exceeded 时逐项列出超限指标，等于上限算合格。无样本项列入 unmeasured，无超限但缺项时为 incomplete，需人工判断适用性。只有所有受检项均有样本且均未超限才返回 within_limits。目标区只记录变化量。状态仅用于检查画面漂移，不能代替缺陷、身份和有声对白评审。超限仍正常输出报告，不自动替换原片。
+
+## 导出原速四格审片与掩膜叠图
+
+本地安装带 FFV1 的 ffmpeg 和 ffprobe，沿用登记时保存的 REGISTERED_SHA256。给 compare 添加可选参数，指定一个尚不存在的目录。省略参数时仍只输出评测 JSON。
+
+```bash
+python -m realizer.film_lsp_baseline compare window/plan.json window/baseline.json \
+  window/limits.json --registration-sha256 "$REGISTERED_SHA256" --review-dir window/screening
+python -m pytest -q tests/test_lsp_baseline.py -k screening
+```
+
+每个种子生成一份同名 MKV，按原分辨率并排放置各画面，标题栏在画面外。左上 A 为原片，右上 B 为整镜重拍，左下 C 为局部修复，右下 D 为原片加半透明标注。仅在编辑窗口内叠色，红色为可见目标，黄色为评测边界，绿色为保护区，蓝色为遮挡区。叠图使用像素标注及计划中的 radius，实际可编辑的潜变量格可能更少。固定顺序适合查错，盲评需另行随机化。
+
+三路输入各需一个从零开始的恒定帧率视频流。导出时用 ffprobe 核对逐帧时间戳（允许一个时间基单位的舍入误差）、帧率和帧数。输出使用 FFV1，直接复制原片的全部音轨，保留超过画面末尾的音频，原片无声时输出也无声。候选音轨不参与合成，需单独复核对白。无损四格视频可能较大，请预留磁盘空间。
+
+全部种子成功后，目录内的 comparison.json 与标准输出一致，保留完整比较结果及超限和缺测项。screening 按种子记录文件名、SHA-256 和音轨数量。工具拒绝覆盖已有目录，不筛掉失败候选，不上传素材。测试使用三组人工构造的短片，仅验证导出流程，真实车窗镜头的修复效果仍待验证。
