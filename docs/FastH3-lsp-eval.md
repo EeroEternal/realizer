@@ -82,3 +82,55 @@ python -m pytest -q tests/test_lsp_review.py tests/test_lsp_eval.py
 - temporal_iou 为人工可见帧集合与预测帧集合的交并比。region_iou 仅在双方均报告的帧上累计像素交集和并集后相除。分母为零时返回 null。
 - hit_frames 仅要求该帧至少一个像素重叠。无重叠的预测帧计入 false_positive_frames，无重叠的人工可见帧计入 missed_frames。位置完全错误可同时计入两者。部分重叠的偏差另见 false_positive_pixels 和 missed_pixels。
 - uncertain 为 true 或置信度低于阈值时标记 manual_review，仍保留全部误差。默认 0.8 仅为可配置的分流示例，尚未用真实样片校准。未标记也不代表修复通过验收。
+
+## 固定单镜多种子基线并登记容差
+
+每个镜头单独建目录。先准备 `plan.json` 和生成输入。以下配置仅演示格式，实际使用时填入不可变的 FastH3 模型版本、完整提示词和采样参数。多文件输入可打包成一个文件，连同其他控制配置一起存档。工具记录声明并核对文件内容，无法从视频推断真实生成参数。
+
+```json
+{
+  "shot": "茶未凉-车窗",
+  "model_revision": "FastH3-替换为权重摘要",
+  "generation_input": "inputs.tar",
+  "prompt": "替换为完整提示词",
+  "scheduler": "替换为调度器版本及参数",
+  "precision": "bf16",
+  "steps": 24,
+  "fps": 24,
+  "seeds": [1947, 1948, 1949],
+  "start": 24,
+  "stop": 72,
+  "radius": 2
+}
+```
+
+在计划文件旁按种子建子目录（至少三个不同的非负整数）。每个目录放 `reference.mkv`、`replay.mkv`、`vae.mkv` 和 `labels.npy`，遵循上面的帧对齐和标注约定。所有种子共用窗口、尺寸、帧数和帧率，窗口内必须有可见目标。先运行下列命令，逐种子查看无修改回放和 VAE 往返的误差。
+
+```bash
+python -m realizer.film_lsp_baseline measure window/plan.json > window/baseline.json
+sha256sum window/baseline.json
+```
+
+根据实测结果和审片要求填写 `window/limits.json`。把上一步摘要写入 baseline_sha256。以下零值只演示严格无误差的检查，不能当作真实镜头的推荐容差。
+
+```json
+{
+  "baseline_sha256": "替换为64位小写十六进制摘要",
+  "background": {"mae": 0, "max_abs": 0},
+  "boundary": {"mae": 0, "max_abs": 0},
+  "protected": {"mae": 0, "max_abs": 0},
+  "occluded": {"mae": 0, "max_abs": 0},
+  "outside_window": {"mae": 0, "max_abs": 0},
+  "boundary_flicker": {"mae": 0, "max_abs": 0}
+}
+```
+
+在查看候选前运行 `sha256sum window/limits.json`，将摘要独立登记在实验记录中。之后在各个种子目录补齐 `retake.mkv` 和 `local.mkv`。比较时将先前登记的摘要赋给 shell 变量 REGISTERED_SHA256。工具能检测文件变化，登记时间由实验记录证明。
+
+```bash
+python -m realizer.film_lsp_baseline compare window/plan.json window/baseline.json \
+  window/limits.json --registration-sha256 "$REGISTERED_SHA256" > window/comparison.json
+python -m pytest -q tests/test_lsp_baseline.py tests/test_lsp_eval.py tests/test_lsp_review.py
+```
+
+比较前核对登记文件、基线报告、配置、OpenCV 版本、输入和基线素材。输出保留每个种子的四组读数及候选摘要。drift.status 为 exceeded 时逐项列出超限指标，等于上限算合格。无样本项列入 unmeasured，无超限但缺项时为 incomplete，需人工判断适用性。只有所有受检项均有样本且均未超限才返回 within_limits。目标区只记录变化量。状态仅用于检查画面漂移，不能代替缺陷、身份和有声对白评审。超限仍正常输出报告，不自动替换原片。
