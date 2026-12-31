@@ -201,6 +201,10 @@ def main():
     summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
     summary.add_argument("directory", type=Path)
     summary.add_argument("ballots", type=Path, nargs="+")
+    sync = commands.add_parser("syncnet", help="compare native-rate dialogue timing per seed")
+    sync.add_argument("comparison", type=Path)
+    sync.add_argument("root", type=Path)
+    sync.add_argument("--audio-track", type=int, default=0, help="zero-based dialogue stream index")
     identity = commands.add_parser("identity", help="compare solo-face drift against same-frame replay")
     identity.add_argument("comparison", type=Path)
     identity.add_argument("root", type=Path)
@@ -215,6 +219,13 @@ def main():
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "syncnet":
+            try:
+                from .film_lsp_syncnet import summarize_syncnet
+
+                report = summarize_syncnet(args.comparison, args.root, args.audio_track)
+            except (ImportError, RuntimeError) as exc:
+                raise ValueError(f"SyncNet analysis failed: {exc}") from exc
         elif args.command == "identity":
             try:
                 from .film_lsp_identity import summarize_identity

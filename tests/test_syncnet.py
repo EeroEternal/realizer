@@ -45,3 +45,16 @@ def test_shift_check_requires_both_controls():
         control_check(candidate(40), {"status": "ambiguous"}, candidate(160))
         == "inconclusive"
     )
+
+
+@pytest.mark.parametrize("fps", [24, 25, 24000 / 1001])
+def test_native_delay_at_end_of_long_clip(fps):
+    audio = np.random.default_rng(5).normal(size=(6200, 16))
+    starts = np.arange(int(60 * fps) - 4)
+    offsets = np.rint((starts + 2.5) * 100 / fps - 10).astype(int)
+    lip = audio[offsets]
+    result = measure(lip, np.roll(audio, 12, axis=0), np.ones(len(lip), bool),
+                     56, 59, native_fps=fps)
+    assert result["candidate_ms"] == 120
+    assert result["windows"] == round(3 * fps)
+    assert result["distances"]["120"] == 0

@@ -716,3 +716,115 @@ def test_identity_pairs_only_shared_frames():
     assert report["delta_from_replay"]["local"]["median"] == 1
     assert report["delta_from_replay"]["retake"]["matched"] == 2
     assert _region(vectors, [])["similarity"]["local"]["median"] is None
+
+
+def test_syncnet_shared_support_and_controls():
+    from realizer.film_lsp_syncnet import _compare
+
+    signal = np.random.default_rng(22).normal(size=(500, 16))
+    audio = {ms: np.roll(signal, ms // 10, axis=0) for ms in (0, -120, 120)}
+    valid = np.ones(96, bool)
+    visual = signal[:384:4]
+    visuals = {
+        "reference": (visual, valid), "replay": (visual, valid),
+        "local": (signal[4:388:4], valid.copy()), "retake": (np.zeros_like(visual), valid),
+    }
+    visuals["local"][1][40] = False
+    result = _compare(visuals, audio, 25, 1, 3)
+    assert result["manual_review"] == ["retake"]
+    assert result["delta_from_replay_ms"] == {"local": 40, "reference": 0, "retake": None}
+    for item in result["scores"].values():
+        assert (item["windows"], item["eligible"]) == (49, 50)
+    audio[120] = signal
+    result = _compare(visuals, audio, 25, 1, 3)
+    assert result["scores"]["replay"]["shift_check"] == "unstable"
+    assert all(v is None for v in result["delta_from_replay_ms"].values())
+
+
+@pytest.fixture
+def syncnet(plan, monkeypatch):
+    from realizer import film_lsp_syncnet as module
+
+    root = plan.parent
+    monkeypatch.setattr(module, "models", lambda: root)
+    for name in ("face.task", "syncnet_v2.model"):
+        (root / name).write_bytes(b"test")
+    monkeypatch.setattr(module, "load_syncnet", lambda weights: object())
+    comparison = root / "comparison.json"
+    monkeypatch.setattr(sys, "argv", ["baseline", "syncnet", str(comparison), str(root)])
+    return module
+
+
+@requires_media
+def test_syncnet_cli(plan, syncnet, monkeypatch, capsys):
+    folder = plan.parent / "1947"
+    frames = np.zeros((48, 32, 32, 3), np.uint8)
+    for seed in ("1947", "1948", "1949"):
+        base = plan.parent / seed
+        labels = np.zeros(frames.shape[:3], np.uint8)
+        labels[1:3, 8, 8] = 1
+        np.save(base / "labels.npy", labels)
+        for mode in ("reference", "replay", "local", "retake", "vae"):
+            write_clip(base / f"{mode}.mkv", frames)
+    for mode in ("reference", "local", "retake"):
+        add_tracks(folder / f"{mode}.mkv", delay="1.8")
+    measured, limits = register(plan, json.dumps(baseline(plan)))
+    report = compare(plan, measured, limits, hashlib.sha256(limits.read_bytes()).hexdigest())
+    comparison = plan.with_name("comparison.json")
+    comparison.write_text(json.dumps(report))
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--audio-track", "1"])
+
+    def analyze(path, model, *, face_boxes):
+        samples = [{"face_box": [0, 0, 1, 1]} for _ in frames]
+        if path.stem == "retake":
+            samples[20] = {}
+        return dict(frames=48, fps=24, samples=samples)
+
+    onsets = []
+
+    def encode_audio(model, pcm, *, hop):
+        assert hop == 1
+        onsets.append(np.argmax(pcm != 0) if pcm.any() else None)
+        return np.zeros((170, 16))
+
+    def encode_video(model, faces):
+        assert len(faces) == 48
+        return np.zeros((44, 16))
+
+    monkeypatch.setattr(syncnet, "analyze", analyze)
+    monkeypatch.setattr(syncnet, "audio_features", encode_audio)
+    monkeypatch.setattr(syncnet, "lip_features", encode_video)
+    main()
+    output = json.loads(capsys.readouterr().out)
+    assert output["comparison_sha256"] == hashlib.sha256(comparison.read_bytes()).hexdigest()
+    assert output["audio_track"] == 1
+    # The 100 ms tone falls entirely off the end in the +120 ms control.
+    assert abs(onsets[0] - 28800) < 20
+    assert onsets[1:] == [onsets[0] - 1920, None]
+    first = output["seeds"]["1947"]
+    assert first["missing_window_starts"]["retake"] == list(range(16, 21))
+    assert first["inside"]["scores"]["local"]["status"] == "insufficient"
+    assert first["full"]["scores"]["reference"]["status"] == "ambiguous"
+    assert output["seeds"]["1949"]["status"] == "missing_track"
+
+
+@requires_media
+@pytest.mark.parametrize("mode", ["reference", "local", "retake", "replay"])
+def test_syncnet_changed_video(syncnet, comparison_file, capsys, mode):
+    with (comparison_file.parent / "1947" / f"{mode}.mkv").open("ab") as video:
+        video.write(b"changed")
+    with pytest.raises(SystemExit):
+        main()
+    output = capsys.readouterr()
+    assert "1947" in output.err and not output.out
+
+
+@pytest.mark.parametrize("track,fps", [(-1, 24), (0, 30)])
+def test_syncnet_invalid_settings(comparison_file, track, fps):
+    from realizer.film_lsp_syncnet import summarize_syncnet
+
+    report = json.loads(comparison_file.read_bytes())
+    report["shot"]["fps"] = fps
+    comparison_file.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="audio track"):
+        summarize_syncnet(comparison_file, comparison_file.parent, track)

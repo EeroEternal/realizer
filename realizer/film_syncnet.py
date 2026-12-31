@@ -15,15 +15,19 @@ class MissingDialogue(ValueError):
     """No usable audio stream for SyncNet."""
 
 
-def measure(visual, audio, valid, start=0, end=np.inf, radius=8):
+def measure(visual, audio, valid, start=0, end=np.inf, radius=8, *, native_fps=None):
     """Use identical visual windows at every lag. Positive means audio is late."""
     indices = np.arange(len(visual))
-    centers = (indices + 2.5) / 25
+    centers = (indices + 2.5) / (native_fps or 25)
+    # Native five-frame windows use dense 10 ms MFCC hops. Match by
+    # window center independently at each frame to avoid cumulative drift.
+    step = 1 if native_fps is None else 4
+    offsets = indices if native_fps is None else np.rint((centers - 0.1) * 100).astype(int)
     selected = indices[
         (centers >= start)
         & (centers < end)
-        & (indices >= radius)
-        & (indices + radius < len(audio))
+        & (offsets >= radius * step)
+        & (offsets + radius * step < len(audio))
     ]
     use = selected[valid[selected]]
     result = {"windows": len(use), "eligible": len(selected)}
@@ -31,7 +35,7 @@ def measure(visual, audio, valid, start=0, end=np.inf, radius=8):
         return dict(result, status="insufficient")
     lags = np.arange(-radius, radius + 1)
     distances = np.array(
-        [np.linalg.norm(visual[use] - audio[use + k], axis=1).mean() for k in lags]
+        [np.linalg.norm(visual[use] - audio[offsets[use] + k * step], axis=1).mean() for k in lags]
     )
     if not np.isfinite(distances).all():
         raise ValueError("nonfinite SyncNet distance")
@@ -55,7 +59,7 @@ def measure(visual, audio, valid, start=0, end=np.inf, radius=8):
     )
 
 
-def crops(video, report):
+def crops(video, report, *, native=False):
     import cv2
 
     boxes = np.array([s.get("face_box", [np.nan] * 4) for s in report["samples"]])
@@ -97,34 +101,57 @@ def crops(video, report):
     finally:
         capture.release()
     fps = report["fps"]
-    ids = ((np.arange(int(len(frames) * 25 / fps)) + 0.5) * fps / 25).astype(int)
+    if native:
+        ids = np.arange(len(frames))
+    else:
+        ids = ((np.arange(int(len(frames) * 25 / fps)) + 0.5) * fps / 25).astype(int)
     if len(ids) < 5:
         raise ValueError("clip too short")
     mask = np.lib.stride_tricks.sliding_window_view(np.array(valid)[ids], 5).all(axis=1)
     return np.array(frames)[ids], mask
 
 
-def features(model, frames, pcm):
+def _encode(fn, data):
+    import torch
+
+    with torch.inference_mode():
+        return torch.cat([fn(x.contiguous().float()) for x in data.split(8)]).numpy()
+
+
+def audio_features(model, pcm, *, hop=4):
     import torch
     from python_speech_features import mfcc
 
-    def encode(fn, data):
-        with torch.inference_mode():
-            return torch.cat(
-                [fn(x.contiguous().float()) for x in data.split(8)]
-            ).numpy()
-
     spec = (
         torch.from_numpy(mfcc(pcm, 16000).T)
-        .unfold(1, 20, 4)
+        .unfold(1, 20, hop)
         .permute(1, 0, 2)
         .unsqueeze(1)
     )
-    aud = encode(model.forward_aud, spec)
-    if frames is None:
-        return None, aud
+    return _encode(model.forward_aud, spec)
+
+
+def lip_features(model, frames):
+    import torch
+
     lips = torch.from_numpy(frames).unfold(0, 5, 1).permute(0, 3, 4, 1, 2)
-    return encode(model.forward_lip, lips), aud
+    return _encode(model.forward_lip, lips)
+
+
+def features(model, frames, pcm):
+    aud = audio_features(model, pcm)
+    return None if frames is None else lip_features(model, frames), aud
+
+
+def shift_pcm(pcm, ms):
+    """Shift 16 kHz mono samples, padding exposed edges with silence."""
+    shift = ms * 16
+    shifted = np.roll(pcm, shift)
+    if shift > 0:
+        shifted[:shift] = 0
+    elif shift < 0:
+        shifted[shift:] = 0
+    return shifted
 
 
 def control_check(original, earlier, later):
@@ -187,12 +214,7 @@ def score(video, report, model, phones=(), controls=False, *, radius=8):
     if controls:
         result["controls"] = {}
         for ms in (-120, 120):
-            shift = ms * 16
-            shifted = np.roll(pcm, shift)
-            if shift > 0:
-                shifted[:shift] = 0
-            else:
-                shifted[shift:] = 0
+            shifted = shift_pcm(pcm, ms)
             result["controls"][str(ms)] = evaluate(features(model, None, shifted)[1])
         earlier, later = result["controls"]["-120"], result["controls"]["120"]
         result["full"]["shift_check"] = control_check(
@@ -205,10 +227,16 @@ def score(video, report, model, phones=(), controls=False, *, radius=8):
     return result
 
 
-def main():
+def load_syncnet(weights):
     import torch
     from SyncNetModel import S
 
+    model = S().eval()
+    model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+    return model
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("video", type=Path)
     parser.add_argument("--weights", type=Path, required=True)
@@ -221,10 +249,7 @@ def main():
         if args.alignment
         else []
     )
-    model = S().eval()
-    model.load_state_dict(
-        torch.load(args.weights, map_location="cpu", weights_only=True)
-    )
+    model = load_syncnet(args.weights)
     report = analyze(args.video, args.model, face_boxes=True)
     print(
         json.dumps(

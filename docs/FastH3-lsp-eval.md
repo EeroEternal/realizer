@@ -346,6 +346,22 @@ python -m pytest -q tests/test_lsp_baseline.py -k identity
 - delta_from_replay 先在原片、无修改回放和对应候选均能测量的帧上，用候选相似度减去回放相似度，再统计差值。负数表示该帧候选比回放更偏离原片。两路候选独立配对，比较前核对 matched 帧数和各路 missing_frames。
 - 无脸、多人、脸太小或偏转过大等情况会缺测。没有匹配帧时统计值为 null。若演员被遮挡或画面切换到另一张脸，请人工复核。相似度受视角、表情和清晰度影响，不能单独判定身份变化或决定采纳。
 
+## 用原帧率比较四路对白同步
+
+仅用于单人连续说话镜头，默认关闭。按 [FastH3 电影实验说明](FastH3-cinema.md) 准备本地 SyncNetModel、CPU PyTorch、python_speech_features、MediaPipe 和 OpenCV，确保 ffmpeg 与 ffprobe 在 PATH 中。将 face.task 和 syncnet_v2.model 放入 REALIZER_MODEL_DIR（默认 data/models）。
+
+```bash
+PYTHONPATH="$PWD/data/syncnet_python:$PYTHONPATH" OMP_NUM_THREADS=4 \
+  python -m realizer.film_lsp_baseline syncnet window/comparison.json window \
+  --audio-track 0 > window/syncnet.json
+python -m pytest -q tests/test_syncnet.py tests/test_lsp_baseline.py -k syncnet
+```
+
+- 每个种子重新核对 reference、replay、local、retake 的摘要和画面时钟，并检查两路候选保留全部原音轨。四路画面只配同一条 reference 对白音轨（从 0 编号，默认第一条），按时间戳补齐起始静音。replay 可无声。缺轨、过短或静音分别记为 missing_track、too_short 或 silent，须人工复核。
+- SyncNet 通常按 25 fps 工作。此实验限 23.97–25 fps，直接用连续五帧，无插帧或丢帧。按窗口中心就近匹配 10 ms 步长的音频特征，以 40 ms 步长搜索 ±320 ms。full 覆盖全片，inside 只统计中心落在 [start, stop) 的窗口，窗口两端可跨出编辑区。四路共用同时检出单人的窗口，missing_window_starts 记录各路漏检窗口的起始帧。有效窗口少于 10 或覆盖率低于 80% 时标记 insufficient。
+- candidate_ms 为正表示音频偏晚。仅当对应分支和 replay 均通过 ±120 ms 移位对照时，才给出相对回放的有符号差值 delta_from_replay_ms。其余差值为 null，检查 manual_review、原始分数和漂移报告。移位对照只验证相对变化，无法证明绝对同步，也无法核验台词。请保留原片，按原速人工复核。
+- 报告记录模型摘要、比较报告摘要、登记摘要和镜头配置。单片离线冒烟验证使用本地 v6.mkv（SHA-256 为 7124bc0f2e09979130d089176652f9fe4c71e47e6e9e69ff3c310c9f0258a321），24 fps、124 帧，104 个有效窗口，原始、提前和延后分别测得 0、−120 和 +120 ms。该结果仅检验诊断流程，车窗三种子生成对照仍待验证。
+
 ## 审片后核算每次采纳修改的成本
 
 可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。
