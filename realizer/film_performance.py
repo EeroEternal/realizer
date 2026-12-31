@@ -229,7 +229,11 @@ def restore_face_coordinates(face, roi, width, height):
         point.z *= w / width
 
 
-def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=False, face_boxes=False, face_roi=None, vad_model: Path | None = None, phones=None) -> dict:
+def analyze(
+    video: Path, model: Path, dialogue: Path | None = None, *, lips=False,
+    face_boxes=False, face_roi=None, vad_model: Path | None = None, phones=None,
+    expected_frames: int | None = None,
+) -> dict:
     import cv2
     import mediapipe as mp
 
@@ -280,7 +284,10 @@ def analyze(video: Path, model: Path, dialogue: Path | None = None, *, lips=Fals
                             min(p.x for p in face), min(p.y for p in face),
                             max(p.x for p in face), max(p.y for p in face),
                         ]
-        if not samples or len(samples) != int(capture.get(cv2.CAP_PROP_FRAME_COUNT)):
+        # OpenCV may estimate MKV frame count from a longer audio stream.
+        if expected_frames is None:
+            expected_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not samples or len(samples) != expected_frames:
             raise MediaError("incomplete video decode")
     finally:
         capture.release()

@@ -83,7 +83,7 @@ def _seed(folder, shot, runs, digests, model, track):
     visuals = {}
     for mode in ("reference", "replay", "local", "retake"):
         path = folder / f"{mode}.mkv"
-        report = analyze(path, models() / "face.task", face_boxes=True)
+        report = analyze(path, models() / "face.task", face_boxes=True, expected_frames=frames)
         if report["frames"] != frames:
             raise ValueError(f"{mode}: incomplete face analysis")
         faces, valid = crops(path, report, native=True)

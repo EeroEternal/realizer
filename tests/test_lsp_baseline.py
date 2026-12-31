@@ -3,6 +3,8 @@ import json
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -399,15 +401,16 @@ def test_summarize_blind_review(plan, monkeypatch, capsys):
         film_lsp_blind.summarize(directory, [first])
 
 
-def add_tracks(path, frequency=700, delay="0.05"):
+def add_tracks(path, frequency=700, delay="0.05", *, duration=0.25, codec="pcm_s16le"):
     source = path.with_suffix(".silent.mkv")
     path.rename(source)
     subprocess.run([
         "ffmpeg", "-v", "error", "-i", str(source),
-        "-f", "lavfi", "-i", "sine=duration=0.25",
+        "-f", "lavfi", "-i", f"sine=duration={duration}:sample_rate=16000",
         "-itsoffset", delay, "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=0.1",
         "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "copy", "-c:a", "pcm_s16le", str(path),
+        "-c:v", "copy", "-c:a:0", codec, "-c:a:1", "pcm_s16le",
+        "-avoid_negative_ts", "disabled", str(path),
     ], check=True)
 
 
@@ -756,7 +759,11 @@ def syncnet(plan, monkeypatch):
 
 
 @requires_media
-def test_syncnet_cli(plan, syncnet, monkeypatch, capsys):
+@pytest.mark.parametrize("duration,codec", [(3.5, "pcm_s16le"), (2, "aac")])
+def test_syncnet_cli(plan, syncnet, monkeypatch, capsys, duration, codec):
+    mp = pytest.importorskip("mediapipe")
+    from realizer.media import MediaError
+
     folder = plan.parent / "1947"
     frames = np.zeros((48, 32, 32, 3), np.uint8)
     for seed in ("1947", "1948", "1949"):
@@ -765,20 +772,26 @@ def test_syncnet_cli(plan, syncnet, monkeypatch, capsys):
         labels[1:3, 8, 8] = 1
         np.save(base / "labels.npy", labels)
         for mode in ("reference", "replay", "local", "retake", "vae"):
-            write_clip(base / f"{mode}.mkv", frames)
+            write_clip(base / f"{mode}.mkv", frames + 1 if mode == "retake" else frames)
     for mode in ("reference", "local", "retake"):
-        add_tracks(folder / f"{mode}.mkv", delay="1.8")
+        add_tracks(folder / f"{mode}.mkv", delay="1.8", duration=duration, codec=codec)
     measured, limits = register(plan, json.dumps(baseline(plan)))
     report = compare(plan, measured, limits, hashlib.sha256(limits.read_bytes()).hexdigest())
     comparison = plan.with_name("comparison.json")
     comparison.write_text(json.dumps(report))
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--audio-track", "1"])
 
-    def analyze(path, model, *, face_boxes):
-        samples = [{"face_box": [0, 0, 1, 1]} for _ in frames]
-        if path.stem == "retake":
-            samples[20] = {}
-        return dict(frames=48, fps=24, samples=samples)
+    # Keep real OpenCV decoding and frame-count validation for all four videos.
+    face = [SimpleNamespace(x=0, y=0), SimpleNamespace(x=1, y=1)]
+
+    def detect(image, timestamp):
+        missing = timestamp == round(20 * 1000 / 24) and image.numpy_view()[0, 0, 0] == 1
+        return SimpleNamespace(face_blendshapes=[], face_landmarks=[] if missing else [face])
+
+    monkeypatch.setattr(mp.tasks.vision.FaceLandmarker, "create_from_options",
+                        lambda options: nullcontext(SimpleNamespace(detect_for_video=detect)))
+    with pytest.raises(MediaError, match="incomplete video decode"):
+        syncnet.analyze(folder / "reference.mkv", plan.parent / "face.task", expected_frames=49)
 
     onsets = []
 
@@ -791,7 +804,6 @@ def test_syncnet_cli(plan, syncnet, monkeypatch, capsys):
         assert len(faces) == 48
         return np.zeros((44, 16))
 
-    monkeypatch.setattr(syncnet, "analyze", analyze)
     monkeypatch.setattr(syncnet, "audio_features", encode_audio)
     monkeypatch.setattr(syncnet, "lip_features", encode_video)
     main()
@@ -802,6 +814,7 @@ def test_syncnet_cli(plan, syncnet, monkeypatch, capsys):
     assert abs(onsets[0] - 28800) < 20
     assert onsets[1:] == [onsets[0] - 1920, None]
     first = output["seeds"]["1947"]
+    assert first["status"] == "measured"
     assert first["missing_window_starts"]["retake"] == list(range(16, 21))
     assert first["inside"]["scores"]["local"]["status"] == "insufficient"
     assert first["full"]["scores"]["reference"]["status"] == "ambiguous"
@@ -828,3 +841,32 @@ def test_syncnet_invalid_settings(comparison_file, track, fps):
     comparison_file.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="audio track"):
         summarize_syncnet(comparison_file, comparison_file.parent, track)
+
+
+@pytest.mark.parametrize("frames,samples,value,status", [
+    (4, 4000, 1, "too_short"),
+    (5, 3999, 1, "too_short"),
+    (5, 4000, 0, "silent"),
+])
+def test_syncnet_unusable_dialogue(syncnet, comparison_file, monkeypatch, frames, samples, value, status):
+    report = json.loads(comparison_file.read_bytes())
+    runs = report["results"]["1947"]
+    runs["local"]["frames"] = frames
+    monkeypatch.setattr(syncnet, "_verify_media", lambda *args: {"audio_tracks": 1})
+    monkeypatch.setattr(syncnet, "probe_video", lambda *args, **kwargs: SimpleNamespace(timestamps=tuple(range(frames))))
+    monkeypatch.setattr(syncnet, "_dialogue", lambda *args: np.full(samples, value, dtype=np.int16))
+    result = syncnet._seed(comparison_file.parent / "1947", Shot.model_validate(report["shot"]),
+                           runs, report["sha256"], None, 0)
+    assert result == {"status": status}
+
+
+@requires_media
+def test_syncnet_rejects_misaligned_replay(syncnet, comparison_file, monkeypatch, capsys):
+    def probe(path, frames, fps, size):
+        shift = 0.001 if path.stem == "replay" else 0
+        return SimpleNamespace(timestamps=tuple(i / fps + shift for i in range(frames)))
+
+    monkeypatch.setattr(syncnet, "probe_video", probe)
+    with pytest.raises(SystemExit):
+        main()
+    assert "1947: replay timestamps differ from reference" in capsys.readouterr().err
