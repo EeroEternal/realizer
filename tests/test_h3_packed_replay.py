@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ Model = pytest.importorskip(
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 from fast_dit import FastH3Transformer, _mix_video_references
 from h3_latent_opt import optimize_local
+from h3_lsp_program import Limits, execute_program
 from h3_packed_replay import PersonGuide, replay_packed_prompt
 
 
@@ -283,3 +285,81 @@ def test_optimize_replay_without_model_gradients(packed):
     assert 0 < report["actual_max_delta"] <= 0.01
     assert report["elapsed_seconds"] > 0
     assert report["cuda_peak_allocated_bytes"] is None
+
+
+def _program_run(packed):
+    run = packed.copy()
+    run["regions"] = {"face": run.pop("labels")}
+    run["limits"] = Limits(6, max_steps=3, max_delta=0.01)
+    return run
+
+
+@pytest.mark.parametrize("packed", [1947, 1948, 1949], indirect=True)
+@torch.inference_mode()
+def test_program_matches_explicit_replay_and_optimization(packed):
+    advance(packed, 0)
+    plan = {
+        "op": "local_prompt_smooth",
+        "region": "face",
+        "start": 0,
+        "stop": 5,
+        "strength": 1,
+        "predictions": 6,
+        "steps": 3,
+        "max_delta": 0.01,
+    }
+    predictions = []
+    with packed["transformer"].register_forward_pre_hook(
+        lambda module, args: predictions.append(1)
+    ):
+        ref, local, candidate, audit = execute_program(
+            json.dumps(plan), **_program_run(packed)
+        )
+    expected = replay_packed_prompt(**packed)
+    optimized, report = optimize_local(
+        *expected,
+        labels=packed["labels"],
+        video_shape=packed["video_shape"],
+        start=0,
+        stop=5,
+        steps=3,
+        max_delta=0.01,
+    )
+    for actual, wanted in zip(
+        (ref, local, candidate), (*expected, optimized), strict=True
+    ):
+        assert torch.equal(actual[0], wanted[0])
+        assert torch.equal(actual[1], expected[0][1])
+    assert json.loads(json.dumps(audit, allow_nan=False))["program"] == plan
+    assert audit["optimization"]["losses"] == report["losses"]
+    assert audit["predictions"] == len(predictions) == 4
+    assert audit["editable_tokens"] == 2
+
+
+def test_program_narrows_scope_and_blends_prompt(packed):
+    advance(packed, 0)
+    run = _program_run(packed)
+    run["regions"]["right"] = 1 - packed["labels"]
+    plan = {
+        "op": "local_prompt",
+        "region": "right",
+        "start": 2,
+        "stop": 5,
+        "strength": 0.5,
+        "predictions": 6,
+    }
+    ref, local, candidate, audit = execute_program(json.dumps(plan), **run)
+    expected = replay_packed_prompt(
+        **{
+            **packed,
+            "labels": run["regions"]["right"],
+            "start": 2,
+            "edit_prompt_embeds": torch.zeros_like(packed["edit_prompt_embeds"]),
+        }
+    )
+    assert candidate is None and "optimization" not in audit
+    assert audit["editable_tokens"] == 1
+    assert torch.equal(local[0], expected[1][0])
+    assert torch.equal(local[0][:3], ref[0][:3])
+    assert not torch.equal(local[0][3], ref[0][3])
+    assert torch.equal(local[1], ref[1])
