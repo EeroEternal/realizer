@@ -1,0 +1,174 @@
+"""Measure a fixed FastH3 shot and compare candidates against registered drift limits."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .film_lsp_eval import _local_file, _sha256, evaluate
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class Shot(StrictModel):
+    shot: str = Field(pattern=r"\S")
+    model_revision: str = Field(pattern=r"\S")
+    generation_input: str = Field(pattern=r"\S")
+    prompt: str = Field(pattern=r"\S")
+    scheduler: str = Field(pattern=r"\S")
+    precision: str = Field(pattern=r"\S")
+    steps: int = Field(gt=0)
+    fps: float = Field(gt=0)
+    seeds: list[int] = Field(min_length=3)
+    start: int = Field(ge=0)
+    stop: int
+    radius: int = Field(default=2, gt=0)
+
+    @model_validator(mode="after")
+    def check_plan(self):
+        if len(set(self.seeds)) != len(self.seeds) or min(self.seeds) < 0:
+            raise ValueError("expected distinct nonnegative seeds")
+        if self.stop <= self.start:
+            raise ValueError("invalid edit window")
+        return self
+
+
+class Limit(StrictModel):
+    mae: float = Field(ge=0, le=255)
+    max_abs: int = Field(ge=0, le=255)
+
+
+class FlickerLimit(StrictModel):
+    mae: float = Field(ge=0, le=510)
+    max_abs: int = Field(ge=0, le=510)
+
+
+class Registration(StrictModel):
+    baseline_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    background: Limit
+    boundary: Limit
+    protected: Limit
+    occluded: Limit
+    outside_window: Limit
+    boundary_flicker: FlickerLimit
+
+
+def _inventory(root, shot):
+    paths = {"generation_input": root / shot.generation_input}
+    for seed in shot.seeds:
+        for name in ("reference.mkv", "labels.npy", "replay.mkv", "vae.mkv"):
+            key = f"{seed}/{name}"
+            paths[key] = root / key
+    return {key: _sha256(_local_file(path, key)) for key, path in paths.items()}
+
+
+def _measure(root, shot, modes):
+    results = {}
+    shape = None
+    for seed in shot.seeds:
+        folder = root / str(seed)
+        labels = np.load(folder / "labels.npy", mmap_mode="r", allow_pickle=False)
+        if shape is not None and labels.shape != shape:
+            raise ValueError(f"{seed}: inconsistent clip dimensions or frame count")
+        shape = labels.shape
+        results[str(seed)] = runs = {}
+        for mode in modes:
+            candidate = folder / f"{mode}.mkv"
+            report = evaluate(
+                folder / "reference.mkv", candidate, labels,
+                start=shot.start, stop=shot.stop, radius=shot.radius,
+            )
+            if not math.isclose(report["fps"], shot.fps, abs_tol=1e-6):
+                raise ValueError(f"{seed}: unexpected frame rate")
+            if not report["regions"]["target"]["pixels"]:
+                raise ValueError(f"{seed}: no visible target in window")
+            report["candidate_sha256"] = _sha256(candidate)
+            runs[mode] = report
+    return results
+
+
+def baseline(plan):
+    shot = Shot.model_validate_json(plan.read_bytes())
+    return {
+        "shot": shot.model_dump(),
+        "opencv": cv2.__version__,
+        "sha256": _inventory(plan.parent, shot),
+        "results": _measure(plan.parent, shot, ("replay", "vae")),
+    }
+
+
+def _check(report, limits):
+    errors = {**report["regions"], "boundary_flicker": report["boundary_flicker"]}
+    exceeded, missing = [], []
+    for name, thresholds in limits.items():
+        if not errors[name]["pixels"]:
+            missing.append(name)
+            continue
+        for metric, limit in thresholds.items():
+            if errors[name][metric] > limit:
+                exceeded.append(f"{name}.{metric}")
+    return {
+        "exceeded": exceeded,
+        "unmeasured": missing,
+        "status": "exceeded" if exceeded else "incomplete" if missing else "within_limits",
+    }
+
+
+def compare(plan, measured, registration, registration_sha256):
+    registered = registration.read_bytes()
+    if hashlib.sha256(registered).hexdigest() != registration_sha256:
+        raise ValueError("registration digest changed")
+    rules = Registration.model_validate_json(registered)
+    data = measured.read_bytes()
+    if hashlib.sha256(data).hexdigest() != rules.baseline_sha256:
+        raise ValueError("baseline digest differs from registration")
+    saved = json.loads(data)
+    shot = Shot.model_validate_json(plan.read_bytes())
+    if saved["shot"] != shot.model_dump() or saved["opencv"] != cv2.__version__:
+        raise ValueError("shot configuration or OpenCV version changed")
+    if saved["sha256"] != _inventory(plan.parent, shot):
+        raise ValueError("baseline files changed")
+    candidates = _measure(plan.parent, shot, ("retake", "local"))
+    limits = rules.model_dump(exclude={"baseline_sha256"})
+    for seed, runs in candidates.items():
+        for mode in ("replay", "vae"):
+            runs[mode] = saved["results"][seed][mode]
+        for report in runs.values():
+            report["drift"] = _check(report, limits)
+    return {
+        "shot": saved["shot"], "opencv": saved["opencv"], "sha256": saved["sha256"],
+        "registration_sha256": registration_sha256, "registration": rules.model_dump(),
+        "results": candidates,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    measure = commands.add_parser("measure")
+    measure.add_argument("plan", type=Path)
+    check = commands.add_parser("compare")
+    check.add_argument("plan", type=Path)
+    check.add_argument("baseline", type=Path)
+    check.add_argument("registration", type=Path)
+    check.add_argument("--registration-sha256", required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "measure":
+            report = baseline(args.plan)
+        else:
+            report = compare(args.plan, args.baseline, args.registration, args.registration_sha256)
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    except (EOFError, OSError, ValueError, KeyError, TypeError, cv2.error) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
