@@ -80,6 +80,29 @@ original, local = saved.replay(
 python -m pytest -q -rs tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py
 ```
 
+### 直接用 FastH3 回放同布局提示词编辑
+
+在 Diffusers 0.43.0 的单镜头离线去噪循环中，取得包含预测和调度器更新字段的 block_state。在第 i 步预测前同步调用以下函数。fast_tr 为原循环使用的单进程 FastH3Transformer，已设为 eval 模式。调用期间不要推进原循环。
+
+```python
+from h3_packed_replay import replay_packed_prompt
+
+(reference, reference_audio), (local, local_audio) = replay_packed_prompt(
+    fast_tr, block_state, index=i,
+    scheduler=components.scheduler, audio_scheduler=components.audio_scheduler,
+    edit_prompt_embeds=edited_embeds,
+    labels=labels, video_shape=(frames, height, width), start=24, stop=72,
+)
+```
+
+用原编码器事先准备 edited_embeds，保持文本行数、模板、视觉占位符位置和其他模态布局不变。函数检查嵌入形状、精度和设备，无法从嵌入验证占位符语义。无修改对照传 block_state.prompt_embeds。适配器检查生成视频的时空坐标顺序和剩余步骤的音视频噪声水平，每步拼回原始条件行，预测后仅更新生成行。返回两对 CPU 生成 latent，未包含条件行。局部结果逐步恢复掩膜外的参考视频和全部参考音频。交付时还需解码并复制原音轨，核对帧数和时长。
+
+此入口默认关闭，仅适用于固定 attention_kwargs 的原生单卡循环，不经过分布式代理、动态控制、预览或几何引导。测试固定随机初始化的小型单层 FastH3 权重，用 1947、1948、1949 生成合成输入，比较中途分支与连续运行，另测转置标注、提示词长度变化及时间表错配。未验证真实权重的画面质量。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q -rs tests/test_h3_packed_replay.py tests/test_h3_scheduler_replay.py tests/test_h3_local_repair.py tests/test_fast_dit_controls.py
+```
+
 ## 离线缺陷定位复核
 
 每份 JSON 仅评一个镜头中的一种具体缺陷。由独立评审填写，另由人工逐帧标记该缺陷的可见像素为 1。若修复掩膜覆盖整张脸而评审目标是斑点，需另画斑点标注。工具不调用模型、不外发音视频，也不启动修复。原有对白盲评的外发授权流程不变。
