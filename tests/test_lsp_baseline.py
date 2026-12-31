@@ -479,11 +479,18 @@ def test_verify_media_rejects_changes(plan, monkeypatch, capsys, mode, change, m
 
 
 @pytest.fixture
-def costs(plan):
+def comparison_file(plan):
     measured, limits = register(plan, json.dumps(baseline(plan)))
     report = compare(plan, measured, limits, hashlib.sha256(limits.read_bytes()).hexdigest())
     comparison = plan.with_name("comparison.json")
     comparison.write_text(json.dumps(report))
+    return comparison
+
+
+@pytest.fixture
+def costs(comparison_file):
+    comparison = comparison_file
+    report = json.loads(comparison.read_bytes())
     attempt = dict(gpu_seconds=1.5, peak_gpu_bytes=10, checkpoint_bytes=0)
     runs = [
         dict(seed=seed, shared=[dict(attempt, checkpoint_bytes=20)], local=[attempt],
@@ -545,3 +552,76 @@ def test_costs_reject_inconsistent_ledger(costs):
         ledger.write_text(json.dumps(invalid))
         with pytest.raises(ValueError):
             summarize_costs(comparison, ledger)
+
+
+@pytest.fixture
+def defects(comparison_file, monkeypatch):
+    root = comparison_file.parent
+    for seed in (1947, 1948, 1949):
+        folder = root / str(seed)
+        for mode in ("reference", "local", "retake"):
+            labels = np.zeros((4, 32, 32), np.uint8)
+            if mode == "reference":
+                labels[1:3, 0, 0] = 1
+            elif mode == "local":
+                labels[0, 0, 0] = 1
+                labels[1, 0, :2 * (seed - 1947)] = 1
+            np.save(folder / f"{mode}.defect.npy", labels)
+            review = dict(
+                video_sha256=hashlib.sha256((folder / f"{mode}.mkv").read_bytes()).hexdigest(),
+                reviewer="test", defect="斑点", evidence="首帧疑似斑点",
+                confidence=0.85 if mode == "local" else 0.9, uncertain=mode == "retake",
+                spans=[dict(start=0, stop=1, left=0, top=0, right=1, bottom=1)],
+            )
+            (folder / f"{mode}.review.json").write_text(json.dumps(review))
+    monkeypatch.setattr(sys, "argv", [
+        "baseline", "defects", str(comparison_file), str(root), "--min-confidence", "0.9",
+    ])
+    return comparison_file
+
+
+def test_defects_three_way(defects, capsys):
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparison_sha256"] == hashlib.sha256(defects.read_bytes()).hexdigest()
+    assert report["inside_pixel_change_counts"] == {
+        "local": dict(reduced=1, unchanged=1, increased=1),
+        "retake": dict(reduced=3, unchanged=0, increased=0),
+    }
+    first = report["seeds"]["1947"]
+    assert first["manual_review"] == ["local", "retake"]
+    assert first["delta_from_reference"]["local"] == dict(
+        inside_frames=-2, inside_pixels=-2, outside_frames=1, outside_pixels=1,
+    )
+    local = first["reviews"]["local"]
+    assert local["temporal_iou"] == local["region_iou"] == 1
+    assert local["false_positive_frames"] == 0
+    assert first["reviews"]["reference"]["missed_frames"] == 2
+    assert first["reviews"]["retake"]["false_positive_pixels"] == 1
+    assert report["seeds"]["1948"]["drift"]["local"]["status"] == "exceeded"
+    assert report["seeds"]["1949"]["drift"]["local"]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("change", ["missing", "video", "review", "defect", "shape", "labels"])
+def test_defects_reject_mismatches(defects, capsys, change):
+    folder = defects.parent / "1948"
+    path = folder / "local.review.json"
+    if change == "missing":
+        path.unlink()
+    elif change == "video":
+        shutil.copyfile(folder / "reference.mkv", folder / "local.mkv")
+    elif change in ("review", "defect"):
+        data = json.loads(path.read_bytes())
+        if change == "review":
+            data["video_sha256"] = "0" * 64
+        else:
+            data["defect"] = "接缝"
+        path.write_text(json.dumps(data))
+    else:
+        shape = (3 if change == "shape" else 4, 32, 32)
+        np.save(folder / "local.defect.npy", np.full(shape, 2, np.uint8))
+    with pytest.raises(SystemExit) as exc:
+        main()
+    result = capsys.readouterr()
+    assert exc.value.code == 2 and not result.out
+    assert "1948/local" in result.err
