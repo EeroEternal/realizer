@@ -104,15 +104,23 @@ def crops(video, report):
     return np.array(frames)[ids], mask
 
 
-def features(model, frames, pcm):
+def _encode(fn, data):
+    import torch
+
+    with torch.inference_mode():
+        return torch.cat([fn(x.contiguous().float()) for x in data.split(8)]).numpy()
+
+
+def visual_features(model, frames):
+    import torch
+
+    lips = torch.from_numpy(frames).unfold(0, 5, 1).permute(0, 3, 4, 1, 2)
+    return _encode(model.forward_lip, lips)
+
+
+def audio_features(model, pcm):
     import torch
     from python_speech_features import mfcc
-
-    def encode(fn, data):
-        with torch.inference_mode():
-            return torch.cat(
-                [fn(x.contiguous().float()) for x in data.split(8)]
-            ).numpy()
 
     spec = (
         torch.from_numpy(mfcc(pcm, 16000).T)
@@ -120,11 +128,23 @@ def features(model, frames, pcm):
         .permute(1, 0, 2)
         .unsqueeze(1)
     )
-    aud = encode(model.forward_aud, spec)
-    if frames is None:
-        return None, aud
-    lips = torch.from_numpy(frames).unfold(0, 5, 1).permute(0, 3, 4, 1, 2)
-    return encode(model.forward_lip, lips), aud
+    return _encode(model.forward_aud, spec)
+
+
+def features(model, frames, pcm):
+    aud = audio_features(model, pcm)
+    return (None if frames is None else visual_features(model, frames)), aud
+
+
+def shifted_audio(model, pcm):
+    for ms in (-120, 120):
+        shift = ms * 16
+        shifted = np.roll(pcm, shift)
+        if shift > 0:
+            shifted[:shift] = 0
+        else:
+            shifted[shift:] = 0
+        yield str(ms), audio_features(model, shifted)
 
 
 def control_check(original, earlier, later):
@@ -140,8 +160,7 @@ def control_check(original, earlier, later):
     return "consistent"
 
 
-def score(video, report, model, phones=(), controls=False, *, radius=8):
-    frames, valid = crops(video, report)
+def decode_audio(video):
     raw = subprocess.run(
         [
             ffmpeg_path(),
@@ -163,7 +182,12 @@ def score(video, report, model, phones=(), controls=False, *, radius=8):
     )
     if raw.returncode or len(raw.stdout) < 8000:
         raise MissingDialogue("missing or short audio")
-    pcm = np.frombuffer(raw.stdout, dtype="<i2")
+    return np.frombuffer(raw.stdout, dtype="<i2")
+
+
+def score(video, report, model, phones=(), controls=False, *, radius=8):
+    frames, valid = crops(video, report)
+    pcm = decode_audio(video)
     if not pcm.any():
         return {"status": "silent"}
     visual, aud = features(model, frames, pcm)
@@ -185,15 +209,7 @@ def score(video, report, model, phones=(), controls=False, *, radius=8):
 
     result = evaluate(aud)
     if controls:
-        result["controls"] = {}
-        for ms in (-120, 120):
-            shift = ms * 16
-            shifted = np.roll(pcm, shift)
-            if shift > 0:
-                shifted[:shift] = 0
-            else:
-                shifted[shift:] = 0
-            result["controls"][str(ms)] = evaluate(features(model, None, shifted)[1])
+        result["controls"] = {ms: evaluate(x) for ms, x in shifted_audio(model, pcm)}
         earlier, later = result["controls"]["-120"], result["controls"]["120"]
         result["full"]["shift_check"] = control_check(
             result["full"], earlier["full"], later["full"]

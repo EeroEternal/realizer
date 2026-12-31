@@ -716,3 +716,145 @@ def test_identity_pairs_only_shared_frames():
     assert report["delta_from_replay"]["local"]["median"] == 1
     assert report["delta_from_replay"]["retake"]["matched"] == 2
     assert _region(vectors, [])["similarity"]["local"]["median"] is None
+
+
+@pytest.fixture
+def syncnet_cli(comparison_file, monkeypatch):
+    from realizer import film_lsp_syncnet as module
+
+    root = comparison_file.parent
+    for name in ("face.task", "syncnet_v2.model"):
+        (root / name).write_bytes(name.encode())
+    monkeypatch.setenv("REALIZER_MODEL_DIR", str(root))
+    monkeypatch.setattr(module, "load_syncnet", object)
+    monkeypatch.setattr(module, "version", lambda name: "test")
+    monkeypatch.setattr(sys, "argv", ["baseline", "syncnet", str(comparison_file), str(root)])
+    return comparison_file
+
+
+@requires_media
+def test_syncnet_requires_one_track(syncnet_cli, capsys):
+    with pytest.raises(SystemExit):
+        main()
+    out = capsys.readouterr()
+    assert not out.out and "1947: expected exactly one dialogue track" in out.err
+
+
+@requires_media
+@pytest.mark.parametrize("codec,duration", [("pcm_s16le", 3), ("aac", 3), ("pcm_s16le", 4)])
+def test_syncnet_compares_shared_windows(syncnet_cli, monkeypatch, capsys, codec, duration):
+    from realizer import film_lsp_syncnet as module
+
+    report = json.loads(syncnet_cli.read_bytes())
+    report["shot"].update(start=12, stop=36)
+    video = syncnet_cli.parent / "source.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:rate=24:duration=3",
+        "-f", "lavfi", "-i", f"sine=sample_rate=32000:duration={duration}",
+        "-c:v", "ffv1", "-c:a", codec, "-avoid_negative_ts", "disabled", str(video),
+    ], check=True)
+    digest = hashlib.sha256(video.read_bytes()).hexdigest()
+    for seed, runs in report["results"].items():
+        report["sha256"][f"{seed}/reference.mkv"] = digest
+        for mode in module.MODES:
+            shutil.copyfile(video, syncnet_cli.parent / seed / f"{mode}.mkv")
+            if mode != "reference":
+                runs[mode].update(frames=72, candidate_sha256=digest)
+    syncnet_cli.write_text(json.dumps(report))
+
+    audio = np.random.default_rng(42).normal(size=(71, 32))
+    sync = module.sync
+    if codec == "pcm_s16le" and duration == 3:
+        monkeypatch.setattr(sync, "analyze", lambda *a, **kw: dict(frames=72, fps=24))
+    else:
+        # Exercise the real OpenCV decode and frame check without model weights.
+        from unittest.mock import MagicMock
+        from realizer.media import MediaError
+
+        mp = pytest.importorskip("mediapipe")
+        factory = MagicMock()
+        monkeypatch.setattr(mp.tasks.vision.FaceLandmarker, "create_from_options", factory)
+        with pytest.raises(MediaError, match="incomplete video decode"):
+            sync.analyze(video, syncnet_cli.parent / "face.task", expected_frames=73)
+    monkeypatch.setattr(sync, "audio_features", lambda model, pcm: audio)
+    monkeypatch.setattr(sync, "shifted_audio", lambda model, pcm: {
+        "-120": np.roll(audio, -3, axis=0), "120": np.roll(audio, 3, axis=0),
+    }.items())
+
+    def crops(path, report):
+        mask = np.ones(len(audio), dtype=bool)
+        mask[20 + module.MODES.index(path.stem)] = False
+        return path.stem, mask
+
+    def visual(model, mode):
+        if mode == "retake":
+            return np.zeros_like(audio)
+        return np.roll(audio, -2 if mode == "local" else 0, axis=0)
+
+    monkeypatch.setattr(sync, "crops", crops)
+    monkeypatch.setattr(sync, "visual_features", visual)
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["comparison_sha256"] == hashlib.sha256(syncnet_cli.read_bytes()).hexdigest()
+    assert set(result["seeds"]) == {"1947", "1948", "1949"}
+    for seed in result["seeds"].values():
+        timing = seed["timing"]
+        assert timing["shared_windows"] == 68
+        for key, windows in (("full", 44), ("inside", 20)):
+            region = timing[key]
+            assert region["delta_from_reference_ms"] == {"local": 80, "retake": None}
+            assert region["manual_review"] == ["retake"]
+            for run in region["runs"].values():
+                assert run["scores"]["0"]["windows"] == windows
+
+    with (syncnet_cli.parent / "1947/local.mkv").open("ab") as changed:
+        changed.write(b"changed")
+    with pytest.raises(SystemExit):
+        main()
+    out = capsys.readouterr()
+    assert not out.out and "candidate changed" in out.err
+
+
+@requires_media
+def test_syncnet_rejects_late_audio(tmp_path):
+    from realizer.film_lsp_syncnet import _check_audio_clock
+
+    path = tmp_path / "late.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:duration=1",
+        "-itsoffset", "0.1", "-f", "lavfi", "-i", "sine=duration=1",
+        "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path),
+    ], check=True)
+    with pytest.raises(ValueError, match="continuous audio"):
+        _check_audio_clock(path)
+
+
+@pytest.mark.parametrize("probe", [
+    {"streams": []},
+    {"streams": [{}]},
+    {"streams": [{"sample_rate": "32000"}], "frames": [{}]},
+    {"streams": [{"sample_rate": "32000"}], "frames": [{"best_effort_timestamp_time": "0"}]},
+])
+def test_syncnet_missing_audio_clock_includes_seed(syncnet_cli, monkeypatch, probe):
+    from realizer import film_lsp_syncnet as module
+
+    monkeypatch.setattr(module, "_verify_media", lambda *args: {"audio_tracks": 1})
+    monkeypatch.setattr(subprocess, "check_output", lambda *args: json.dumps(probe))
+    with pytest.raises(ValueError, match="1947: missing audio clock"):
+        module.summarize_syncnet(syncnet_cli, syncnet_cli.parent)
+
+
+@pytest.mark.parametrize("status", ["silent", "short_clip", "missing_or_short_audio"])
+def test_syncnet_unmeasured(plan, monkeypatch, status):
+    from realizer import film_lsp_syncnet as module
+
+    def decode(path):
+        if status == "missing_or_short_audio":
+            raise module.sync.MissingDialogue("short audio")
+        return np.array([int(status != "silent")])
+
+    monkeypatch.setattr(module, "_check_audio_clock", lambda path: None)
+    monkeypatch.setattr(module.sync, "decode_audio", decode)
+    shot = Shot.model_validate_json(plan.read_bytes())
+    result = module._diagnose(plan.parent, shot, {"frames": 4, "fps": 24}, None)
+    assert result == {"status": status}
