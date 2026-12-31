@@ -201,6 +201,10 @@ def main():
     summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
     summary.add_argument("directory", type=Path)
     summary.add_argument("ballots", type=Path, nargs="+")
+    dialogue = commands.add_parser("dialogue", help="check full-speed transcripts and lip ratings")
+    dialogue.add_argument("comparison", type=Path)
+    dialogue.add_argument("root", type=Path)
+    dialogue.add_argument("ledger", type=Path)
     sync = commands.add_parser("syncnet", help="compare dialogue timing on shared visible windows")
     sync.add_argument("comparison", type=Path)
     sync.add_argument("root", type=Path)
@@ -218,6 +222,10 @@ def main():
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "dialogue":
+            from .film_lsp_dialogue import summarize_dialogue
+
+            report = summarize_dialogue(args.comparison, args.root, args.ledger)
         elif args.command == "syncnet":
             try:
                 from .film_lsp_syncnet import summarize_syncnet

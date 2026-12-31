@@ -362,6 +362,35 @@ python -m pytest -q tests/test_syncnet.py tests/test_lsp_baseline.py -k sync
 - scores 中的 0、-120、120 分别对应原音轨、提前和推迟 120 毫秒。各路只用共同可见窗口，搜索范围为 ±480 毫秒。windows 是有效窗口数，少于 10 或不足 eligible 的 80% 时标记 insufficient。短于 1.6 秒、音轨过短或全静音的镜头仅记录状态。
 - 只有原片和对应候选的位移对照都稳定时才给出 delta_from_reference_ms，即候选估计偏移减原片估计偏移。正值表示声音相对嘴部动作变晚。manual_review 列出对照不稳定或证据不足的分支。零差值也可能是两路同样不同步。仍需原速复听并对照剧本检查台词，工具不自动采纳候选。
 
+## 原速复听与中文台词一致性
+
+完成盲评后，每人独立以 1 倍速复听每个种子的 reference.mkv，先逐字听写整镜台词，再分别观看 reference、local、retake 三路有声原速片，记录口型是否自然。汇总人从剧本填写同一镜头的 expected，用 sha256sum window/blind/comparison.json 得到比较报告的摘要。以下为合成示例，保存为 window/listening.json。多人时在 reviews 中追加独立记录，每人须覆盖全部种子各一次。
+
+```json
+{
+  "comparison_sha256": "替换为比较报告的64位小写十六进制摘要",
+  "expected": "茶未凉。",
+  "reviews": [{
+    "reviewer": "甲",
+    "playback_rate": 1,
+    "runs": [
+      {"seed": 1947, "heard": "茶未凉", "reference": "natural", "local": "natural", "retake": "natural"},
+      {"seed": 1948, "heard": "茶未冷", "reference": "natural", "local": "mismatch", "retake": "natural", "note": "最后一个字嘴未动"},
+      {"seed": 1949, "heard": null, "reference": "uncertain", "local": "uncertain", "retake": "uncertain"}
+    ]
+  }]
+}
+```
+
+```bash
+python -m realizer.film_lsp_baseline dialogue window/blind/comparison.json window window/listening.json > window/dialogue.json
+python -m pytest -q tests/test_lsp_baseline.py -k dialogue
+```
+
+- 需要 ffprobe。重新检查三路文件摘要、视频时钟和原音频包，要求只有一条音轨。三路共用一次听写，避免把相同音频算成三次独立证据。播放速度由审片人声明。工具只处理本地记录，不上传素材。
+- 对剧本和听写做 Unicode NFKC 规范化、大小写折叠，忽略空白和标点。cer 为字符插入、删除和替换的最少总次数除以剧本字符数，可超过 1。听清没有台词填空字符串，计为全部漏字。听不清填 null，不计错误率。示例三组依次为 0、1/3、未测。
+- manual_review_seeds 汇集台词差异、无法判断、口型异常和审片分歧，具体原因见每个种子的 manual_review。结合 SyncNet 和原速片复查，保留原片。报告不自动采纳或发布候选。
+
 ## 审片后核算每次采纳修改的成本
 
 可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。

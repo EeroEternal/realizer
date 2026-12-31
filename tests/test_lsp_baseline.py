@@ -480,6 +480,10 @@ def test_verify_media_rejects_changes(plan, monkeypatch, capsys, mode, change, m
 
 @pytest.fixture
 def comparison_file(plan):
+    return comparison_file_from_plan(plan)
+
+
+def comparison_file_from_plan(plan):
     measured, limits = register(plan, json.dumps(baseline(plan)))
     report = compare(plan, measured, limits, hashlib.sha256(limits.read_bytes()).hexdigest())
     comparison = plan.with_name("comparison.json")
@@ -858,3 +862,84 @@ def test_syncnet_unmeasured(plan, monkeypatch, status):
     shot = Shot.model_validate_json(plan.read_bytes())
     result = module._diagnose(plan.parent, shot, {"frames": 4, "fps": 24}, None)
     assert result == {"status": status}
+
+
+def dialogue_ledger(comparison):
+    reviews = []
+    for reviewer in ("甲", "乙"):
+        reviews.append(dict(reviewer=reviewer, playback_rate=1, runs=[
+            dict(seed=seed, heard="茶未凉", reference="natural", local="natural", retake="natural")
+            for seed in (1947, 1948, 1949)
+        ]))
+    return dict(comparison_sha256=hashlib.sha256(comparison.read_bytes()).hexdigest(),
+                expected="茶，未凉。", reviews=reviews)
+
+
+@requires_media
+def test_dialogue_full_speed(plan, monkeypatch, capsys):
+    for seed in ("1947", "1948", "1949"):
+        folder = plan.parent / seed
+        for mode in ("reference", "local", "retake"):
+            path = folder / f"{mode}.mkv"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-i", str(path), "-f", "lavfi", "-i",
+                "sine=duration=0.17", "-c:v", "copy", "-c:a", "pcm_s16le", str(folder / "mux.mkv"),
+            ], check=True)
+            (folder / "mux.mkv").replace(path)
+    comparison = comparison_file_from_plan(plan)
+    ledger = dialogue_ledger(comparison)
+    a, b = [r["runs"] for r in ledger["reviews"]]
+    a[0]["heard"] = "茶 未凉！"
+    a[1].update(heard="茶未冷", local="mismatch", note="嘴未动")
+    b[1].update(heard="茶未凉了", retake="uncertain")
+    a[2]["heard"] = None
+    b[2]["heard"] = ""
+    b.reverse()
+    path = plan.parent / "dialogue.json"
+    path.write_text(json.dumps(ledger))
+    monkeypatch.setattr(sys, "argv", ["baseline", "dialogue", str(comparison), str(plan.parent), str(path)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["ledger_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result["manual_review_seeds"] == [1948, 1949]
+    good, bad, unclear = result["seeds"].values()
+    assert good["reviews"]["甲"]["cer"] == 0
+    assert bad["reviews"]["甲"]["note"] == "嘴未动"
+    assert bad["reviews"]["甲"]["cer"] == bad["reviews"]["乙"]["cer"] == 1 / 3
+    assert set(bad["manual_review"]) == {
+        "line_mismatch", "transcript_disagreement", "local.disagreement", "local.mismatch",
+        "retake.disagreement", "retake.uncertain",
+    }
+    assert unclear["reviews"]["甲"]["cer"] is None
+    assert unclear["reviews"]["乙"]["cer"] == 1
+    assert "unclear" in unclear["manual_review"]
+    shutil.copyfile(plan.parent / "1947/reference.mkv", plan.parent / "1947/local.mkv")
+    with pytest.raises(SystemExit):
+        main()
+    assert "1947/local: candidate changed" in capsys.readouterr().err
+
+
+@requires_media
+def test_dialogue_rejects_incomplete_or_unbound_reviews(comparison_file):
+    from realizer.film_lsp_dialogue import summarize_dialogue
+
+    root = comparison_file.parent
+    path = root / "dialogue.json"
+
+    def reject(ledger, message):
+        path.write_text(json.dumps(ledger))
+        with pytest.raises(ValueError, match=message):
+            summarize_dialogue(comparison_file, root, path)
+
+    ledger = dialogue_ledger(comparison_file)
+    reject(ledger, "1947: expected exactly one")
+    reject(dict(ledger, comparison_sha256="0" * 64), "digest changed")
+    reject(dict(ledger, expected=" ……"), "nonempty script")
+    second = ledger["reviews"][1]
+    second["playback_rate"] = 1.5
+    reject(ledger, "playback_rate")
+    second.update(playback_rate=1, reviewer="甲 ")
+    reject(ledger, "duplicate reviewer")
+    second["reviewer"] = "乙"
+    second["runs"][0]["seed"] = 1948
+    reject(ledger, "every seed exactly once")
