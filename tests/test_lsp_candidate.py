@@ -17,6 +17,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def samples(path, track=0):
+    return subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path), "-map", f"0:a:{track}", "-f", "s16le", "-",
+    ])
+
+
 def shot(folder, audio=False):
     reference = folder / "reference.mkv"
     frames = folder / "frames.npy"
@@ -48,11 +54,6 @@ def test_export(tmp_path, monkeypatch, capsys, audio):
     ])
     assert decoded == np.load(frames).tobytes()
     if audio:
-        def samples(path, track):
-            return subprocess.check_output([
-                "ffmpeg", "-v", "error", "-i", str(path), "-map", f"0:a:{track}", "-f", "s16le", "-",
-            ])
-
         for i in range(2):
             assert samples(reference, i) == samples(output, i) != b""
         assert len(samples(output, 0)) > 44100 * 2 * 5 / 24
@@ -101,3 +102,58 @@ def test_shifted_reference(tmp_path):
     with pytest.raises(ValueError, match="constant-rate"):
         candidate.export_candidate(shifted, frames, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("codec,rate", [("flac", 32000), ("aac", 44100), ("libopus", 48000)])
+def test_compressed_audio(tmp_path, codec, rate):
+    if codec == "libopus" and "libopus" not in subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-encoders"], text=True):
+        pytest.skip("libopus encoder required")
+    reference = tmp_path / "reference.mkv"
+    frames = tmp_path / "frames.npy"
+    output = tmp_path / "local.mkv"
+    duration = 73 / 24
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=s=64x32:r=24:d={duration}",
+        "-f", "lavfi", "-i", f"sine=sample_rate={rate}:duration={duration}",
+        "-c:v", "ffv1", "-c:a", codec, "-avoid_negative_ts", "disabled", str(reference),
+    ], check=True)
+    np.save(frames, np.zeros((73, 32, 64, 3), dtype=np.uint8))
+    candidate.export_candidate(reference, frames, output)
+    assert samples(reference) == samples(output) != b""
+    if codec == "libopus":
+        packets = candidate._audio_packets(output)[0][1]
+        assert any(side.get("discard_padding", 0) > 0
+                   for side in packets[-1]["side_data_list"])
+
+
+def test_empty_frames_cli(tmp_path, monkeypatch, capsys):
+    reference, frames, output = shot(tmp_path)
+    frames.write_bytes(b"")
+    monkeypatch.setattr(sys, "argv", ["candidate", str(reference), str(frames), str(output)])
+    with pytest.raises(SystemExit) as error:
+        candidate.main()
+    assert error.value.code == 2
+    assert "error:" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_extra_decoded_frame(tmp_path):
+    reference, frames, _ = shot(tmp_path)
+    with pytest.raises(ValueError, match="extra candidate frame"):
+        candidate._verify_pixels(reference, np.zeros_like(np.load(frames)[:-1]))
+
+
+def test_opencv_error_cli(tmp_path, monkeypatch, capsys):
+    reference, frames, output = shot(tmp_path)
+
+    def fail_capture(path):
+        raise cv2.error("cannot decode candidate")
+
+    monkeypatch.setattr(cv2, "VideoCapture", fail_capture)
+    monkeypatch.setattr(sys, "argv", ["candidate", str(reference), str(frames), str(output)])
+    with pytest.raises(SystemExit) as error:
+        candidate.main()
+    assert error.value.code == 2
+    assert "cannot decode candidate" in capsys.readouterr().err
+    assert set(tmp_path.iterdir()) == {reference, frames}

@@ -15,11 +15,13 @@ from .film_lsp_media import encode_video, probe_video
 
 
 def _audio_packets(path):
+    # Matroska remuxing can change ffprobe's inferred packet duration by a
+    # tick. Compare PTS, payload and side data (including sample trimming).
     data = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "a", "-show_packets",
         "-show_data_hash", "sha256", "-show_entries",
         "stream=index,codec_name,sample_rate,channels,extradata_hash:"
-        "packet=stream_index,pts_time,duration_time,data_hash",
+        "packet=stream_index,pts_time,data_hash:packet_side_data",
         "-of", "json", str(path),
     ]))
     # Stream numbers may change when the new video is mapped first.
@@ -40,6 +42,8 @@ def _verify_pixels(path, rgb):
             ok, bgr = capture.read()
             if not ok or not np.array_equal(bgr[:, :, ::-1], frame):
                 raise ValueError(f"candidate pixel mismatch at frame {i}")
+        if capture.read()[0]:
+            raise ValueError("unexpected extra candidate frame")
     finally:
         capture.release()
 
@@ -91,7 +95,7 @@ def main():
     args = parser.parse_args()
     try:
         report = export_candidate(args.reference, args.frames, args.output)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (EOFError, OSError, ValueError, subprocess.SubprocessError, cv2.error) as exc:
         parser.error(str(exc))
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
