@@ -122,7 +122,31 @@ def _check(report, limits):
     }
 
 
-def compare(plan, measured, registration, registration_sha256):
+def _verify_media(folder, runs, reference_digest):
+    from .film_lsp_candidate import verify_candidate_media
+    from .film_lsp_media import probe_video
+
+    reference = folder / "reference.mkv"
+    clip = runs["local"]
+    size = clip["width"], clip["height"]
+    info = probe_video(reference, clip["frames"], clip["fps"], size=size)
+    for mode in ("local", "retake"):
+        candidate = folder / f"{mode}.mkv"
+        try:
+            verify_candidate_media(reference, candidate, info, size=size)
+            if _sha256(candidate) != runs[mode]["candidate_sha256"]:
+                raise ValueError("candidate changed during verification")
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"{folder.name}/{mode}: {exc}") from exc
+    if _sha256(reference) != reference_digest:
+        raise ValueError(f"{folder.name}/reference changed during verification")
+    return {
+        "verified_modes": ["local", "retake"], "frames": clip["frames"],
+        "frame_rate": info.rate, "audio_tracks": info.tracks,
+    }
+
+
+def compare(plan, measured, registration, registration_sha256, *, verify_media=False):
     registered = registration.read_bytes()
     if hashlib.sha256(registered).hexdigest() != registration_sha256:
         raise ValueError("registration digest changed")
@@ -143,11 +167,17 @@ def compare(plan, measured, registration, registration_sha256):
             runs[mode] = saved["results"][seed][mode]
         for report in runs.values():
             report["drift"] = _check(report, limits)
-    return {
+    report = {
         "shot": saved["shot"], "opencv": saved["opencv"], "sha256": saved["sha256"],
         "registration_sha256": registration_sha256, "registration": rules.model_dump(),
         "results": candidates,
     }
+    if verify_media:
+        report["media_verification"] = {
+            seed: _verify_media(plan.parent / seed, runs, saved["sha256"][f"{seed}/reference.mkv"])
+            for seed, runs in candidates.items()
+        }
+    return report
 
 
 def main():
@@ -160,6 +190,8 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("registration", type=Path)
     check.add_argument("--registration-sha256", required=True)
+    check.add_argument("--verify-media", action="store_true",
+                       help="require original frame timestamps and audio in local and retake")
     outputs = check.add_mutually_exclusive_group()
     outputs.add_argument("--review-dir", type=Path, help="new directory for full-speed review sheets")
     outputs.add_argument("--blind-dir", type=Path, help="new directory for blind visual review")
@@ -182,7 +214,10 @@ def main():
 
             report = summarize(args.directory, args.ballots)
         else:
-            report = compare(args.plan, args.baseline, args.registration, args.registration_sha256)
+            report = compare(
+                args.plan, args.baseline, args.registration, args.registration_sha256,
+                verify_media=args.verify_media,
+            )
             if args.blind_dir is not None:
                 from .film_lsp_blind import export_blind
 
