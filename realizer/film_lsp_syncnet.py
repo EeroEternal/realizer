@@ -26,14 +26,17 @@ def _check_audio_clock(path):
         "-show_entries", "stream=sample_rate:frame=best_effort_timestamp_time,nb_samples",
         "-of", "json", str(path.absolute()),
     ]))
-    rate = int(data["streams"][0]["sample_rate"])
-    samples = 0
-    for frame in data["frames"]:
-        if rate <= 0 or not math.isclose(
-            float(frame["best_effort_timestamp_time"]), samples / rate, abs_tol=0.001001
-        ):
-            raise ValueError("expected zero-based continuous audio")
-        samples += frame["nb_samples"]
+    try:
+        rate = int(data["streams"][0]["sample_rate"])
+        samples = 0
+        for frame in data["frames"]:
+            if rate <= 0 or not math.isclose(
+                float(frame["best_effort_timestamp_time"]), samples / rate, abs_tol=0.001001
+            ):
+                raise ValueError("expected zero-based continuous audio")
+            samples += frame["nb_samples"]
+    except (KeyError, IndexError) as exc:
+        raise ValueError(f"missing audio clock metadata in {path}") from exc
 
 
 def _region(visual, audio, valid, start, end):
@@ -77,7 +80,7 @@ def _diagnose(folder, shot, clip, model):
     visual, masks = {}, {}
     for mode in MODES:
         path = folder / f"{mode}.mkv"
-        report = sync.analyze(path, models() / "face.task", face_boxes=True)
+        report = sync.analyze(path, models() / "face.task", face_boxes=True, expected_frames=frames)
         if report["frames"] != frames or not math.isclose(report["fps"], shot.fps, abs_tol=1e-6):
             raise ValueError(f"{mode}: face analysis clock differs from clip")
         crops, masks[mode] = sync.crops(path, report)

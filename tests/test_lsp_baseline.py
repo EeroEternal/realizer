@@ -741,7 +741,8 @@ def test_syncnet_requires_one_track(syncnet_cli, capsys):
 
 
 @requires_media
-def test_syncnet_compares_shared_windows(syncnet_cli, monkeypatch, capsys):
+@pytest.mark.parametrize("codec,duration", [("pcm_s16le", 3), ("aac", 3), ("pcm_s16le", 4)])
+def test_syncnet_compares_shared_windows(syncnet_cli, monkeypatch, capsys, codec, duration):
     from realizer import film_lsp_syncnet as module
 
     report = json.loads(syncnet_cli.read_bytes())
@@ -749,7 +750,8 @@ def test_syncnet_compares_shared_windows(syncnet_cli, monkeypatch, capsys):
     video = syncnet_cli.parent / "source.mkv"
     subprocess.run([
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:rate=24:duration=3",
-        "-f", "lavfi", "-i", "sine=duration=3", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(video),
+        "-f", "lavfi", "-i", f"sine=sample_rate=32000:duration={duration}",
+        "-c:v", "ffv1", "-c:a", codec, "-avoid_negative_ts", "disabled", str(video),
     ], check=True)
     digest = hashlib.sha256(video.read_bytes()).hexdigest()
     for seed, runs in report["results"].items():
@@ -762,7 +764,18 @@ def test_syncnet_compares_shared_windows(syncnet_cli, monkeypatch, capsys):
 
     audio = np.random.default_rng(42).normal(size=(71, 32))
     sync = module.sync
-    monkeypatch.setattr(sync, "analyze", lambda *a, **kw: dict(frames=72, fps=24))
+    if codec == "pcm_s16le" and duration == 3:
+        monkeypatch.setattr(sync, "analyze", lambda *a, **kw: dict(frames=72, fps=24))
+    else:
+        # Exercise the real OpenCV decode and frame check without model weights.
+        from unittest.mock import MagicMock
+        from realizer.media import MediaError
+
+        mp = pytest.importorskip("mediapipe")
+        factory = MagicMock()
+        monkeypatch.setattr(mp.tasks.vision.FaceLandmarker, "create_from_options", factory)
+        with pytest.raises(MediaError, match="incomplete video decode"):
+            sync.analyze(video, syncnet_cli.parent / "face.task", expected_frames=73)
     monkeypatch.setattr(sync, "audio_features", lambda model, pcm: audio)
     monkeypatch.setattr(sync, "shifted_audio", lambda model, pcm: {
         "-120": np.roll(audio, -3, axis=0), "120": np.roll(audio, 3, axis=0),
@@ -814,6 +827,21 @@ def test_syncnet_rejects_late_audio(tmp_path):
     ], check=True)
     with pytest.raises(ValueError, match="continuous audio"):
         _check_audio_clock(path)
+
+
+@pytest.mark.parametrize("probe", [
+    {"streams": []},
+    {"streams": [{}]},
+    {"streams": [{"sample_rate": "32000"}], "frames": [{}]},
+    {"streams": [{"sample_rate": "32000"}], "frames": [{"best_effort_timestamp_time": "0"}]},
+])
+def test_syncnet_missing_audio_clock_includes_seed(syncnet_cli, monkeypatch, probe):
+    from realizer import film_lsp_syncnet as module
+
+    monkeypatch.setattr(module, "_verify_media", lambda *args: {"audio_tracks": 1})
+    monkeypatch.setattr(subprocess, "check_output", lambda *args: json.dumps(probe))
+    with pytest.raises(ValueError, match="1947: missing audio clock"):
+        module.summarize_syncnet(syncnet_cli, syncnet_cli.parent)
 
 
 @pytest.mark.parametrize("status", ["silent", "short_clip", "missing_or_short_audio"])
