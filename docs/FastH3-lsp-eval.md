@@ -243,3 +243,19 @@ python -m pytest -q tests/test_lsp_baseline.py -k blind
 ```
 
 计票核对私有清单、审片文件和答卷中的 SHA-256，拒绝漏票、重复票或不完整配对。counts 中 local_vs_reference 和 local_vs_retake 从局部修复角度统计，retake_vs_reference 从整镜重拍角度统计。win、tie、loss、unusable 分别为胜、平、负、不可用次数。results 保留种子、左右顺序、原票和理由。结果仅代表单份人工画面评审，不自动选片，不外发素材。测试沿用三个种子的合成短片，不代表真实镜头改善。
+
+## 按种子汇总多人盲评与漂移
+
+同一轮盲评中，让至少两位评审各自独立填写同一份空白答卷。组织者收齐后在本地运行以下命令，传入原始答卷，保留私有清单和全部审片文件。
+
+```bash
+python -m realizer.film_lsp_baseline summarize window/blind \
+  window/human-01.json window/human-02.json > window/panel.json
+python -m pytest -q tests/test_lsp_baseline.py -k blind
+```
+
+每份答卷沿用 tally 的完整性检查。评审编号去掉首尾空白后必须互不重复。不同轮次的随机配对清单不能混用。报告包含解盲信息，只供组织者复核。
+
+- counts 按配对累计所有票，每人每个种子各投一票。三个种子、两位评审时，每种配对共六票。判断改善能否跨种子复现时，逐一查看 seeds 下的 comparisons，避免把同一种子的多票当成多次生成。
+- 每组保留原始选择、左右顺序、评审编号、理由和解盲结果。胜、平、负中出现两种以上结果时 disagreement 为 true。有分歧或任一票不可用时 vote_review_required 为 true，全部不可用也需复核。
+- 每个种子的 drift 并列显示无修改回放、VAE 往返、局部修复和整镜重拍的超限与缺测项。票数一致也需独立核对这些项目及身份、对白表现。程序不以多数票选片，不覆盖原片。

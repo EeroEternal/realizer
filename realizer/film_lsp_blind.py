@@ -94,12 +94,31 @@ def export_blind(root, destination, report):
         raise
 
 
-def tally(directory, ballot_path):
-    ballot = Ballot.model_validate_json(ballot_path.read_bytes())
+def _counts():
+    return dict(win=0, tie=0, loss=0, unusable=0)
+
+
+def _tallies(directory, ballot_paths):
     data = (directory / "comparison.json").read_bytes()
-    if hashlib.sha256(data).hexdigest() != ballot.comparison_sha256:
-        raise ValueError("comparison digest changed")
+    digest = hashlib.sha256(data).hexdigest()
     report = json.loads(data)
+    # Hash each potentially large video once per batch, still checking every ballot.
+    verified = {}
+    results = []
+    for path in ballot_paths:
+        ballot = Ballot.model_validate_json(path.read_bytes())
+        results.append(_score(directory, report, digest, ballot, verified))
+    return report, results
+
+
+def tally(directory, ballot_path):
+    _, results = _tallies(directory, [ballot_path])
+    return results[0]
+
+
+def _score(directory, report, digest, ballot, verified):
+    if digest != ballot.comparison_sha256:
+        raise ValueError("comparison digest changed")
     shot = Shot.model_validate(report["shot"])
     pending = {(str(seed), pair) for seed in shot.seeds for pair in PAIRS}
     entries = report["blind"]
@@ -107,11 +126,13 @@ def tally(directory, ballot_path):
     if (set(entries) != expected or len(ballot.votes) != len(expected)
             or {v.file for v in ballot.votes} != expected):
         raise ValueError("expected exactly one vote per pair")
-    counts = {"_vs_".join(pair): dict(win=0, tie=0, loss=0, unusable=0) for pair in PAIRS}
+    counts = {"_vs_".join(pair): _counts() for pair in PAIRS}
     results = []
     for vote in ballot.votes:
         entry = entries[vote.file]
-        if entry["sha256"] != vote.sha256 or _sha256(directory / "review" / vote.file) != vote.sha256:
+        if vote.file not in verified:
+            verified[vote.file] = _sha256(directory / "review" / vote.file)
+        if entry["sha256"] != vote.sha256 or verified[vote.file] != vote.sha256:
             raise ValueError(f"review video digest changed: {vote.file}")
         seed, order = entry["seed"], tuple(entry["order"])
         pair = order if order in PAIRS else order[::-1]
@@ -127,3 +148,39 @@ def tally(directory, ballot_path):
                         "comparison": key, "outcome": outcome})
     return {"comparison_sha256": ballot.comparison_sha256, "reviewer": ballot.reviewer,
             "shot": shot.shot, "counts": counts, "results": results}
+
+
+def summarize(directory, ballot_paths):
+    """Keep each seed and dissenting vote visible alongside registered drift."""
+    report, tallies = _tallies(directory, ballot_paths)
+    reviewers = [item["reviewer"].strip() for item in tallies]
+    if len(reviewers) < 2 or len(set(reviewers)) != len(reviewers):
+        raise ValueError("expected at least two distinct reviewers")
+
+    totals = {"_vs_".join(pair): _counts() for pair in PAIRS}
+    seeds = {}
+    for seed in report["shot"]["seeds"]:
+        runs = report["results"][str(seed)]
+        seeds[str(seed)] = {
+            "drift": {mode: runs[mode]["drift"] for mode in ("replay", "vae", "local", "retake")},
+            "comparisons": {key: {"counts": _counts(), "votes": []} for key in totals},
+        }
+    for reviewer, item in zip(reviewers, tallies):
+        for vote in item["results"]:
+            key, outcome = vote["comparison"], vote["outcome"]
+            group = seeds[vote["seed"]]["comparisons"][key]
+            totals[key][outcome] += 1
+            group["counts"][outcome] += 1
+            group["votes"].append({"reviewer": reviewer, **vote})
+
+    for seed in seeds.values():
+        for group in seed["comparisons"].values():
+            counts = group["counts"]
+            group["disagreement"] = sum(counts[k] > 0 for k in ("win", "tie", "loss")) > 1
+            group["vote_review_required"] = group["disagreement"] or counts["unusable"] > 0
+    return {
+        "comparison_sha256": tallies[0]["comparison_sha256"],
+        "registration_sha256": report["registration_sha256"],
+        "shot": report["shot"]["shot"], "reviewers": reviewers,
+        "counts": totals, "seeds": seeds,
+    }
