@@ -346,6 +346,22 @@ python -m pytest -q tests/test_lsp_baseline.py -k identity
 - delta_from_replay 先在原片、无修改回放和对应候选均能测量的帧上，用候选相似度减去回放相似度，再统计差值。负数表示该帧候选比回放更偏离原片。两路候选独立配对，比较前核对 matched 帧数和各路 missing_frames。
 - 无脸、多人、脸太小或偏转过大等情况会缺测。没有匹配帧时统计值为 null。若演员被遮挡或画面切换到另一张脸，请人工复核。相似度受视角、表情和清晰度影响，不能单独判定身份变化或决定采纳。
 
+## 三路对白同步对照
+
+仅用于单个可见说话人、单条原声音轨的连续镜头。按 [FastH3 对白诊断说明](FastH3-cinema.md) 准备 SyncNetModel、PyTorch、python_speech_features 和 MediaPipe，在 REALIZER_MODEL_DIR（默认 data/models）中放置 face.task 与 syncnet_v2.model。需要 ffmpeg 和 ffprobe。盲评后在本地运行，不上传素材或改动音轨。
+
+```bash
+PYTHONPATH="$PWD/data/syncnet_python:$PYTHONPATH" OMP_NUM_THREADS=4 \
+  python -m realizer.film_lsp_baseline syncnet window/blind/comparison.json window > window/syncnet.json
+python -m pytest -q tests/test_syncnet.py tests/test_lsp_baseline.py -k sync
+```
+
+也可传入 compare 输出的完整 JSON。工具逐种子重新核验 reference、local、retake 的摘要、视频时钟和音频包，要求音轨从零开始且连续（允许 1 毫秒舍入误差）。三路共用原片解码出的音频。报告附比较文件与模型摘要、依赖版本及保护区读数。
+
+- 保持原片播放速度，按原帧率把编辑窗 [start, stop) 换算为秒。沿用 SyncNet 内部的 25 Hz 采样和 5 帧窗口。full 统计全片，inside 按窗口中心落入编辑窗的时间统计。visible_windows 和 shared_windows 是去掉搜索边缘之前的单路与三路共同可见窗口数。
+- scores 中的 0、-120、120 分别对应原音轨、提前和推迟 120 毫秒。各路只用共同可见窗口，搜索范围为 ±480 毫秒。windows 是有效窗口数，少于 10 或不足 eligible 的 80% 时标记 insufficient。短于 1.6 秒、音轨过短或全静音的镜头仅记录状态。
+- 只有原片和对应候选的位移对照都稳定时才给出 delta_from_reference_ms，即候选估计偏移减原片估计偏移。正值表示声音相对嘴部动作变晚。manual_review 列出对照不稳定或证据不足的分支。零差值也可能是两路同样不同步。仍需原速复听并对照剧本检查台词，工具不自动采纳候选。
+
 ## 审片后核算每次采纳修改的成本
 
 可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。
