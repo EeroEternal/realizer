@@ -49,3 +49,36 @@ python -m pytest -q tests/test_h3_local_repair.py tests/test_fast_dit_controls.p
 ```
 
 合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。尚未接入真实 FastH3 调度器或验证车窗样片。
+
+## 离线缺陷定位复核
+
+每份 JSON 仅评一个镜头中的一种具体缺陷。由独立评审填写，另由人工逐帧标记该缺陷的可见像素为 1。若修复掩膜覆盖整张脸而评审目标是斑点，需另画斑点标注。工具不调用模型、不外发音视频，也不启动修复。原有对白盲评的外发授权流程不变。
+
+以下示例中的哈希需换成原速视频文件的 SHA-256（小写），reviewer 填评审编号或模型版本。使用原视频帧号和解码后像素坐标，左上角为原点。帧区间和矩形均含起点、不含终点。每段内框固定，移动时拆段，可细至单帧。按时间排序且不得重叠，未报告的帧留空。未发现缺陷时填空数组并解释证据。
+
+```json
+{
+  "video_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reviewer": "human-01",
+  "defect": "车窗士兵脸颊斑点",
+  "evidence": "第 24 至 25 帧有黑点，遮挡后第 28 帧再现，无法排除反光。",
+  "confidence": 0.65,
+  "uncertain": true,
+  "spans": [
+    {"start": 24, "stop": 26, "left": 340, "top": 212, "right": 350, "bottom": 222},
+    {"start": 28, "stop": 29, "left": 352, "top": 215, "right": 362, "bottom": 225}
+  ]
+}
+```
+
+```bash
+python -m realizer.film_lsp_review window-1947.mkv spots-1947.npy review-1947.json \
+  --start 24 --stop 72 --min-confidence 0.8 > localization-1947.json
+python -m pytest -q tests/test_lsp_review.py tests/test_lsp_eval.py
+```
+
+工具核对视频哈希、解码尺寸和帧数，报告保留原评审、标注及评审文件哈希。人工窗口外视为无缺陷，整片预测均参与计分。负样本使用全零标注。
+
+- temporal_iou 为人工可见帧集合与预测帧集合的交并比。region_iou 仅在双方均报告的帧上累计像素交集和并集后相除。分母为零时返回 null。
+- hit_frames 仅要求该帧至少一个像素重叠。无重叠的预测帧计入 false_positive_frames，无重叠的人工可见帧计入 missed_frames。位置完全错误可同时计入两者。部分重叠的偏差另见 false_positive_pixels 和 missed_pixels。
+- uncertain 为 true 或置信度低于阈值时标记 manual_review，仍保留全部误差。默认 0.8 仅为可配置的分流示例，尚未用真实样片校准。未标记也不代表修复通过验收。

@@ -51,8 +51,7 @@ def _local_file(path, role):
     return path.absolute()
 
 
-def evaluate(reference, candidate, labels, *, start, stop, radius=2):
-    """Measure decoded 8-bit channel errors for a zero-based [start, stop) edit."""
+def validate_labels(labels, *, start, stop):
     if (
         not isinstance(labels, np.ndarray)
         or labels.dtype != np.uint8
@@ -61,9 +60,14 @@ def evaluate(reference, candidate, labels, *, start, stop, radius=2):
         or labels.max() > 3
     ):
         raise ValueError("expected nonempty uint8 labels [T,H,W] in 0..3")
-    frames, height, width = labels.shape
-    if not 0 <= start < stop <= frames:
+    if not 0 <= start < stop <= len(labels):
         raise ValueError("invalid edit window")
+
+
+def evaluate(reference, candidate, labels, *, start, stop, radius=2):
+    """Measure decoded 8-bit channel errors for a zero-based [start, stop) edit."""
+    validate_labels(labels, start=start, stop=stop)
+    frames, height, width = labels.shape
     if not 1 <= radius <= max(height, width):
         raise ValueError("invalid boundary radius")
 
