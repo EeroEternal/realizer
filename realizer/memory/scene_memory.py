@@ -7,11 +7,12 @@ measured exposure/color-temperature baselines across cuts.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import Field, model_validator, validate_call
 
 from ..film_project import Project, Shot, Spec
+from .object_memory import ObjectAnchor, ObjectObservation, select_anchor
 
 
 class SceneColorProfile(Spec):
@@ -30,6 +31,19 @@ class SceneStateRecord(Spec):
     last_lighting: str | None = None
     color_profile: SceneColorProfile | None = None
     approved_shots: list[int] = Field(default_factory=list)
+    objects: list[ObjectObservation] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_objects(self) -> SceneStateRecord:
+        seen = set()
+        for item in self.objects:
+            if item.shot_index not in self.approved_shots:
+                raise ValueError("object observations require an approved shot in this scene")
+            key = (item.object_id, item.time)
+            if key in seen:
+                raise ValueError("duplicate object observation at the same frame")
+            seen.add(key)
+        return self
 
 
 def measure_frame_color(frame_path: Path) -> tuple[float, float] | None:
@@ -85,6 +99,9 @@ class SceneMemory:
         rec.last_shot = shot_index
         if shot_index not in rec.approved_shots:
             rec.approved_shots.append(shot_index)
+        else:
+            # A newly approved take invalidates annotations of the previous take.
+            rec.objects = [item for item in rec.objects if item.shot_index != shot_index]
         if shot.lighting:
             rec.last_lighting = shot.lighting
         if last_frame is not None:
@@ -96,6 +113,40 @@ class SceneMemory:
                     color_temp_rb=measured[1],
                     shot_index=shot_index,
                 )
+
+    def record_objects(
+        self, scene_id: str, shot_index: int, observations: list[ObjectObservation]
+    ) -> None:
+        """Replace one approved shot's annotations as a unit, including on resume."""
+        rec = self.records.get(scene_id)
+        if rec is None or shot_index not in rec.approved_shots:
+            raise ValueError("expected an approved shot in this scene")
+        if any(item.shot_index != shot_index for item in observations):
+            raise ValueError("observation belongs to a different shot")
+        retained = [item for item in rec.objects if item.shot_index != shot_index]
+        updated = SceneStateRecord.model_validate(
+            {**rec.model_dump(exclude={"objects"}), "objects": retained + observations}
+        )
+        rec.objects = updated.objects
+
+    @validate_call
+    def object_anchor(
+        self,
+        scene_id: str,
+        object_id: str,
+        *,
+        shot_index: Annotated[int, Field(strict=True, ge=1)],
+        frame_index: Annotated[int, Field(strict=True, ge=0)],
+        view: str,
+        model_version: str,
+    ) -> ObjectAnchor | None:
+        rec = self.records.get(scene_id)
+        if rec is None:
+            return None
+        return select_anchor(
+            rec.objects, object_id, shot_index=shot_index, frame_index=frame_index,
+            view=view, model_version=model_version,
+        )
 
     def reference_for_scene(
         self,
