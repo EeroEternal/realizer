@@ -397,3 +397,82 @@ def test_summarize_blind_review(plan, monkeypatch, capsys):
         assert not output.out and message in output.err
     with pytest.raises(ValueError, match="distinct reviewers"):
         film_lsp_blind.summarize(directory, [first])
+
+
+def add_tracks(path, frequency=700, delay="0.05"):
+    source = path.with_suffix(".silent.mkv")
+    path.rename(source)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-i", str(source),
+        "-f", "lavfi", "-i", "sine=duration=0.25",
+        "-itsoffset", delay, "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=0.1",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-c:v", "copy", "-c:a", "pcm_s16le", str(path),
+    ], check=True)
+
+
+@requires_media
+def test_verify_media_blind_panel(plan, monkeypatch, capsys):
+    folder = plan.parent / "1948"
+    for mode in ("reference", "local", "retake"):
+        add_tracks(folder / f"{mode}.mkv")
+    directory = plan.parent / "blind"
+    args = screening_args(plan, directory)
+    args[-2] = "--blind-dir"
+    monkeypatch.setattr(sys, "argv", [*args, "--verify-media"])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    ballot = json.loads((directory / "review/ballot.json").read_text())
+    assert "media_verification" not in ballot
+    for vote in ballot["votes"]:
+        vote.update(choice="tie", reason="相当")
+    paths = [plan.parent / f"{name}.json" for name in ("one", "two")]
+    for path in paths:
+        path.write_text(json.dumps({**ballot, "reviewer": path.stem}))
+    monkeypatch.setattr(sys, "argv", ["baseline", "summarize", str(directory), *map(str, paths)])
+    main()
+    panel = json.loads(capsys.readouterr().out)
+    for seed in ("1947", "1948", "1949"):
+        verification = report["media_verification"][seed]
+        assert verification == {
+            "verified_modes": ["local", "retake"], "frames": 4, "frame_rate": "24",
+            "audio_tracks": 2 if seed == "1948" else 0,
+        }
+        assert panel["seeds"][seed]["media_verification"] == verification
+    assert panel["seeds"]["1948"]["drift"]["local"]["status"] == "exceeded"
+
+
+@requires_media
+@pytest.mark.parametrize("mode,change,message", [
+    ("local", "missing", "track count"),
+    ("retake", "content", "audio packets"),
+    ("local", "offset", "audio packets"),
+    ("retake", "video", "zero-based"),
+])
+def test_verify_media_rejects_changes(plan, monkeypatch, capsys, mode, change, message):
+    folder = plan.parent / "1948"
+    path = folder / f"{mode}.mkv"
+    if change == "video":
+        source = path.with_suffix(".original.mkv")
+        path.rename(source)
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-itsoffset", "0.1", "-i", str(source),
+            "-c", "copy", str(path),
+        ], check=True)
+    else:
+        add_tracks(folder / "reference.mkv")
+        if mode == "retake":
+            add_tracks(folder / "local.mkv")
+        if change == "content":
+            add_tracks(path, frequency=750)
+        elif change == "offset":
+            add_tracks(path, delay="0.06")
+    directory = plan.parent / "screening"
+    args = screening_args(plan, directory)
+    monkeypatch.setattr(sys, "argv", [*args, "--verify-media"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert f"1948/{mode}" in captured.err and message in captured.err
+    assert not captured.out and not directory.exists()

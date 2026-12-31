@@ -165,6 +165,8 @@ def summarize(directory, ballot_paths):
             "drift": {mode: runs[mode]["drift"] for mode in ("replay", "vae", "local", "retake")},
             "comparisons": {key: {"counts": _counts(), "votes": []} for key in totals},
         }
+        if "media_verification" in report:
+            seeds[str(seed)]["media_verification"] = report["media_verification"][str(seed)]
     for reviewer, item in zip(reviewers, tallies):
         for vote in item["results"]:
             key, outcome = vote["comparison"], vote["outcome"]

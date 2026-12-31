@@ -22,7 +22,7 @@ def _audio_packets(path):
         "-show_data_hash", "sha256", "-show_entries",
         "stream=index,codec_name,sample_rate,channels,extradata_hash:"
         "packet=stream_index,pts_time,data_hash:packet_side_data",
-        "-of", "json", str(path),
+        "-of", "json", str(path.absolute()),
     ]))
     # Stream numbers may change when the new video is mapped first.
     tracks = {}
@@ -33,6 +33,14 @@ def _audio_packets(path):
             raise ValueError("missing audio packet hash or timestamp")
         tracks[packet.pop("stream_index")][1].append(packet)
     return list(tracks.values())
+
+
+def verify_candidate_media(reference, candidate, info, *, size):
+    """Require the source frame clock and all original audio packets in order."""
+    if probe_video(candidate, len(info.timestamps), size=size) != info:
+        raise ValueError("candidate frame timing or audio track count changed")
+    if info.tracks and _audio_packets(reference) != _audio_packets(candidate):
+        raise ValueError("audio packets or timing changed")
 
 
 def _verify_pixels(path, rgb):
@@ -69,10 +77,7 @@ def export_candidate(reference, frames_path, output):
         with encode_video(reference, candidate, info.rate, width, height) as stream:
             for frame in rgb:
                 stream.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-        if probe_video(candidate, frames, size=size) != info:
-            raise ValueError("candidate frame timing or audio track count changed")
-        if info.tracks and _audio_packets(reference) != _audio_packets(candidate):
-            raise ValueError("audio packets or timing changed")
+        verify_candidate_media(reference, candidate, info, size=size)
         _verify_pixels(candidate, rgb)
         if inputs != (_sha256(reference), _sha256(frames_path)):
             raise ValueError("candidate inputs changed during export")

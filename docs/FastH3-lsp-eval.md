@@ -226,6 +226,21 @@ python -m pytest -q tests/test_lsp_baseline.py tests/test_lsp_eval.py tests/test
 
 比较前核对登记文件、基线报告、配置、OpenCV 版本、输入和基线素材。输出保留每个种子的四组读数及候选摘要。drift.status 为 exceeded 时逐项列出超限指标，等于上限算合格。无样本项列入 unmeasured，无超限但缺项时为 incomplete，需人工判断适用性。只有所有受检项均有样本且均未超限才返回 within_limits。目标区只记录变化量。状态仅用于检查画面漂移，不能代替缺陷、身份和有声对白评审。超限仍正常输出报告，不自动替换原片。
 
+## 比较时核验候选的原音轨与画面时间戳
+
+四格片只播放原片音轨，盲评片无声。即使两类审片都正常，单独交付的候选仍可能丢音或错位。安装 ffprobe 后，在 compare 上显式启用 --verify-media，可单用或配合 --review-dir 或 --blind-dir。
+
+```bash
+python -m realizer.film_lsp_baseline compare window/plan.json window/baseline.json \
+  window/limits.json --registration-sha256 "$REGISTERED_SHA256" \
+  --verify-media > window/verified-comparison.json
+python -m pytest -q tests/test_lsp_baseline.py -k verify_media
+```
+
+对每个种子的 local 和 retake，按单片导出规则与同种子 reference 核对尺寸、帧数、恒定帧率、逐帧时间戳、音轨数量及各轨的参数、包摘要、时间戳和附加数据。无声原片要求候选也无声。任一项不符会报错退出，不创建审片目录，请保留失败素材和错误记录。replay 和 vae 仍只参与画面评测。
+
+通过后，比较报告的 media_verification 按种子记录核验分支、帧数、帧率和音轨数。多人汇总在对应种子下保留该记录。默认关闭，旧报告或未开启时无该字段。核验通过仍须检查漂移、口型与台词。测试用 1947、1948、1949 三组合成片段，包含双音轨、延迟起播和长于画面的音轨。
+
 ## 导出原速四格审片与掩膜叠图
 
 本地安装带 FFV1 的 ffmpeg 和 ffprobe，沿用登记时保存的 REGISTERED_SHA256。给 compare 添加可选参数，指定一个尚不存在的目录。省略参数时仍只输出评测 JSON。
