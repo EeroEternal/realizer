@@ -6,12 +6,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 
 from ..film_project import Spec
 
 Unit = Annotated[float, Field(strict=True, ge=0, le=1)]
-Box = tuple[Unit, Unit, Unit, Unit]
+
+
+def _positive_box(box):
+    left, top, right, bottom = box
+    if left >= right or top >= bottom or (right - left) * (bottom - top) == 0:
+        raise ValueError("object box must have positive width and height")
+    return box
+
+
+Box = Annotated[tuple[Unit, Unit, Unit, Unit], AfterValidator(_positive_box)]
 
 
 class ObjectFeature(Spec, frozen=True):
@@ -39,9 +48,6 @@ class ObjectObservation(Spec, frozen=True):
         else:
             if self.bbox is None or self.reference_image is None:
                 raise ValueError("visible objects need a box and reference image")
-            left, top, right, bottom = self.bbox
-            if left >= right or top >= bottom:
-                raise ValueError("object box must have positive width and height")
         return self
 
     @property
@@ -56,6 +62,17 @@ class ObjectAnchor:
     reason: str
 
 
+def latest_visible(
+    history: list[ObjectObservation], object_id: str, target: tuple[int, int],
+) -> ObjectObservation | None:
+    return max(
+        (item for item in history if item.object_id == object_id
+         and item.time < target and item.visibility > 0),
+        key=lambda item: item.time,
+        default=None,
+    )
+
+
 def select_anchor(
     history: list[ObjectObservation],
     object_id: str,
@@ -66,20 +83,24 @@ def select_anchor(
     model_version: str,
 ) -> ObjectAnchor | None:
     """Use the latest visible observation strictly before the target, never a future frame."""
-    source = max(
-        (item for item in history if item.object_id == object_id
-         and item.time < (shot_index, frame_index) and item.visibility > 0),
-        key=lambda item: item.time,
-        default=None,
-    )
+    source = latest_visible(history, object_id, (shot_index, frame_index))
     if source is None:
         return None
 
+    return resolve_anchor(source, view=view, model_version=model_version)
+
+
+def resolve_anchor(
+    source: ObjectObservation, *, view: str, model_version: str | None,
+) -> ObjectAnchor | None:
+    """Resolve a visible source against the target's available descriptor."""
     assert source.reference_image is not None
     image = Path(source.reference_image)
     if not image.is_file():
         image = None
-    if source.view != view:
+    if model_version is None:
+        reason = "missing_feature"
+    elif source.view != view:
         reason = "view_mismatch"
     elif source.feature is None:
         reason = "no_feature"

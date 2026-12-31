@@ -1,8 +1,12 @@
 """Offline object anchors for occlusion and scene returns."""
 
+import hashlib
+import json
+
 import pytest
 from PIL import Image
 
+from realizer.film_lsp_objects import evaluate_objects, main
 from realizer.film_project import Shot
 from realizer.memory import FilmMemory, ObjectFeature, ObjectObservation, SceneMemory
 
@@ -106,3 +110,96 @@ def test_legacy_and_invalid_history(image):
 def test_invalid_observation(image, invalid):
     with pytest.raises(ValueError):
         cup(image, **invalid)
+
+
+@pytest.fixture
+def continuity(memory, image, tmp_path):
+    hidden = cup(image, frame_index=4, visibility=0, bbox=None, feature=None, reference_image=None)
+    memory.scenes.record_objects("gate", 1, [cup(image), hidden])
+    path = tmp_path / "memory.json"
+    memory.save(path)
+    detection = dict(bbox=[0, 0, 0.5, 1], view="front",
+                     feature=dict(model_version="test-v1", values=[-3, 1]))
+    case = dict(scene_id="gate", object_id="cup", shot_index=1, frame_index=6,
+                event="occlusion", expected_bbox=[0, 0, 1, 1], detections=[detection])
+    return path, tmp_path / "cases.json", case
+
+
+def write_cases(path, *cases):
+    path.write_text(json.dumps(dict(model_version="FastH3-test", seed=47, cases=cases)))
+
+
+def test_continuity_cli(continuity, capsys):
+    path, annotations, case = continuity
+    back = dict(case, event="return", shot_index=3, frame_index=0,
+                expected_bbox=[0, 0, 0.5, 1],
+                detections=[dict(case["detections"][0],
+                                 feature=dict(model_version="test-v1", values=[1, 3]))])
+    write_cases(annotations, case, back, dict(case, frame_index=7, detections=[]),
+                dict(case, frame_index=8, detections=case["detections"] * 2))
+    before = path.read_bytes()
+    main([str(path), str(annotations)])
+    report = json.loads(capsys.readouterr().out)
+    assert path.read_bytes() == before
+    assert report["seed"] == 47
+    assert report["memory_sha256"] == hashlib.sha256(before).hexdigest()
+    assert report["annotations_sha256"] == hashlib.sha256(annotations.read_bytes()).hexdigest()
+    assert report["summary"]["occlusion"] == {
+        "frames": 3, "missing": 1, "duplicate": 1,
+        "iou": {"scored": 1, "mean": 0.5}, "cosine": {"scored": 1, "mean": pytest.approx(0)},
+    }
+    cut = report["summary"]["return"]
+    assert cut["frames"] == 1
+    assert cut["iou"]["mean"] == 1
+    assert cut["cosine"]["mean"] == pytest.approx(1)
+    assert [r["reason"] for r in report["frames"]] == [
+        "feature", "feature", "missing", "duplicate",
+    ]
+    assert all(r["source"] == [1, 2] for r in report["frames"])
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"feature": None}, "missing_feature"),
+    ({"view": "side"}, "view_mismatch"),
+    ({"feature": dict(model_version="v2", values=[1, 3])}, "model_mismatch"),
+    ({"feature": dict(model_version="test-v1", values=[1])}, "dimension_mismatch"),
+    ({"feature": dict(model_version="test-v1", values=[0, 0])}, "zero_vector"),
+])
+def test_unscored_appearance_preserves_position(continuity, change, reason, image):
+    path, annotations, case = continuity
+    case["detections"][0].update(change)
+    write_cases(annotations, case)
+    report = evaluate_objects(path, annotations)
+    row = report["frames"][0]
+    assert row["reason"] == reason and row["reference_image"] == str(image)
+    assert row["iou"] == 0.5 and row["cosine"] is None
+    assert report["summary"]["occlusion"]["cosine"] == {"scored": 0, "mean": None}
+    assert report["summary"]["return"]["frames"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"event": "return", "shot_index": 2}, {"frame_index": 4}, {"frame_index": 2},
+    {"expected_bbox": [0, 0, 0, 1]}, {"object_id": "unknown"}, {"shot_index": 3},
+])
+def test_invalid_continuity(continuity, change):
+    path, annotations, case = continuity
+    write_cases(annotations, dict(case, **change))
+    with pytest.raises(ValueError):
+        evaluate_objects(path, annotations)
+
+
+def test_duplicate_continuity_frame(continuity):
+    path, annotations, case = continuity
+    write_cases(annotations, case, case)
+    with pytest.raises(ValueError, match="duplicate object frame"):
+        evaluate_objects(path, annotations)
+
+
+def test_missing_fallback_image(continuity, image):
+    path, annotations, case = continuity
+    image.unlink()
+    case["detections"][0]["feature"] = None
+    write_cases(annotations, case)
+    row = evaluate_objects(path, annotations)["frames"][0]
+    assert row["reason"] == "fallback_unavailable"
+    assert "reference_image" not in row and row["cosine"] is None
