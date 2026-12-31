@@ -456,3 +456,32 @@ for shot, frame in [(1, 6), (3, 0)]:
 - 仅查找同场景、同对象、严格早于目标帧的最近可见记录。视角和模型版本标签须完全一致。调用方提供小型外观向量，版本标签应包含权重、预处理和特征层版本。接口不验证提取过程，不存放或传递生成 latent。
 - 视角不符、缺少特征或版本不符时，返回的 source.feature 为空，reason 分别为 view_mismatch、no_feature 或 model_mismatch。回退图不存在或没有历史时返回 None。路径只检查文件是否存在，建议使用绝对路径并保留原文件。
 - 运行 `python -m pytest -q tests/test_lsp_object_memory.py` 复现检索测试。合成输入不涉及采样种子。真实样片仍需分别评测遮挡后和切回后的数量、外观与位置。
+
+### 分开评测同镜遮挡与切回场景
+
+每个种子、每个候选各运行一次。输入为 FilmMemory 快照和逐帧标注，不修改记忆或采样配置。接着上面的 Python 示例生成一组测试文件。
+
+```python
+import json
+
+scenes.record_approved_shot(2, Shot(scene="window", prompt="车窗"))
+memory.save(Path("memory.json"))
+cup = dict(bbox=[0.2, 0.3, 0.5, 0.7], view="front",
+           feature=dict(model_version="test-v1", values=[1, 3]))
+case = dict(scene_id="gate", object_id="cup", shot_index=1, frame_index=6,
+            event="occlusion", expected_bbox=[0.2, 0.3, 0.5, 0.7], detections=[cup])
+cases = [case, dict(case, event="return", shot_index=3, frame_index=0, detections=[])]
+Path("cases.json").write_text(json.dumps(dict(
+    model_version="synthetic-v1", seed=47, cases=cases,
+)), encoding="utf8")
+```
+
+```bash
+python -m realizer.film_lsp_objects memory.json cases.json > continuity.json
+python -m pytest -q tests/test_lsp_object_memory.py
+```
+
+- 顶层 model_version 和 seed 记录生成模型版本与种子，合成示例仅演示字段。报告包含两份输入的 SHA-256。真实评测请同时归档相应的原速样片、参考图与特征提取配置。工具不从视频自动检测对象，也不核验标注与样片是否对应。
+- 每帧预期同一对象恰好出现一次。提前标注目标帧的 expected_bbox，使用与记忆相同的归一化坐标。detections 列出该对象在候选中的所有可见实例。空列表计为漏检，多项计为重复，两者均保留帧号和数量，排除在位置与外观均值之外。
+- occlusion 要求同镜最近一次可见观测与目标帧之间有完全遮挡记录。return 要求最近一次可见观测与目标镜头之间有其他场景的已批准镜头。两组独立报告。示例中遮挡组的框 IoU 与外观余弦相似度均约为 1，切回组漏检 1 帧。
+- 单实例的位置按目标框 IoU 计分。仅在视角、特征版本、维度一致且向量非零时，才与最近可见记录比较余弦相似度。缺失得分用 null 表示，各均值附有效帧数 scored。请结合逐帧 reason 和可用参考图人工复核，不通过均值自动采纳。
