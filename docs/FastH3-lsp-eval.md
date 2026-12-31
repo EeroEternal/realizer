@@ -221,3 +221,25 @@ python -m pytest -q tests/test_lsp_baseline.py -k screening
 三路输入各需一个从零开始的恒定帧率视频流。导出时用 ffprobe 核对逐帧时间戳（允许一个时间基单位的舍入误差）、帧率和帧数。输出使用 FFV1，直接复制原片的全部音轨，保留超过画面末尾的音频，原片无声时输出也无声。候选音轨不参与合成，需单独复核对白。无损四格视频可能较大，请预留磁盘空间。
 
 全部种子成功后，目录内的 comparison.json 与标准输出一致，保留完整比较结果及超限和缺测项。screening 按种子记录文件名、SHA-256 和音轨数量。工具拒绝覆盖已有目录，不筛掉失败候选，不上传素材。测试使用三组人工构造的短片，仅验证导出流程，真实车窗镜头的修复效果仍待验证。
+
+## 随机双画面盲评与计票
+
+需要独立判断画面修复效果时，给同一次登记的 compare 传入 --blind-dir，指定一个新目录。该选项与 --review-dir 互斥。二者都省略时不生成审片素材。
+
+```bash
+python -m realizer.film_lsp_baseline compare window/plan.json window/baseline.json \
+  window/limits.json --registration-sha256 "$REGISTERED_SHA256" \
+  --blind-dir window/blind > window/private-comparison.json
+```
+
+每个种子生成原片、整镜重拍、局部修复的全部三种配对，包含漂移超限和缺测样本。三个种子共九段。每次导出随机打乱播放顺序和每对的左右位置。两幅画面均为原分辨率、原帧率，左 A 右 B，无掩膜。为避免音轨或原文件标题透露来源，盲评片从解码像素重新编码为无声 FFV1。原文件保持不变。另行用有声素材复核对白和口型。
+
+- 评审只看 window/blind/review/ 的内容。组织者保管上级目录中的 comparison.json 和命令标准输出，二者包含种子、来源顺序、输入及成片摘要和漂移结果。复核同一次评审时使用归档的原目录，重新导出会改变顺序。
+- 事先约定同一评审目标，例如车窗士兵脸颊斑点是否改善，同时观察接缝、身份和背景。按编号原速观看。复制 review/ballot.json 为独立答卷，填写 reviewer 编号和每一项的 choice 与 reason。choice 只能填 A、B、tie（相当）或 unusable（无法判定），每项都写可见证据或不可用原因。保留文件名和摘要。按下例逐份计票。
+
+```bash
+python -m realizer.film_lsp_baseline tally window/blind window/human-01.json > window/results-01.json
+python -m pytest -q tests/test_lsp_baseline.py -k blind
+```
+
+计票核对私有清单、审片文件和答卷中的 SHA-256，拒绝漏票、重复票或不完整配对。counts 中 local_vs_reference 和 local_vs_retake 从局部修复角度统计，retake_vs_reference 从整镜重拍角度统计。win、tie、loss、unusable 分别为胜、平、负、不可用次数。results 保留种子、左右顺序、原票和理由。结果仅代表单份人工画面评审，不自动选片，不外发素材。测试沿用三个种子的合成短片，不代表真实镜头改善。
