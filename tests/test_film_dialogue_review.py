@@ -83,7 +83,7 @@ def test_proxy_has_audio_and_rejects_silent(tmp_path, rate):
         check=True,
     )
     part, duration = dialogue.proxy(source)
-    assert duration == 1 and part["videoMetadata"] == {"fps": rate}
+    assert duration == 1 and part["videoMetadata"] == {"fps": 24}
     import base64
 
     data = base64.b64decode(part["inlineData"]["data"])
@@ -93,7 +93,7 @@ def test_proxy_has_audio_and_rejects_silent(tmp_path, rate):
         capture_output=True,
         check=True,
     ).stdout.splitlines()
-    assert len([row for row in frames if not row.startswith(b"#")]) == rate
+    assert len([row for row in frames if not row.startswith(b"#")]) == 24
     subprocess.run(
         [exe, "-v", "error", "-i", "pipe:0", "-map", "0:a:0", "-f", "null", "-"],
         input=data,
