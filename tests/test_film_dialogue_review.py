@@ -23,7 +23,9 @@ def test_order(monkeypatch, tmp_path, votes, expected):
     files = [tmp_path / f"{i}.mp4" for i in range(2)]
     for f in files:
         f.touch()
-    monkeypatch.setattr(dialogue, "proxy", lambda p: ({"text": p.stem}, 2))
+    monkeypatch.setattr(
+        dialogue, "proxy", lambda p: ({"text": p.stem, "videoMetadata": {"fps": 24}}, 2)
+    )
     calls = []
 
     def send(request):
@@ -51,7 +53,8 @@ def test_order(monkeypatch, tmp_path, votes, expected):
     assert calls == [["A", "0", "B", "1"], ["A", "1", "B", "0"]]
 
 
-def test_proxy_has_audio_and_rejects_silent(tmp_path):
+@pytest.mark.parametrize("rate", [24, 25])
+def test_proxy_has_audio_and_rejects_silent(tmp_path, rate):
     pytest.importorskip("cv2")
     source = tmp_path / "input.mp4"
     silent = tmp_path / "silent.mp4"
@@ -64,13 +67,13 @@ def test_proxy_has_audio_and_rejects_silent(tmp_path):
             "-f",
             "lavfi",
             "-i",
-            "color=size=128x128:rate=24",
+            f"testsrc2=size=128x128:rate={rate}",
             "-f",
             "lavfi",
             "-i",
             "sine",
             "-t",
-            "0.5",
+            "1.0",
             "-c:v",
             "libx264",
             "-c:a",
@@ -80,10 +83,17 @@ def test_proxy_has_audio_and_rejects_silent(tmp_path):
         check=True,
     )
     part, duration = dialogue.proxy(source)
-    assert duration == 0.5 and part["videoMetadata"] == {"fps": 24}
+    assert duration == 1 and part["videoMetadata"] == {"fps": rate}
     import base64
 
     data = base64.b64decode(part["inlineData"]["data"])
+    frames = subprocess.run(
+        [exe, "-v", "error", "-i", "pipe:0", "-map", "0:v:0", "-f", "framemd5", "-"],
+        input=data,
+        capture_output=True,
+        check=True,
+    ).stdout.splitlines()
+    assert len([row for row in frames if not row.startswith(b"#")]) == rate
     subprocess.run(
         [exe, "-v", "error", "-i", "pipe:0", "-map", "0:a:0", "-f", "null", "-"],
         input=data,
@@ -105,7 +115,9 @@ def test_review_requires_complete_votes_and_same_line(
     a, b = tmp_path / "first.mp4", tmp_path / "second.mp4"
     a.touch()
     b.touch()
-    monkeypatch.setattr(dialogue, "proxy", lambda p: ({"text": p.stem}, 2))
+    monkeypatch.setattr(
+        dialogue, "proxy", lambda p: ({"text": p.stem, "videoMetadata": {"fps": 24}}, 2)
+    )
 
     def send(request):
         parts = json.loads(request.content)["contents"][0]["parts"]

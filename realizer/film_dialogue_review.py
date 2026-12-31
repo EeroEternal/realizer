@@ -32,6 +32,8 @@ def proxy(path):
             raise ValueError("Expected a local dialogue shot up to 10 seconds")
     finally:
         cap.release()
+    # Preserve 25 fps dialogue takes without dropping articulation frames.
+    rate = 25 if abs(fps - 25) < 1e-6 else 24
     proc = subprocess.run(
         [
             ffmpeg_path(),
@@ -51,7 +53,7 @@ def proxy(path):
             "-t",
             str(frames / fps),
             "-vf",
-            "fps=24,scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            f"fps={rate},scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v",
             "libx264",
             "-threads",
@@ -81,7 +83,7 @@ def proxy(path):
             "mimeType": "video/mp4",
             "data": base64.b64encode(proc.stdout).decode(),
         },
-        "videoMetadata": {"fps": 24},
+        "videoMetadata": {"fps": rate},
     }, frames / fps
 
 
@@ -93,7 +95,8 @@ def compare(baseline, candidate, *, model=None, transport=None):
         raise ValueError("Supply two distinct local files")
     a, ta = proxy(baseline)
     b, tb = proxy(candidate)
-    if abs(ta - tb) > 1 / 24 + 1e-6:
+    rate = max(a["videoMetadata"]["fps"], b["videoMetadata"]["fps"])
+    if abs(ta - tb) > 1 / rate + 1e-6:
         raise ValueError("Dialogue durations differ by more than one frame")
     if a == b:
         raise ValueError("Identical previews")
