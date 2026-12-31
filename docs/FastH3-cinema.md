@@ -449,6 +449,32 @@ python -m realizer.film_mouth_eval performance.mkv base.mkv end.mkv track.mkv --
 
 默认嘴宽下限为 32 像素。上述两个种子在前 79 帧中分别只有 1、2 帧可共同测量，无法据此判断嘴部改善。建议收紧构图重新生成。可用 `--min-width` 对小脸做探索性检查，不能和默认口径混用。该指标不读取音频，不能证明音画同步。
 
+#### FL2VA 离线对白引导
+
+测试同一句台词时，将已有对白编码到 H3 的音频输入行。仅适用于独占的本地 PyTorch FL2VA 模型，每次上下文只生成一条视频。不要在共享请求模型上注册此钩子。未启用的管线保持原样。
+
+```python
+import torch
+from engine.h3_dialogue import encode_dialogue, guide_dialogue
+
+# 已加载模型和音频 VAE。pcm 为同步到视频起点的 32 kHz 浮点张量，形状为 [1 或 2, 样本数]。
+rows = encode_dialogue(pipe.audio_vae, pcm, frames=124)
+with torch.no_grad(), guide_dialogue(pipe.transformer, rows, mode="clean"):
+    output = pipe(
+        image=first_frame, prompt=prompt, width=384, height=224,
+        num_frames=124, num_inference_steps=25,
+        generator=torch.Generator(device="cpu").manual_seed(3201),
+        output_type="np",
+    )
+```
+
+时间轴为 24 fps，帧数须满足 17n+5 且在 120 至 360 之间。音频 VAE 每秒输出 40 行单声道特征，使用后验均值与模型的均值、标准差归一化。单声道复制到左右两路，短音轨末尾补静音。引导信号取整到音频网格，混音仍使用原始对白。不要同时传入其他参考音频。
+
+- `clean` 在每次前向时提供完整对白特征，并仅将音频行的时间设为 1。视频行和文本行保留原始时间。
+- `flow` 保存首次调用的音频噪声，按每一行当前的音频时间从噪声线性插值到对白特征。
+
+钩子只修改送给 DiT 的输入。输出音轨仍由原调度器更新，交付时要另行混入原对白。此实验未接入线上网关。用同一首帧、台词、种子和分辨率生成关闭、clean、flow 三版后，用上面的 `film_mouth_eval` 和 `film_face_eval` 对照嘴部动作和身份变化。
+
 ### FL2VA 实验性输出精修
 
 在各卡汇合后的输出投影处，为目标视频的速度预测加一个低秩残差。首尾参考帧和音频保持原样。每个服务可加载一个精修头，按请求启用。
