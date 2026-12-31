@@ -9,6 +9,7 @@ from engine.h3_geometry_guide import (
     configure_guide,
     geometry_weights,
     load_guide,
+    transport_indices,
 )
 
 
@@ -164,3 +165,93 @@ def test_plate_control_only_affects_visible_movie_patches(tmp_path):
             LatentGuide(torch.zeros(37, 96), weights, plate_coverage=invalid)
     with pytest.raises(ValueError, match="no movie"):
         LatentGuide(torch.zeros(37, 96), weights, plate_strength=0.5)
+
+
+def test_transport_visibility_collisions_and_reappearance():
+    pairs = [
+        [0, 0, 1, 1, 8],
+        [1, 0, 1, 1, 2],
+        [0, 1, 1, 1, 2],
+    ]
+    tracks = [pairs, [], pairs[::-1]]
+    shape = (4, 2, 2)
+    mapping = transport_indices(tracks, shape).view(4, 16)
+    assert torch.equal(mapping[0], torch.arange(16))
+    assert mapping[1].tolist() == [-1] * 15 + [5]
+    assert (mapping[2] == -1).all()
+    assert torch.equal(mapping[3], mapping[1])
+    assert not geometry_weights(tracks, shape).view(4, 4)[2].any()
+    for bad in ([], [[[0, 0, 1.1, 0, 1]]], [[[0, 0, 0, 0, -1]]]):
+        with pytest.raises(ValueError):
+            transport_indices(bad, (2, 1, 1))
+
+
+def test_transport_artifact_and_request_isolation(tmp_path):
+    path = tmp_path / "transport.safetensors"
+    guide = torch.arange(74 * 96).float().reshape(74, 96)
+    # Bottom-left cell in the right patch moves to top-right in the left.
+    tracks = [[[0.625, 0.75, 0.375, 0.25, 2]]] + [[]] * 35
+    mapping = transport_indices(tracks, (37, 1, 2))
+    save_file(
+        {"weights": torch.ones(74, 1), "guide": guide, "transport": mapping},
+        str(path),
+        metadata={
+            "format_version": "realizer-geometry-1",
+            "frames": "124",
+            "height": "32",
+            "width": "64",
+        },
+    )
+    artifact = load_guide(path)
+
+    def configure(**request):
+        return configure_guide(
+            artifact, dict(strength=1, **request), frames=120, height=32, width=64
+        )
+
+    noise = torch.full_like(guide, -4)
+    noise[:2] = 100
+    predicted = torch.full_like(guide, -10)
+    baseline = configure().apply(predicted, noise, 0.5)
+    for mix in (0.25, 1):
+        result = configure(transport_mix=mix).apply(predicted, noise, 0.5)
+        expected = predicted.clone()
+        expected[:2] = baseline[:2]
+        clean = guide[2, 1::4].lerp(guide[1, 2::4], mix)
+        expected[2, 1::4] = (clean - 4) / 2
+        torch.testing.assert_close(result, expected)
+        assert configure(transport_mix=mix).apply(predicted, noise, 0.8) is predicted
+    assert torch.equal(
+        configure(transport_mix=0).apply(predicted, noise, 0.5), baseline
+    )
+    assert torch.equal(artifact[1].guide, guide)
+    for bad in (True, -1, 1.1, float("nan")):
+        with pytest.raises(ValueError):
+            configure(transport_mix=bad)
+    with pytest.raises(ValueError, match="transport"):
+        configure(transport_mix=1, structure_mix=0.1)
+
+
+def test_transport_rejects_missing_or_corrupt_map():
+    guide = torch.zeros(2, 96)
+    weights = torch.ones(2, 1)
+    mapping = torch.arange(4).repeat(2, 1)
+    for bad in (None, mapping.float(), mapping[:1], mapping.flip(1)):
+        with pytest.raises(ValueError, match="transport"):
+            LatentGuide(
+                guide, weights, patch_grid=(1, 1), transport=bad, transport_mix=1
+            )
+    for index in (-2, 4):
+        mapping[1, 0] = index
+        with pytest.raises(ValueError, match="transport"):
+            LatentGuide(guide, weights, patch_grid=(1, 1), transport=mapping)
+    with pytest.raises(ValueError, match="transport"):
+        LatentGuide(
+            guide,
+            weights,
+            patch_grid=(1, 1),
+            transport=torch.arange(4).repeat(2, 1),
+            transport_mix=1,
+            plate_coverage=weights,
+            plate_strength=0.1,
+        )

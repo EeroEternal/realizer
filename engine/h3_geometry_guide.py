@@ -5,6 +5,50 @@ from contextlib import contextmanager
 import torch
 
 
+def _projection(row):
+    if isinstance(row, list) and not row:
+        return torch.empty(0, 5)
+    points = torch.as_tensor(row, dtype=torch.float32)
+    if (
+        points.ndim != 2
+        or points.shape[1] != 5
+        or not len(points)
+        or not points.isfinite().all()
+        or (points[:, 4] <= 0).any()
+        or (points[:, :4] < 0).any()
+        or (points[:, :4] > 1).any()
+    ):
+        raise ValueError("invalid Blender projection")
+    return points
+
+
+def transport_indices(tracks, shape):
+    """Map each destination latent cell to a visible first-frame cell, or -1."""
+    frames, height, width = shape
+    if len(tracks) != frames - 1 or frames < 2 or min(height, width) < 1:
+        raise ValueError("expected one visibility set per noninitial latent frame")
+
+    def cell(x, y):
+        # H3 stores four spatial samples per patch, in row-major order.
+        i = (x * (2 * width)).long().clamp_max(2 * width - 1)
+        j = (y * (2 * height)).long().clamp_max(2 * height - 1)
+        return ((j // 2) * width + i // 2) * 4 + (j % 2) * 2 + i % 2
+
+    size = height * width * 4
+    mapping = torch.full((frames, size), -1, dtype=torch.long)
+    mapping[0] = torch.arange(size)
+    for target, row in zip(mapping[1:], tracks, strict=True):
+        x, y, u, v, depth = _projection(row).T
+        src, dst = cell(x, y), cell(u, v)
+        # Blender already checked destination visibility. For collisions prefer
+        # the nearest source surface, then the lowest source index on ties.
+        nearest = torch.full((size,), torch.inf)
+        nearest.scatter_reduce_(0, dst, depth, "amin")
+        keep = depth == nearest[dst]
+        target.scatter_reduce_(0, dst[keep], src[keep], "amin", include_self=False)
+    return mapping.reshape(-1, 4)
+
+
 def geometry_weights(tracks, shape):
     """Splat visible points onto the destination grid, favoring near, moving surfaces."""
     frames, height, width = shape
@@ -12,17 +56,10 @@ def geometry_weights(tracks, shape):
         raise ValueError("expected one visibility set per noninitial latent frame")
     weights = [torch.ones(height * width)]
     for row in tracks:
-        points = torch.as_tensor(row, dtype=torch.float32)
-        if (
-            points.ndim != 2
-            or points.shape[1] != 5
-            or not len(points)
-            or not points.isfinite().all()
-            or (points[:, 4] <= 0).any()
-            or (points[:, :4] < 0).any()
-            or (points[:, :4] > 1).any()
-        ):
-            raise ValueError("invalid Blender projection")
+        points = _projection(row)
+        if not len(points):
+            weights.append(torch.zeros(height * width))
+            continue
         x, y, u, v, depth = points.T
         # Screen displacement in units of a latent patch, independent of FPS.
         distance = torch.hypot((u - x) * width, (v - y) * height)
@@ -92,6 +129,8 @@ class LatentGuide:
         patch_grid=None,
         plate_coverage=None,
         plate_strength=0.0,
+        transport=None,
+        transport_mix=0.0,
     ):
         if (
             guide.ndim != 2
@@ -134,6 +173,40 @@ class LatentGuide:
             # Only fill visible plate regions. Never attenuate a boundary
             # patch already supported by the static geometry.
             weights = torch.maximum(weights, plate_strength * plate_coverage)
+        self.transport = transport
+        if transport is not None:
+            if (
+                not isinstance(patch_grid, tuple)
+                or len(patch_grid) != 2
+                or any(type(n) is not int or n < 1 for n in patch_grid)
+                or guide.shape[1] != 96
+                or transport.dtype != torch.long
+                or transport.shape != (len(guide), 4)
+            ):
+                raise ValueError("invalid transport layout")
+            patches = patch_grid[0] * patch_grid[1]
+            if (
+                len(guide) % patches
+                or (transport < -1).any()
+                or (transport >= patches * 4).any()
+                or not torch.equal(
+                    transport[:patches].flatten(), torch.arange(patches * 4)
+                )
+            ):
+                raise ValueError("invalid transport indices")
+        if not 0 <= transport_mix <= 1:
+            raise ValueError("invalid transport mix")
+        if transport_mix:
+            if transport is None or structure_mix or plate_strength:
+                raise ValueError(
+                    "transport needs a map and excludes structure and plate mixing"
+                )
+            # Sample clean VAE features only. apply() adds each destination's
+            # own noise, never the source noise or a previous frame's result.
+            first = guide[:patches].reshape(-1, 24, 4).transpose(1, 2).reshape(-1, 24)
+            moved = first[transport.clamp_min(0)].transpose(1, 2).reshape_as(guide)
+            self.guide = guide.float().lerp(moved.float(), transport_mix)
+            weights = weights * (transport >= 0).repeat(1, 24)
         self.weights = weights
         self.strength = strength
         self.release = release
@@ -210,11 +283,14 @@ def load_guide(path):
             != (((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32), 96)
         ):
             raise ValueError("invalid H3 geometry grid")
-        coverage = (
-            f.get_tensor("plate_coverage") if "plate_coverage" in set(f.keys()) else None
-        )
+        keys = set(f.keys())
+        coverage = f.get_tensor("plate_coverage") if "plate_coverage" in keys else None
         return size, LatentGuide(
-            guide, f.get_tensor("weights"), plate_coverage=coverage
+            guide,
+            f.get_tensor("weights"),
+            plate_coverage=coverage,
+            patch_grid=(height // 32, width // 32),
+            transport=f.get_tensor("transport") if "transport" in keys else None,
         )
 
 
@@ -232,9 +308,10 @@ def configure_guide(artifact, request, *, frames, height, width):
         "release",
         "structure_mix",
         "plate_strength",
+        "transport_mix",
     }:
         raise ValueError(
-            "expected geometry strength, release, structure_mix or plate_strength"
+            "expected geometry strength, release, structure_mix, plate_strength or transport_mix"
         )
     if any(type(v) not in (float, int) for v in request.values()):
         raise ValueError("expected numeric geometry settings")
@@ -242,6 +319,7 @@ def configure_guide(artifact, request, *, frames, height, width):
         base.guide,
         base.weights,
         plate_coverage=base.plate_coverage,
+        transport=base.transport,
         patch_grid=(height // 32, width // 32),
         **request,
     )
@@ -266,6 +344,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--root", default="/models/MiniMax-H3")
     parser.add_argument("--row", type=int, default=-1)
+    parser.add_argument(
+        "--with-transport",
+        action="store_true",
+        help="include the visible first-frame feature map",
+    )
     args = parser.parse_args()
     if args.output.exists():
         parser.error("choose a new output")
@@ -285,10 +368,10 @@ def main():
             or w % 32
         ):
             parser.error("expected H3-sized Blender video with 17*n+5 frames")
-        weights = geometry_weights(
-            row["trajectory_tracks"], ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
-        )
-        tensors = {"weights": weights}
+        shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
+        tensors = {"weights": geometry_weights(row["trajectory_tracks"], shape)}
+        if args.with_transport:
+            tensors["transport"] = transport_indices(row["trajectory_tracks"], shape)
         if "plate_coverage" in row:
             coverage = torch.tensor(row["plate_coverage"], dtype=torch.float32)
             if coverage.shape != ((frames - 5) // 17 * 5 + 2, h // 32, w // 32):
@@ -316,7 +399,7 @@ def main():
     pixels = torch.stack(images).permute(3, 0, 1, 2)[None].to(vae.device)
     z = encode_vae_condition(vae, pixels, pipe.pixel_mean, pipe.pixel_std)
     guide = patchify_video_latents(z, pipe.patch_size).float().contiguous().cpu()
-    LatentGuide(guide, **tensors)
+    LatentGuide(guide, patch_grid=shape[1:], **tensors)
     save_file(
         {"guide": guide, **tensors},
         str(args.output),

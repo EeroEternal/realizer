@@ -485,3 +485,33 @@ python -m pytest -q tests/test_lsp_object_memory.py
 - 每帧预期同一对象恰好出现一次。提前标注目标帧的 expected_bbox，使用与记忆相同的归一化坐标。detections 列出该对象在候选中的所有可见实例。空列表计为漏检，多项计为重复，两者均保留帧号和数量，排除在位置与外观均值之外。
 - occlusion 要求同镜最近一次可见观测与目标帧之间有完全遮挡记录。return 要求最近一次可见观测与目标镜头之间有其他场景的已批准镜头。两组独立报告。示例中遮挡组的框 IoU 与外观余弦相似度均约为 1，切回组漏检 1 帧。
 - 单实例的位置按目标框 IoU 计分。仅在视角、特征版本、维度一致且向量非零时，才与最近可见记录比较余弦相似度。缺失得分用 null 表示，各均值附有效帧数 scored。请结合逐帧 reason 和可用参考图人工复核，不通过均值自动采纳。
+
+## P1 · 按 Blender 可见轨迹搬运首帧建筑特征
+
+这个实验取同一段 Blender 预演经 H3 VAE 编码后的首个时间格作为参考。沿用 film_camera_data 的相机投影和双端可见性检查，读取 trajectory_tracks 中的首帧坐标、目标坐标和首帧相机距离。使用静态布景，排除移动物体和电影贴图。搬运发生在视频引导中，不训练模型，也不读取其他模型的 latent。
+
+在有 bpy 的环境渲染，再在装有 Diffusers 0.43.0 和匹配 H3 权重的 GPU 环境编码。使用新输出目录。
+
+```bash
+python -m realizer.film_camera_data transport124 --guide-seed 1 --clean-guide
+python engine/h3_geometry_guide.py transport124/manifest.json transport124/guide.safetensors --with-transport --root /models/MiniMax-H3
+```
+
+将 FL2VA 服务的 H3_GEOMETRY_GUIDE 指向生成的文件。按 [几何引导说明](FastH3-cinema.md) 使用同一行预演的首尾帧、提示词、320 × 192、24 fps 和 5 秒时长。固定模型、调度器和精度，每个种子（1947、1948、1949）分别使用下列三组 extra_params，保留原速样片和请求记录。
+
+| 组别 | extra_params |
+| --- | --- |
+| 无引导 | `{"duration":5}` |
+| 原有几何引导 | `{"duration":5,"geometry_guide":{"strength":0.55,"release":0.58}}` |
+| 首帧特征搬运 | `{"duration":5,"geometry_guide":{"strength":0.55,"release":0.58,"transport_mix":1}}` |
+
+transport_mix 默认为 0，保持原有几何引导。正值要求文件含有搬运索引，且不能与非零 structure_mix、plate_strength 或检查点预览组合。每个 2 × 2 区块的四个位置分别映射，每个位置搬运全部 24 个通道。同一目标位置收到多个可见点时取首帧距离最近者，等距取最小源索引。此距离只用于消解离散化冲突。目标帧的遮挡判断由 Blender 完成。
+
+开启后，仅在有直接对应的位置按 transport_mix（上限 1）将目标预演特征混向首帧特征，再使用目标位置自己的噪声和原有几何权重、释放曲线。新露出或采样稀疏导致的空格不注入任何引导。因此从 0 切换到正值也会改变覆盖范围。首个时间格仍使用原锚点。
+
+```bash
+python -m realizer.film_camera_eval --projection-manifest transport124/manifest.json --temporal unguided.mp4 geometry.mp4 transport.mp4
+python -m pytest -q tests/test_h3_geometry_guide.py tests/test_camera_eval.py
+```
+
+逐种子记录重投影误差、跟踪覆盖率和原速人工复核的直线弯曲、遮挡边缘重影与纹理重复。跟踪不足的镜头保留为无法判定。CPU 联测使用 Blender 平墙横移、640 × 384 对应的 40 × 24 潜变量网格和 Diffusers 0.43.0 打包的合成特征。840 个可见位置向左移动 5 格，右侧 120 个新露出位置保留预测值。尚未验证真实 FastH3 样片的画质收益。
