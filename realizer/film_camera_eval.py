@@ -191,10 +191,20 @@ def compare_track(reference, candidate):
 
 def projection_error(video, tracks, *, temporal=False):
     """Measure Blender reprojection error on clips conditioned on the same first frame."""
+    rows = [row for row, _ in projection_samples(video, tracks, temporal=temporal)]
+    medians = [r["median_px"] for r in rows]
+    return {
+        "samples": rows,
+        "mean_median_px": None if None in medians else float(np.mean(medians)),
+    }
+
+
+def projection_samples(video, tracks, *, temporal=False, frames=None, size=None):
+    """Yield diagnostics and pixel errors indexed by Blender point, NaN for lost tracks."""
     cap = cv2.VideoCapture(str(video))
     samples = []
     try:
-        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        count = frames if frames is not None else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if not tracks or count <= len(tracks):
             raise ValueError("need a video longer than the projection sample count")
         times = np.rint(np.linspace(0, count - 1, len(tracks) + 1)).astype(int)
@@ -202,6 +212,8 @@ def projection_error(video, tracks, *, temporal=False):
             ok, frame = cap.read()
             if not ok:
                 raise ValueError("incomplete projection video")
+            if size is not None and frame.shape[1::-1] != size:
+                raise ValueError("unexpected projection video dimensions")
             if i in times:
                 samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
     finally:
@@ -211,9 +223,15 @@ def projection_error(video, tracks, *, temporal=False):
     if width * 3 != height * 5:
         raise ValueError("projection tracks require a matching 5:3 render")
     scale = np.float32([width, height])
-    rows = []
     shift = None
     for image, pairs, idx in zip(samples[1:], tracks, times[1:], strict=True):
+        if isinstance(pairs, list) and not pairs:
+            shift = None
+            yield {
+                "frame": int(idx), "motion_ratio": None, "matched": 0,
+                "visible": 0, "median_px": None,
+            }, np.empty(0)
+            continue
         points = np.asarray(pairs, np.float32)
         if (
             points.ndim != 2
@@ -257,22 +275,17 @@ def projection_error(video, tracks, *, temporal=False):
         ratios = (actual[moving] * target[moving]).sum(axis=1) / np.square(
             target[moving]
         ).sum(axis=1)
-        rows.append(
-            {
-                "frame": int(idx),
-                "motion_ratio": float(np.median(ratios))
-                if supported and len(ratios) >= 12
-                else None,
-                "matched": good,
-                "visible": len(points),
-                "median_px": float(np.median(error)) if supported else None,
-            }
-        )
-    medians = [r["median_px"] for r in rows]
-    return {
-        "samples": rows,
-        "mean_median_px": None if None in medians else float(np.mean(medians)),
-    }
+        errors = np.full(len(points), np.nan)
+        errors[keep] = error
+        yield {
+            "frame": int(idx),
+            "motion_ratio": float(np.median(ratios))
+            if supported and len(ratios) >= 12
+            else None,
+            "matched": good,
+            "visible": len(points),
+            "median_px": float(np.median(error)) if supported else None,
+        }, errors
 
 
 def track_status(result, travel_m):

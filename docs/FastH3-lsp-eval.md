@@ -515,3 +515,47 @@ python -m pytest -q tests/test_h3_geometry_guide.py tests/test_camera_eval.py
 ```
 
 逐种子记录重投影误差、跟踪覆盖率和原速人工复核的直线弯曲、遮挡边缘重影与纹理重复。跟踪不足的镜头保留为无法判定。CPU 联测使用 Blender 平墙横移、640 × 384 对应的 40 × 24 潜变量网格和 Diffusers 0.43.0 打包的合成特征。840 个可见位置向左移动 5 格，右侧 120 个新露出位置保留预测值。尚未验证真实 FastH3 样片的画质收益。
+
+### 在三路共同跟踪到的表面上比较几何误差
+
+单独评测时，各路可能丢失不同的点。用下面的离线计划 geometry.json 对齐同一种子的三个版本。路径相对计划文件，row 从 0 起，默认取最后一行。示例只列一组，将实际模型版本、输入、提示词、调度器、步数和精度填入计划，并在 runs 追加 1948、1949。种子和生成参数依赖实验记录，工具无法从视频反推，仍须留存三路请求。
+
+```json
+{
+  "manifest": "transport124/manifest.json",
+  "model_revision": "替换为权重版本",
+  "generation_input": "替换为首尾帧与引导文件版本",
+  "prompt": "A continuous shot along an empty street between low buildings.",
+  "scheduler": "MiniMaxH3Scheduler",
+  "precision": "bf16",
+  "steps": 25,
+  "runs": [{
+    "seed": 1947,
+    "unguided": {"video": "1947/unguided.mp4"},
+    "geometry": {"video": "1947/geometry.mp4"},
+    "transport": {"video": "1947/transport.mp4"}
+  }]
+}
+```
+
+```bash
+python -m realizer.film_lsp_geometry geometry.json > geometry-report.json
+python -m pytest -q tests/test_lsp_geometry.py tests/test_camera_eval.py tests/test_h3_geometry_guide.py
+```
+
+- 限用 film_camera_data 的 320 × 192 预演布局。ffprobe 按实际时间戳检查 24 fps 和完整帧数（124 帧或短样本 22 帧）。每条视频独立用上次实测平移初始化双向光流。samples 中 visible 为 Blender 双端可见点数，matched 为各路通过往返检查的点数，common 为三路交集大小。
+- 每个时刻在交集上取重投影距离中位数，再等权平均为 mean_median_px。transport_minus_px 为搬运版减去对应对照的误差，负值表示误差降低。任一时刻共同点少于 12 个或不足可见点的 10%，该时刻与整镜汇总均缺测，保留其他逐时刻结果。共同点可能偏向易跟踪区域，遮挡处须另审。
+- 原速看完整条视频后，可在对应 video 同级添加如下 review 并重新运行。sha256 取首次报告中对应 clips 条目的值。每个区间从第 0 帧计数，含 start 不含 stop。同类重叠区间在 affected_frames 中按帧去重。空数组表示确认未见，null 表示无法判断，未交 review 时整个 affected_frames 为 null。报告保留证据和失败记录，不自动选片。
+
+```json
+{
+  "reviewer": "A",
+  "playback_rate": 1,
+  "sha256": "替换为视频的64位小写十六进制摘要",
+  "bent_lines": [{"start": 24, "stop": 29, "evidence": "右侧窗框弯曲"}],
+  "occlusion_ghosts": [],
+  "repeated_texture": null
+}
+```
+
+CPU 合成回归使用随机种子 11 的纹理，124 帧内分别向右移动 0、18、36 像素，参考轨迹右移 36 像素。搬运组相对两组对照的平均误差差值约为 −18.5、−9.25 像素。这里只验证计量，未运行模型或评判真实画质。
