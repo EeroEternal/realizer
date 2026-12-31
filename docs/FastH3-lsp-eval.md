@@ -331,6 +331,21 @@ python -m pytest -q tests/test_lsp_baseline.py -k defects
 - human 分别累计编辑窗内外有缺陷的帧数及逐帧缺陷像素数。delta_from_reference 为候选减原片，负数表示减少。inside_pixel_change_counts 按窗内像素差的正负和零值统计种子数，含原片无缺陷的种子。
 - 例如窗内减少 2 个像素、窗外新增 1 个像素时，该种子仍计入 reduced。请同时检查窗外变化、drift、身份和表演。遮挡或人脸变小也会减少标注面积，工具不会据此选片。
 
+## 与无修改回放逐帧比较身份漂移
+
+仅用于同一演员的单人镜头。完成盲评后，组织者可在本地运行 identity。需要 ffprobe、项目的 performance 和 cast 依赖，以及 REALIZER_MODEL_DIR（默认 data/models）中的 MediaPipe face.task 和 OpenCV SFace 2021dec sface.onnx。模型准备见 [FastH3 角色对照说明](FastH3-cinema.md)。
+
+```bash
+python -m realizer.film_lsp_baseline identity window/blind/comparison.json window > window/identity.json
+python -m pytest -q tests/test_lsp_baseline.py -k identity
+```
+
+第一个参数也可用 compare 输出的完整 JSON。第二个参数为种子目录的上级目录。工具按比较报告核验 reference、replay、vae、local、retake 五路视频的摘要、尺寸、帧数和帧率，并要求各路画面时间戳与原片相同。报告保存比较文件和模型摘要、软件版本及候选的保护区读数，不写出人脸特征，不校验音轨。音轨核验仍需在 compare 时启用 --verify-media。
+
+- 每个种子的 inside 对应从零计数的编辑窗 [start, stop)，outside 合并窗前和窗后。similarity 为各路与同帧原片的 SFace 余弦相似度统计。median 为中位数，p10 为第 10 百分位，worst_frame 为最低值首次出现的原片帧号。
+- delta_from_replay 先在原片、无修改回放和对应候选均能测量的帧上，用候选相似度减去回放相似度，再统计差值。负数表示该帧候选比回放更偏离原片。两路候选独立配对，比较前核对 matched 帧数和各路 missing_frames。
+- 无脸、多人、脸太小或偏转过大等情况会缺测。没有匹配帧时统计值为 null。若演员被遮挡或画面切换到另一张脸，请人工复核。相似度受视角、表情和清晰度影响，不能单独判定身份变化或决定采纳。
+
 ## 审片后核算每次采纳修改的成本
 
 可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。

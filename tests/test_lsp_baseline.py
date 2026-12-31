@@ -625,3 +625,94 @@ def test_defects_reject_mismatches(defects, capsys, change):
     result = capsys.readouterr()
     assert exc.value.code == 2 and not result.out
     assert "1948/local" in result.err
+
+
+@pytest.fixture
+def identity(comparison_file, monkeypatch):
+    from contextlib import nullcontext
+
+    pytest.importorskip("PIL")
+    from realizer import film_lsp_identity as module
+
+    root = comparison_file.parent
+    for name in ("face.task", "sface.onnx"):
+        (root / name).write_bytes(name.encode())
+    monkeypatch.setenv("REALIZER_MODEL_DIR", str(root))
+    monkeypatch.setattr(module, "detector", nullcontext)
+    monkeypatch.setattr(module, "sface_encoder", object)
+    monkeypatch.setattr(module, "version", lambda name: "test")
+
+    def extract(frame, reader, encoder):
+        # The moving target identifies local, while the uniform offset identifies retake.
+        if frame[0, 0, 0] == 52:
+            return None
+        vector = [0.6, 0.8] if frame.max() > 70 else [1.0, 0.0]
+        return (np.array(vector),)
+
+    monkeypatch.setattr(module, "extract", extract)
+    monkeypatch.setattr(sys, "argv", ["baseline", "identity", str(comparison_file), str(root)])
+    return comparison_file
+
+
+@requires_media
+def test_identity_same_frame_drift(identity, capsys):
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["comparison_sha256"] == hashlib.sha256(identity.read_bytes()).hexdigest()
+    assert result["model_sha256"]["face.task"] == hashlib.sha256(b"face.task").hexdigest()
+    assert list(result["seeds"]) == ["1947", "1948", "1949"]
+    first = result["seeds"]["1947"]
+    inside = first["inside"]
+    assert inside["missing_frames"]["retake"] == [1, 2]
+    assert inside["delta_from_replay"]["retake"] == {
+        "matched": 0, "median": None, "p10": None, "worst_frame": None,
+    }
+    assert inside["similarity"]["vae"]["median"] == 1
+    assert inside["similarity"]["local"]["median"] == 0.6
+    assert inside["delta_from_replay"]["local"] == {
+        "matched": 2, "median": -0.4, "p10": -0.4, "worst_frame": 1,
+    }
+    assert first["outside"]["delta_from_replay"]["local"]["median"] == 0
+    assert result["seeds"]["1948"]["drift"]["local"]["status"] == "exceeded"
+
+
+@requires_media
+@pytest.mark.parametrize("mode", ["reference", "replay", "vae", "local", "retake"])
+def test_identity_rejects_replaced_video(identity, capsys, mode):
+    with (identity.parent / "1947" / f"{mode}.mkv").open("ab") as video:
+        video.write(b"changed")
+    with pytest.raises(SystemExit):
+        main()
+    assert f"1947/{mode}.mkv: video differs" in capsys.readouterr().err
+
+
+def test_identity_rejects_misaligned_replay(identity, monkeypatch, capsys):
+    from realizer import film_lsp_identity as module
+    from realizer.film_lsp_media import VideoInfo
+
+    def probe(path, frames, fps, size):
+        shift = 0.001 if path.stem == "replay" else 0
+        return VideoInfo("24", 0, tuple(i / fps + shift for i in range(frames)))
+
+    monkeypatch.setattr(module, "probe_video", probe)
+    with pytest.raises(SystemExit):
+        main()
+    assert "1947/replay.mkv: frame timestamps differ" in capsys.readouterr().err
+
+
+def test_identity_pairs_only_shared_frames():
+    pytest.importorskip("PIL")
+    from realizer.film_lsp_identity import _region
+
+    a, b = np.eye(2)
+    vectors = {
+        "reference": [a, a, a, None], "replay": [b, None, a, a],
+        "local": [a, b, None, a], "retake": [a, a, a, a],
+    }
+    report = _region(vectors, range(4))
+    assert report["similarity"]["local"]["matched"] == 2
+    assert report["similarity"]["local"]["worst_frame"] == 1
+    assert report["delta_from_replay"]["local"]["matched"] == 1
+    assert report["delta_from_replay"]["local"]["median"] == 1
+    assert report["delta_from_replay"]["retake"]["matched"] == 2
+    assert _region(vectors, [])["similarity"]["local"]["median"] is None
