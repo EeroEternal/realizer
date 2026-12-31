@@ -201,10 +201,17 @@ def main():
     summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
     summary.add_argument("directory", type=Path)
     summary.add_argument("ballots", type=Path, nargs="+")
+    costs = commands.add_parser("costs", help="account for retries and shared GPU work after review")
+    costs.add_argument("comparison", type=Path)
+    costs.add_argument("ledger", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "costs":
+            from .film_lsp_cost import summarize_costs
+
+            report = summarize_costs(args.comparison, args.ledger)
         elif args.command == "tally":
             from .film_lsp_blind import tally
 
@@ -227,7 +234,7 @@ def main():
 
                 report = export_screening(args.plan.parent, args.review_dir, report)
         print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    except (EOFError, OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, cv2.error) as exc:
+    except (EOFError, OSError, OverflowError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, cv2.error) as exc:
         parser.error(str(exc))
 
 

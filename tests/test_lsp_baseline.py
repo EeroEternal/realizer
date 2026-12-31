@@ -476,3 +476,72 @@ def test_verify_media_rejects_changes(plan, monkeypatch, capsys, mode, change, m
     captured = capsys.readouterr()
     assert f"1948/{mode}" in captured.err and message in captured.err
     assert not captured.out and not directory.exists()
+
+
+@pytest.fixture
+def costs(plan):
+    measured, limits = register(plan, json.dumps(baseline(plan)))
+    report = compare(plan, measured, limits, hashlib.sha256(limits.read_bytes()).hexdigest())
+    comparison = plan.with_name("comparison.json")
+    comparison.write_text(json.dumps(report))
+    attempt = dict(gpu_seconds=1.5, peak_gpu_bytes=10, checkpoint_bytes=0)
+    runs = [
+        dict(seed=seed, shared=[dict(attempt, checkpoint_bytes=20)], local=[attempt],
+             retake=[attempt], keep="reference", reason="接缝")
+        for seed in report["shot"]["seeds"]
+    ]
+    runs[1]["local"].insert(0, dict(attempt, failure="OOM", peak_gpu_bytes=50, checkpoint_bytes=2))
+    return comparison, dict(comparison_sha256=hashlib.sha256(comparison.read_bytes()).hexdigest(),
+                            runs=runs)
+
+
+@pytest.mark.parametrize("accepted", [0, 2])
+def test_costs_cli(costs, accepted, monkeypatch, capsys):
+    comparison, data = costs
+    for run, mode in zip(data["runs"][:accepted], ("local", "retake")):
+        run.update(keep=mode, reason="人工选择")
+    ledger = comparison.with_name("ledger.json")
+    ledger.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["baseline", "costs", str(comparison), str(ledger)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["total"] == dict(gpu_seconds=15, peak_gpu_bytes=50, checkpoint_bytes=62, retries=1)
+    assert result["by_stage"]["local"] == dict(
+        gpu_seconds=6, peak_gpu_bytes=50, checkpoint_bytes=2, retries=1,
+    )
+    assert result["by_stage"]["shared"]["checkpoint_bytes"] == 60
+    assert result["ledger_sha256"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
+    assert result["accepted_edits"] == accepted
+    assert result["gpu_seconds_per_accepted_edit"] == (7.5 if accepted else None)
+    assert result["seeds"]["1949"]["reason"] == "接缝"
+    seed = result["seeds"]["1948"]
+    assert seed["total"]["gpu_seconds"] == 6
+    assert seed["local"][0]["failure"] == "OOM"
+    assert seed["drift"]["local"]["exceeded"] == ["protected.mae", "protected.max_abs"]
+
+
+def test_costs_reject_inconsistent_ledger(costs):
+    from copy import deepcopy
+
+    from realizer.film_lsp_cost import summarize_costs
+
+    comparison, data = costs
+    ledger = comparison.with_name("ledger.json")
+    for mutate in (
+        lambda d: d.update(comparison_sha256="0" * 64),
+        lambda d: d["runs"].pop(),
+        lambda d: d["runs"].append(d["runs"][0]),
+        lambda d: d["runs"][0].update(seed=999),
+        lambda d: d["runs"][0].update(reason=" ", keep="local"),
+        lambda d: d["runs"][0].update(shared=[]),
+        lambda d: d["runs"][1]["local"].pop(),
+        lambda d: d["runs"][1]["local"][0].pop("failure"),
+        lambda d: d["runs"][0]["retake"][0].update(gpu_seconds=float("inf")),
+        lambda d: d["runs"][0]["shared"][0].update(checkpoint_bytes=-1),
+        lambda d: d["runs"][0]["local"][0].update(peak_gpu_bytes=True),
+    ):
+        invalid = deepcopy(data)
+        mutate(invalid)
+        ledger.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            summarize_costs(comparison, ledger)
