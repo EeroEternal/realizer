@@ -201,6 +201,10 @@ def main():
     summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
     summary.add_argument("directory", type=Path)
     summary.add_argument("ballots", type=Path, nargs="+")
+    defects = commands.add_parser("defects", help="compare human defect masks and localization per seed")
+    defects.add_argument("comparison", type=Path)
+    defects.add_argument("root", type=Path, help="directory containing the original seed folders")
+    defects.add_argument("--min-confidence", type=float, default=0.8)
     costs = commands.add_parser("costs", help="account for retries and shared GPU work after review")
     costs.add_argument("comparison", type=Path)
     costs.add_argument("ledger", type=Path)
@@ -208,6 +212,10 @@ def main():
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "defects":
+            from .film_lsp_defects import summarize_defects
+
+            report = summarize_defects(args.comparison, args.root, args.min_confidence)
         elif args.command == "costs":
             from .film_lsp_cost import summarize_costs
 

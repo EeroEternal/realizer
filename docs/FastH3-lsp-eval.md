@@ -310,6 +310,27 @@ python -m pytest -q tests/test_lsp_baseline.py -k blind
 - 每组保留原始选择、左右顺序、评审编号、理由和解盲结果。胜、平、负中出现两种以上结果时 disagreement 为 true。有分歧或任一票不可用时 vote_review_required 为 true，全部不可用也需复核。
 - 每个种子的 drift 并列显示无修改回放、VAE 往返、局部修复和整镜重拍的超限与缺测项。票数一致也需独立核对这些项目及身份、对白表现。程序不以多数票选片，不覆盖原片。
 
+## 逐种子比较三路缺陷与保护区漂移
+
+完成盲评后，组织者可用 defects 检查同一种缺陷是否在多个种子中减少。第一个参数为 compare 生成的完整比较报告（盲评时使用私有的 blind/comparison.json），第二个参数为含原始种子目录的实验根目录。命令仅读取本地文件，结果包含解盲信息。
+
+在每个种子目录中，对 reference、local、retake 三个原速视频分别准备以下文件，以 local 为例。
+
+- `local.review.json` 沿用上文单片缺陷评审格式，填入 local.mkv 的摘要。所有评审的 defect 必须相同，未发现也要交空 spans 和证据。
+- `local.defect.npy` 由人工独立逐帧标注整段视频，包括编辑窗外。使用与该视频一致的 uint8 [T,H,W] 二值数组，1 表示该缺陷的可见像素，无缺陷用全零数组。不要复用编辑用的 labels.npy，也不要将原片标注复制给候选。
+
+```bash
+python -m realizer.film_lsp_baseline defects window/blind/comparison.json window \
+  --min-confidence 0.8 > window/defects.json
+python -m pytest -q tests/test_lsp_baseline.py -k defects
+```
+
+工具按比较报告核对每路视频和评审的视频摘要，沿用比较时解码得到的尺寸和帧数，记录比较文件、评审及标注摘要。标注和视频的实际对应关系仍需人工确认。
+
+- reviews 的定位指标按全片计算。人工标注为真的窗外缺陷也可命中。manual_review 列出低置信度或标记不确定的分支，保留其定位误差。
+- human 分别累计编辑窗内外有缺陷的帧数及逐帧缺陷像素数。delta_from_reference 为候选减原片，负数表示减少。inside_pixel_change_counts 按窗内像素差的正负和零值统计种子数，含原片无缺陷的种子。
+- 例如窗内减少 2 个像素、窗外新增 1 个像素时，该种子仍计入 reduced。请同时检查窗外变化、drift、身份和表演。遮挡或人脸变小也会减少标注面积，工具不会据此选片。
+
 ## 审片后核算每次采纳修改的成本
 
 可选的 costs 命令读取 compare 输出的完整 JSON 和人工台账。盲评时使用私有的 blind/comparison.json，等收齐答卷并完成原速人工复核后再登记选择。先用 sha256sum 计算该文件摘要，填入 ledger.json 的 comparison_sha256。每个计划种子恰好填一条记录。下例仅展示一个种子的格式，实际需补齐其余种子。
