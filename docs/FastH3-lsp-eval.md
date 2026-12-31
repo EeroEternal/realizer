@@ -592,3 +592,43 @@ OMP_NUM_THREADS=1 python -m pytest -q -rs tests/test_h3_packed_replay.py tests/t
 ```
 
 真实权重实验仍待执行。固定原提示词、检查点、参考格与标注，分别保留关闭、仅身份、仅嘴部、两者开启的原速样片。记录强度和层号，逐种子检查身份漂移、眨眼、口型同步、表情自然度和冻结脸。示例强度仅用于实验。
+
+### 四路人物引导对照与原速复核
+
+仅用于同一演员的单人镜头。沿用上文身份评测的本地依赖与模型。准备 person/plan.json，在同级的每个种子目录（如 person/1947/）分别保存 off.mkv、identity.mkv、mouth.mkv、both.mkv。四路从同一检查点出发，关闭的通道强度取 0，开启的通道使用计划中的强度。先按候选导出流程保留原音轨。评测以 off 为基准核验画面时钟、尺寸、音轨数和音频包，拒绝重复使用同一文件。静音片可以测运动，口型同步留空。
+
+以下为示例。用真实版本、输入标识、提示词、检查点和区域文件摘要替换占位值。每个种子在 runs 中各写一项。reference_frame 为生成时选定的可信参考格中的原始帧号。检查点、区域与生成参数由实验者登记，工具只在本地读取样片和评测模型，无法从成片反推生成参数。
+
+```json
+{
+  "model_revision": "FastH3 revision", "generation_input": "window input revision",
+  "prompt": "镜头中的士兵说话", "scheduler": "MiniMaxH3Scheduler",
+  "precision": "bf16", "steps": 20, "layer": 0, "identity": 0.25, "mouth": 0.15,
+  "frames": 124, "width": 960, "height": 544, "fps": 24, "start": 24, "stop": 72,
+  "runs": [{
+    "seed": 1947, "reference_frame": 8,
+    "checkpoint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "regions_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }]
+}
+```
+
+```bash
+python -m realizer.film_lsp_person person/plan.json > person/report.json
+python -m pytest -q tests/test_lsp_person.py tests/test_lsp_geometry.py
+```
+
+- 逐种子在 [start, stop) 取四路共同检出且通过单脸质量检查的帧。identity_median 为相对 off 可信帧的 SFace 余弦相似度中位数，worst_frame 指向最低分帧。参考缺测时身份指标为 null。报告保留模型摘要与软件版本，不保存人脸向量。
+- mean_absolute_step 逐项统计相邻有效帧的双眼闭合、下颌张开、抬眉和微笑系数的平均绝对变化。blink_spans 只记连续帧内从睁眼（≤0.3）到闭眼（≥0.6）再睁眼的事件，区间从达到闭眼阈值起，到恢复睁眼前止。无连续三帧时为 null。阈值是诊断用的经验值。任一路窗内缺测、可信参考缺失或窗太短均标为 inconclusive，保留可测部分供复查。
+- 对照 off 检查运动明显减少或眨眼消失的位置。下颌运动不能判定唇音同步，短时间静止也可能符合表演要求。原速看完全片后，可在对应 run 内按分支名添加复核记录再运行。以下示例的 sha256 须换成审片文件的摘要。帧号从零起，重叠区间按类别去重。[] 表示已检查未发现，null 表示无法判断。工具不自动选片或外发素材。
+
+```json
+{
+  "both": {
+    "reviewer": "A", "playback_rate": 1,
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "unnatural_expression": [], "abnormal_blink": [], "lip_mismatch": null,
+    "frozen_face": [{"start": 36, "stop": 51, "evidence": "转头时眉眼和嘴角持续僵住"}]
+  }
+}
+```
