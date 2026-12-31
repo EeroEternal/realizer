@@ -146,3 +146,22 @@ def test_reject_misaligned_inputs(packed):
     packed["block_state"].row_timestep_plan[-1][0].add_(1)
     with pytest.raises(ValueError, match="row plan"):
         replay_packed_prompt(**packed)
+
+
+@pytest.mark.parametrize("packed", [1947, 1948, 1949], indirect=True)
+def test_retake_matches_independent_full_mask_replay(packed):
+    advance(packed, 0)
+    packed["stop"] = 2
+    original, local, retake = replay_packed_prompt(**packed, include_retake=True)
+    expected_pair = replay_packed_prompt(**packed)
+    _, full = replay_packed_prompt(
+        **{**packed, "labels": torch.ones_like(packed["labels"]), "stop": 5}
+    )
+    for actual, expected in zip(
+        (original, local, retake), (*expected_pair, full), strict=True
+    ):
+        assert torch.equal(actual[0], expected[0])
+        assert torch.equal(actual[1], original[1])
+    assert torch.equal(local[0][1:], original[0][1:])
+    assert not torch.equal(retake[0][1], original[0][1])
+    assert not torch.equal(retake[0][2:], original[0][2:])

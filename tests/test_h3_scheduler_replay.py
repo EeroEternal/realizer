@@ -117,3 +117,31 @@ def test_reject_desynchronized_schedules_and_wrappers():
     state["scheduler"].step = lambda *args: None
     with pytest.raises(ValueError, match="unwrapped"):
         H3SchedulerReplay(**state)
+
+
+def test_stochastic_retake_restarts_both_schedulers_and_generator():
+    state = setup_joint(stochastic=True)
+    continuous(state)
+    saved = H3SchedulerReplay(**state)
+    rng = state["generator"].get_state()
+    labels = torch.ones(5, 32, 64, dtype=torch.uint8)
+
+    def edited(index, vt, at, video, audio):
+        dv, da = velocities(index, vt, at, video, audio)
+        return dv + 2, da + 3
+
+    ref, local, retake = saved.replay(
+        device=torch.device("cpu"),
+        labels=labels,
+        video_shape=tuple(labels.shape),
+        start=0,
+        stop=5,
+        reference=lambda branch: velocities,
+        edit=lambda branch: edited,
+        include_retake=True,
+    )
+    assert not torch.equal(ref[0], local[0])
+    assert torch.equal(local[0], retake[0])
+    assert torch.equal(ref[1], retake[1])
+    assert torch.equal(rng, state["generator"].get_state())
+    assert state["scheduler"].step_index == state["audio_scheduler"].step_index == 1

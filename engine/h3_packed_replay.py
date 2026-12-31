@@ -56,11 +56,13 @@ def replay_packed_prompt(
     video_shape: tuple[int, int, int],
     start: int,
     stop: int,
+    include_retake: bool = False,
 ):
     """Synchronously replay the standard H3 block with a layout-preserving edit.
 
-    Call before prediction at index. Both branches read the same static layout,
-    conditioning prefixes and row plan. Neither writes to the live loop state.
+    Call before prediction at index. Branches share the static layout,
+    conditioning prefixes and row plan without advancing the live loop.
+    Return (reference, local), appending a full-video edit if include_retake.
     """
     if transformer.training or transformer.sp_size != 1:
         raise ValueError("expected a single-rank FastH3 transformer in eval mode")
@@ -122,6 +124,7 @@ def replay_packed_prompt(
         labels=labels,
         start=start,
         stop=stop,
+        include_retake=include_retake,
         reference=factory(prompt),
         edit=factory(edit_prompt_embeds),
     )
