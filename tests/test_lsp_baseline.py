@@ -328,3 +328,72 @@ def test_blind_review_cleans_partial_output(plan, monkeypatch):
     with pytest.raises(SystemExit):
         main()
     assert not directory.exists()
+
+
+def test_summarize_blind_review(plan, monkeypatch, capsys):
+    from realizer import film_lsp_blind
+
+    # Exercise manifest generation and counting independently of the video codec.
+    def render(paths, output, run):
+        output.write_bytes(output.name.encode())
+
+    monkeypatch.setattr(film_lsp_blind, "_render", render)
+    directory = plan.parent / "blind"
+    args = screening_args(plan, directory)
+    args[-2] = "--blind-dir"
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    report = json.loads(capsys.readouterr().out)
+    ballot = json.loads((directory / "review/ballot.json").read_text())
+    first, second = (plan.parent / name for name in ("one.json", "two.json"))
+    for reviewer, path in (("one", first), ("two", second)):
+        ballot["reviewer"] = reviewer
+        ballot["votes"].reverse()
+        for vote in ballot["votes"]:
+            entry = report["blind"][vote["file"]]
+            order = entry["order"]
+            vote["reason"] = f"{reviewer} 的依据"
+            if "local" not in order:
+                vote["choice"] = "unusable"
+            elif "reference" in order and reviewer == "two":
+                vote["choice"] = {"1947": "tie", "1948": "AB"[order.index("reference")],
+                                  "1949": "unusable"}[entry["seed"]]
+            else:
+                vote["choice"] = "AB"[order.index("local")]
+        path.write_text(json.dumps(ballot))
+
+    monkeypatch.setattr(sys, "argv", ["baseline", "summarize", str(directory), str(first), str(second)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["comparison_sha256"] == ballot["comparison_sha256"]
+    assert result["registration_sha256"] == report["registration_sha256"]
+    assert result["reviewers"] == ["one", "two"]
+    assert result["counts"] == {
+        "local_vs_reference": dict(win=3, tie=1, loss=1, unusable=1),
+        "local_vs_retake": dict(win=6, tie=0, loss=0, unusable=0),
+        "retake_vs_reference": dict(win=0, tie=0, loss=0, unusable=6),
+    }
+    for seed, data in result["seeds"].items():
+        assert data["drift"] == {k: v["drift"] for k, v in report["results"][seed].items()}
+        pairs = data["comparisons"]
+        assert not pairs["local_vs_retake"]["vote_review_required"]
+        assert pairs["retake_vs_reference"]["vote_review_required"]
+        group = pairs["local_vs_reference"]
+        assert group["vote_review_required"] and group["disagreement"] == (seed != "1949")
+        assert [v["reviewer"] for v in group["votes"]] == ["one", "two"]
+        assert group["votes"][1]["reason"] == "two 的依据"
+        assert group["counts"][{"1947": "tie", "1948": "loss", "1949": "unusable"}[seed]] == 1
+
+    for invalid, message in [
+        ({"reviewer": " one "}, "distinct reviewers"),
+        ({"comparison_sha256": "0" * 64}, "comparison digest"),
+        ({"votes": ballot["votes"][1:]}, "one vote per pair"),
+        ({"votes": [{**v, "sha256": "0" * 64} for v in ballot["votes"]]}, "video digest"),
+    ]:
+        second.write_text(json.dumps({**ballot, **invalid}))
+        with pytest.raises(SystemExit):
+            main()
+        output = capsys.readouterr()
+        assert not output.out and message in output.err
+    with pytest.raises(ValueError, match="distinct reviewers"):
+        film_lsp_blind.summarize(directory, [first])

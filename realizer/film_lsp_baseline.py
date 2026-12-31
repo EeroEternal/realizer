@@ -166,6 +166,9 @@ def main():
     tally = commands.add_parser("tally")
     tally.add_argument("directory", type=Path)
     tally.add_argument("ballot", type=Path)
+    summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
+    summary.add_argument("directory", type=Path)
+    summary.add_argument("ballots", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         if args.command == "measure":
@@ -174,6 +177,10 @@ def main():
             from .film_lsp_blind import tally
 
             report = tally(args.directory, args.ballot)
+        elif args.command == "summarize":
+            from .film_lsp_blind import summarize
+
+            report = summarize(args.directory, args.ballots)
         else:
             report = compare(args.plan, args.baseline, args.registration, args.registration_sha256)
             if args.blind_dir is not None:
