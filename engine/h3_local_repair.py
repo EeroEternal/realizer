@@ -13,6 +13,14 @@ StepFactory: TypeAlias = Callable[[DenoiseBranch], Step]
 
 def editable_tokens(labels: torch.Tensor, *, start: int, stop: int) -> torch.Tensor:
     """Project film_lsp_eval labels onto the packed H3 (time, row, column) grid."""
+    grid, _ = project_labels(labels, start=start, stop=stop)
+    return (grid == 1).reshape(-1, 1)
+
+
+def project_labels(
+    labels: torch.Tensor, *, start: int, stop: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return winning label per token (4 = outside window) and bin per frame."""
     if labels.ndim != 3 or labels.dtype != torch.uint8 or labels.device.type != "cpu":
         raise ValueError("expected CPU uint8 labels [frames, height, width]")
     frames, height, width = labels.shape
@@ -37,13 +45,13 @@ def editable_tokens(labels: torch.Tensor, *, start: int, stop: int) -> torch.Ten
     # targets by pooling every source frame, never just the bin's center frame.
     bins = (frames - 5) // 17 * 5 + 2
     indices = (torch.arange(frames) * (bins - 1) + (frames - 1) // 2) // (frames - 1)
-    # Max implements priority: occluded/protected > target > background.
+    # Max priority: outside window > occluded > protected > target > background.
     tiles = labels.reshape(frames, height // 32, 32, width // 32, 32).amax((2, 4))
-    tiles[:start] = 2
-    tiles[stop:] = 2
+    tiles[:start] = 4
+    tiles[stop:] = 4
     grid = tiles.new_zeros((bins, height // 32, width // 32))
     grid.scatter_reduce_(0, indices[:, None, None].expand_as(tiles), tiles, "amax")
-    return (grid == 1).reshape(-1, 1)
+    return grid, indices
 
 
 def _check_output(value, template):

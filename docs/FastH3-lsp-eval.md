@@ -50,6 +50,21 @@ python -m pytest -q tests/test_h3_local_repair.py tests/test_fast_dit_controls.p
 
 合成测试从中途检查点开始，用 1947、1948、1949 验证两步原地更新与逐步保护。真实车窗样片仍待验证。
 
+### 回放前检查掩膜在潜变量网格上的覆盖率
+
+按下文的多种子基线格式准备 plan.json，每个种子目录只需 reference.mkv 和 labels.npy。安装 torch、safetensors 及项目的 cast 依赖，在仓库根目录运行。此步骤只用 CPU，按帧核对原片尺寸、帧数和帧率，无需权重或候选。
+
+```bash
+OMP_NUM_THREADS=1 PYTHONPATH=engine python -m h3_mask_preflight window/plan.json > window/coverage.json
+OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_mask_preflight.py tests/test_h3_local_repair.py
+```
+
+报告保留计划、尺寸和各个种子的原片与标注 SHA-256。与基线报告中的对应文件摘要核对后再引用结果。预检和回放共用网格投影。grid_shape 按时间、行、列排列，editable_tokens 统计可编辑格数。
+
+- target_coverage 是窗口内落在可编辑格中的可见目标像素数除以全部可见目标像素数，按帧累加。status 为 empty 时无目标、比值为 null，blocked 表示全部被挡，partial 表示部分可编辑，full 表示全部可编辑。四种情况均输出报告。前两种情况下局部分支无法改变视频 latent，先复核标注与窗口。
+- blocked_target_pixels 逐项统计被挡的目标像素。同格多种限制只计一次，依次优先计入窗外帧、遮挡、保护区。frames 列出窗口内各帧的时间格编号、目标和可编辑目标像素数，可据此定位快速移动或窗口边缘的覆盖缺口。
+- editable_background_pixels 统计可编辑格覆盖的非目标像素，包含评测边界。即使某帧目标已移走，同一时间格内的其他帧也可能使这里可编辑。该数值衡量可能受影响的范围，实际画面漂移仍须解码后测量。预检不修改标注或放宽保护条件。
+
 ### 用 MiniMaxH3Scheduler 回放音视频检查点
 
 使用 Diffusers 0.43.0 时，可在同一模型的预测前捕获两个独立调度器。以下片段放在单样本去噪循环内，i 是下一步的零基索引。传入去掉条件行的生成 latent。不要在 scheduler.step 内捕获，此时模型已完成本步预测。
