@@ -201,6 +201,9 @@ def main():
     summary = commands.add_parser("summarize", help="compare independent ballots and drift per seed")
     summary.add_argument("directory", type=Path)
     summary.add_argument("ballots", type=Path, nargs="+")
+    identity = commands.add_parser("identity", help="compare solo-face drift against same-frame replay")
+    identity.add_argument("comparison", type=Path)
+    identity.add_argument("root", type=Path)
     defects = commands.add_parser("defects", help="compare human defect masks and localization per seed")
     defects.add_argument("comparison", type=Path)
     defects.add_argument("root", type=Path, help="directory containing the original seed folders")
@@ -212,6 +215,13 @@ def main():
     try:
         if args.command == "measure":
             report = baseline(args.plan)
+        elif args.command == "identity":
+            try:
+                from .film_lsp_identity import summarize_identity
+
+                report = summarize_identity(args.comparison, args.root)
+            except (ImportError, RuntimeError) as exc:
+                raise ValueError(f"identity analysis failed: {exc}") from exc
         elif args.command == "defects":
             from .film_lsp_defects import summarize_defects
 
