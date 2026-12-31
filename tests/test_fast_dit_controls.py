@@ -646,3 +646,109 @@ def test_distributed_vae_gathers_equal_sizes_without_losing_edges(monkeypatch, h
             assert result is None
         else:
             torch.testing.assert_close(result, full)
+
+
+@pytest.mark.parametrize("seed", [1947, 1948, 1949])
+def test_checkpoint_branches_replay_audio_video_and_isolate_edits(seed):
+    from fast_dit import DenoiseCheckpointManager
+
+    manager = DenoiseCheckpointManager()
+    device = torch.device("cpu")
+    generator = torch.Generator().manual_seed(seed)
+    control = DiffusionControlState(step_index=1, step_trace=[{"weights": [1.0]}])
+    video = torch.arange(8, dtype=torch.float32)
+    audio = torch.arange(4, dtype=torch.float32)
+    saved = manager.capture(
+        checkpoint_id="window", step_index=1, latents=video, audio_latents=audio,
+        scheduler_step_index=1, timesteps=[0.0, 0.5], sigmas=[1.0, 0.5],
+        generator=generator, control_state=control,
+    )
+    saved.latents.zero_()
+    saved.control_snapshot["step_trace"].clear()
+    expected_video = video + 0.5 * torch.randn(video.shape, generator=generator)
+    expected_audio = audio + torch.randn(audio.shape)
+    caller_cpu = torch.get_rng_state()
+    caller_generator = generator.get_state()
+
+    with manager.branch("window", device=device) as edited:
+        state = edited.checkpoint
+        state.latents.zero_()
+        state.audio_latents.zero_()
+        state.sigmas.clear()
+        state.timesteps.clear()
+        state.scheduler_step_index = 0
+        state.control_snapshot.clear()
+        edited.control.step_trace[0]["weights"].clear()
+        torch.rand(10, generator=edited.generator)
+        torch.rand(10)
+
+    with manager.branch("window", device=device) as replay:
+        state = replay.checkpoint
+        assert state.timesteps == [0.0, 0.5]
+        assert state.scheduler_step_index == replay.control.step_index == 1
+        assert replay.control.step_trace == control.step_trace
+        sigma = state.sigmas[state.scheduler_step_index]
+        state.latents.add_(sigma * torch.randn(video.shape, generator=replay.generator))
+        state.audio_latents.add_(torch.randn(audio.shape))
+        assert torch.equal(state.latents, expected_video)
+        assert torch.equal(state.audio_latents, expected_audio)
+    assert torch.equal(torch.get_rng_state(), caller_cpu)
+    assert torch.equal(generator.get_state(), caller_generator)
+    assert manager.list_ids() == ["window"]
+
+
+def test_checkpoint_branch_error_restores_rng_and_releases_working_copy():
+    import weakref
+
+    from fast_dit import DenoiseCheckpointManager
+
+    manager = DenoiseCheckpointManager()
+    device = torch.device("cpu")
+    manager.capture(checkpoint_id="gate", step_index=0, latents=torch.ones(2))
+    expected = torch.rand(2)
+    caller = torch.get_rng_state()
+    with pytest.raises(RuntimeError, match="abort"):
+        with manager.branch("gate", device=device) as branch:
+            ref = weakref.ref(branch.checkpoint.latents)
+            branch.checkpoint.latents.zero_()
+            torch.rand(5)
+            raise RuntimeError("abort")
+    del branch
+    assert ref() is None
+    assert torch.equal(torch.get_rng_state(), caller)
+    with manager.branch("gate", device=device) as replay:
+        assert replay.generator is None
+        assert replay.checkpoint.audio_latents is None
+        assert torch.equal(replay.checkpoint.latents, torch.ones(2))
+        assert torch.equal(torch.rand(2), expected)
+    with pytest.raises(KeyError, match="unknown denoise checkpoint"):
+        with manager.branch("missing", device=device):
+            pytest.fail("unexpected branch")
+    with pytest.raises(ValueError, match="backend"):
+        with manager.branch("gate", device=torch.device("cuda")):
+            pytest.fail("unexpected branch")
+    assert torch.equal(torch.get_rng_state(), caller)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_checkpoint_cuda_branch_rng_and_allocation_cleanup():
+    from fast_dit import DenoiseCheckpointManager
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    manager = DenoiseCheckpointManager()
+    generator = torch.Generator(device=device).manual_seed(1947)
+    manager.capture(
+        checkpoint_id="cuda", step_index=0, latents=torch.ones(16, device=device),
+        audio_latents=torch.ones(8, device=device), generator=generator,
+    )
+    expected = torch.rand(16, device=device, generator=generator)
+    expected_global = torch.rand(8, device=device)
+    caller = torch.cuda.get_rng_state(device)
+    allocated = torch.cuda.memory_allocated(device)
+    with manager.branch("cuda", device=device) as branch:
+        assert branch.checkpoint.latents.device == branch.checkpoint.audio_latents.device == device
+        assert torch.equal(torch.rand(16, device=device, generator=branch.generator), expected)
+        assert torch.equal(torch.rand(8, device=device), expected_global)
+    del branch
+    assert torch.equal(torch.cuda.get_rng_state(device), caller)
+    assert torch.cuda.memory_allocated(device) == allocated

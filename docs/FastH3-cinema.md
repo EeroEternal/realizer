@@ -972,3 +972,25 @@ python -m realizer.film_dialogue_review previous.mp4 candidate.mp4 --send-audio
 此命令会把两段画面及各自的第一条音轨发送两次，第二次交换顺序。每段最长 10 秒，按 Gemini 接受的上限 24 fps 制作审片副本。25 fps 原片每秒会少采样一帧，保留原时长与音高。原生帧率下的同步性需用原文件另行检查，每段转码后最多 6 MB。低帧率原片无法通过转码恢复缺失动作。原有静音连续性评审保持不变。
 
 只有两轮台词转写一致且非空，评审结论也一致时，才给出 `baseline`、`candidate` 或 `neither`。其他有效结果记为 `manual_review`。请求失败或响应不完整时命令失败。结果仅供审片，不会覆盖原片或自动发布。检查转写是否符合剧本，结合原速播放、面部细节和 SyncNet 复核。两次使用同一模型，仅交换顺序不能排除模型本身的偏差。
+
+## #35 P0 检查点分支回放
+
+在含 PyTorch、safetensors 和项目测试依赖的环境中，从仓库根目录运行
+
+```bash
+python -m pytest -q tests/test_fast_dit_controls.py -k checkpoint
+```
+
+CPU 用例以 1947、1948、1949 为种子，用合成音视频张量模拟一步采样。先修改一个分支，再从原检查点回放，要求结果与连续计算逐元素相等。CUDA 用例检查设备随机数恢复和释放分支引用后的显存分配量。无 CUDA 时跳过该项。
+
+调用方在采样步边界用 DenoiseCheckpointManager.capture 保存同一条 FastH3 轨迹。需要音频时显式传入 audio_latents。每次回放单独进入上下文，例如
+
+```python
+with manager.branch("window", device=video.device) as branch:
+    state = branch.checkpoint
+    # 用 state.scheduler_step_index、state.timesteps 和 state.sigmas 初始化独立调度器。
+    # 后续采样使用 state.latents、state.audio_latents、branch.control 和 branch.generator。
+del branch, state
+```
+
+分支会临时切换进程随机数状态，须在同一后端串行使用，期间避免其他线程取随机数。退出后释放不再需要的张量引用。管理器仅保留 CPU 快照。现有服务预览只传入视频样本，不自动启动分支。真实调度器的额外历史状态、VAE 往返误差及车窗镜头修复效果仍需单独验证。

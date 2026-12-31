@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -731,6 +733,17 @@ class DenoiseCheckpoint:
     control_snapshot: dict[str, Any]
     world_size: int = 1
     sync_digest: str = ""
+    generator_state: torch.Tensor | None = None
+    generator_device: torch.device | None = None
+
+
+@dataclass
+class DenoiseBranch:
+    """Private working state for one sequential FastH3 replay."""
+
+    checkpoint: DenoiseCheckpoint
+    control: DiffusionControlState
+    generator: torch.Generator | None
 
 
 class DenoiseCheckpointManager:
@@ -755,7 +768,7 @@ class DenoiseCheckpointManager:
         generator: torch.Generator | None = None,
         world_size: int = 1,
     ) -> DenoiseCheckpoint:
-        cpu_rng = generator.get_state().clone() if generator is not None else torch.get_rng_state().clone()
+        cpu_rng = torch.get_rng_state().clone()
         cuda_rng = (
             torch.cuda.get_rng_state(latents.device).clone()
             if latents.is_cuda and torch.cuda.is_available()
@@ -838,6 +851,8 @@ class DenoiseCheckpointManager:
             timesteps=list(timesteps or []),
             sigmas=list(sigmas or []),
             cpu_rng_state=cpu_rng,
+            generator_state=generator.get_state().clone() if generator is not None else None,
+            generator_device=generator.device if generator is not None else None,
             cuda_rng_state=cuda_rng,
             control_snapshot=ctrl_snap,
             world_size=world_size,
@@ -849,7 +864,37 @@ class DenoiseCheckpointManager:
         while len(self._order) > self.max_checkpoints:
             evict_id = self._order.pop(0)
             self._store.pop(evict_id, None)
-        return ckpt
+        return copy.deepcopy(ckpt)
+
+    def _lookup(self, checkpoint_id: str) -> DenoiseCheckpoint:
+        if checkpoint_id not in self._store:
+            raise KeyError(f"unknown denoise checkpoint: {checkpoint_id}")
+        return self._store[checkpoint_id]
+
+    @contextmanager
+    def branch(self, checkpoint_id: str, *, device: torch.device) -> Iterator[DenoiseBranch]:
+        """Replay sequentially on the capture backend, isolating process RNG even on error.
+
+        Use a fresh scheduler with the returned step, timesteps and sigmas.
+        The manager retains only CPU snapshots. Drop branch references after use.
+        """
+        source = self._lookup(checkpoint_id)
+        backend = "cuda" if source.cuda_rng_state is not None else "cpu"
+        if device.type != backend:
+            raise ValueError("branch device must match checkpoint backend")
+        devices = [device] if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            generator = None
+            if source.generator_device is not None:
+                rng_device = device if source.generator_device.type == "cuda" else source.generator_device
+                generator = torch.Generator(device=rng_device)
+                torch.set_rng_state(source.cpu_rng_state)
+            control = DiffusionControlState()
+            state = self.restore(checkpoint_id, device=device, control_state=control, generator=generator)
+            state.latents = state.latents.to(device)
+            if state.audio_latents is not None:
+                state.audio_latents = state.audio_latents.to(device)
+            yield DenoiseBranch(state, control, generator)
 
     def restore(
         self,
@@ -859,13 +904,16 @@ class DenoiseCheckpointManager:
         control_state: DiffusionControlState | None = None,
         generator: torch.Generator | None = None,
     ) -> DenoiseCheckpoint:
-        ckpt = self._store.get(checkpoint_id)
-        if ckpt is None:
-            raise KeyError(f"unknown denoise checkpoint: {checkpoint_id}")
+        ckpt = copy.deepcopy(self._lookup(checkpoint_id))
         if generator is not None:
-            generator.set_state(ckpt.cpu_rng_state.clone())
+            rng = ckpt.generator_state if ckpt.generator_state is not None else ckpt.cpu_rng_state
+            generator.set_state(rng.clone())
         else:
-            torch.set_rng_state(ckpt.cpu_rng_state.clone())
+            # Preserve legacy restore into the default CPU stream for CPU generators.
+            if ckpt.generator_device is not None and ckpt.generator_device.type == "cpu":
+                torch.set_rng_state(ckpt.generator_state.clone())
+            else:
+                torch.set_rng_state(ckpt.cpu_rng_state.clone())
         if ckpt.cuda_rng_state is not None and device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.set_rng_state(ckpt.cuda_rng_state.clone(), device=device)
         if control_state is not None and ckpt.control_snapshot:
