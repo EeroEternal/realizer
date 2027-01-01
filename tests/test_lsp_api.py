@@ -48,9 +48,12 @@ async def test_omni_client_lsp_roundtrip(tmp_path: Path):
             start_frame=20,
             stop_frame=110,
             box=[0.3, 0.2, 0.6, 0.7],
+            box_keyframes=[{"frame": 20, "box": [0.3, 0.2, 0.6, 0.7]}, {"frame": 110, "box": [0.35, 0.2, 0.65, 0.7]}],
             prompt_scale=2.5,
             person_guide={"reference_frame": 2, "layers": [10, 12], "identity": 0.55},
             optimize={"enabled": True, "steps": 3, "max_delta": 0.05},
+            unlock_audio=True,
+            audio_window=[25, 95],
         )
         assert clip_path.is_file()
         assert clip_path.read_bytes().startswith(b"\x00\x00\x00\x18ftyp")
@@ -106,8 +109,10 @@ def test_studio_cinema_lsp_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                 "checkpoint_key": "shot-20",
                 "start_frame": 20,
                 "stop_frame": 110,
-                "box": [0.3, 0.2, 0.6, 0.7],
+                "box_keyframes": [{"frame": 20, "box": [0.3, 0.2, 0.6, 0.7]}, {"frame": 110, "box": [0.34, 0.2, 0.64, 0.7]}],
                 "prompt_scale": 2.5,
+                "unlock_audio": True,
+                "audio_window": [25, 95],
             },
         )
         assert ok.status_code == 200

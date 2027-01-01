@@ -18,7 +18,7 @@ import torch
 from fast_dit import FastH3Transformer
 from h3_latent_losses import LatentGoals
 from h3_latent_opt import optimize_local
-from h3_local_repair import project_labels
+from h3_local_repair import editable_audio_tokens, project_labels
 from h3_packed_replay import PersonGuide, replay_packed_prompt
 
 
@@ -163,6 +163,204 @@ def _box_to_pixels(box: Any, width: int, height: int) -> tuple[int, int, int, in
     return px0, py0, px1, py1
 
 
+def interpolate_box_keyframes(
+    keyframes: Any,
+    *,
+    frames: int,
+    width: int,
+    height: int,
+) -> dict[int, tuple[int, int, int, int] | None]:
+    """Interpolate sorted `[{frame, box, occluded?}, ...]` keyframes across [0, frames).
+
+    Returns a mapping `frame -> (x0, y0, x1, y1)` in pixel coordinates, or `None`
+    when a frame is explicitly marked occluded.
+    """
+    if not isinstance(keyframes, (list, tuple)) or not keyframes:
+        raise ValueError("box_keyframes must be a non-empty list of {frame, box} objects")
+    parsed: list[tuple[int, tuple[int, int, int, int] | None, bool]] = []
+    seen_frames: set[int] = set()
+    for entry in keyframes:
+        if not isinstance(entry, dict):
+            raise ValueError("each keyframe must be an object with 'frame' and 'box'")
+        f = entry.get("frame")
+        if type(f) is not int or not (0 <= f < frames):
+            raise ValueError(f"keyframe frame must be an int in [0, {frames - 1}]")
+        if f in seen_frames:
+            raise ValueError(f"duplicate keyframe at frame {f}")
+        seen_frames.add(f)
+        occ = bool(entry.get("occluded", False))
+        raw_box = entry.get("box")
+        if occ and raw_box is None:
+            parsed.append((f, None, True))
+        else:
+            parsed.append((f, _box_to_pixels(raw_box, width, height), occ))
+    parsed.sort(key=lambda item: item[0])
+
+    # Build per-frame lookup by piecewise-linear interpolation between keyframes
+    track: dict[int, tuple[int, int, int, int] | None] = {}
+    if len(parsed) == 1:
+        _, b0, occ0 = parsed[0]
+        val = None if occ0 else b0
+        for f in range(frames):
+            track[f] = val
+        return track
+
+    for idx in range(len(parsed)):
+        f_cur, b_cur, occ_cur = parsed[idx]
+        if idx == 0:
+            fill = None if occ_cur else b_cur
+            for f in range(0, f_cur + 1):
+                track[f] = fill
+        if idx + 1 < len(parsed):
+            f_nxt, b_nxt, occ_nxt = parsed[idx + 1]
+            span = f_nxt - f_cur
+            for f in range(f_cur, f_nxt + 1):
+                if occ_cur or occ_nxt or b_cur is None or b_nxt is None:
+                    # Preserve visible endpoints; mark interior of an occluded span None
+                    if f == f_cur and not occ_cur:
+                        track[f] = b_cur
+                    elif f == f_nxt and not occ_nxt:
+                        track[f] = b_nxt
+                    else:
+                        track[f] = None
+                else:
+                    alpha = (f - f_cur) / span
+                    x0 = int(round(b_cur[0] + alpha * (b_nxt[0] - b_cur[0])))
+                    y0 = int(round(b_cur[1] + alpha * (b_nxt[1] - b_cur[1])))
+                    x1 = int(round(b_cur[2] + alpha * (b_nxt[2] - b_cur[2])))
+                    y1 = int(round(b_cur[3] + alpha * (b_nxt[3] - b_cur[3])))
+                    x0, x1 = max(0, min(width - 1, x0)), max(1, min(width, x1))
+                    y0, y1 = max(0, min(height - 1, y0)), max(1, min(height, y1))
+                    if x1 <= x0:
+                        x1 = min(width, x0 + 1)
+                    if y1 <= y0:
+                        y1 = min(height, y0 + 1)
+                    track[f] = (x0, y0, x1, y1)
+        else:
+            fill = None if occ_cur else b_cur
+            for f in range(f_cur, frames):
+                track[f] = fill
+    return track
+
+
+def build_labels_from_track(
+    video_shape: tuple[int, int, int],
+    start: int,
+    stop: int,
+    *,
+    box_keyframes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    protected_boxes: list[list[float]] | tuple[list[float], ...] = (),
+    occluded_boxes: list[list[float]] | tuple[list[float], ...] = (),
+    reference_frame: int | None = None,
+    reference_box: list[float] | tuple[float, ...] | None = None,
+) -> np.ndarray:
+    """Construct uint8 [T, H, W] labels from dynamic keyframed bounding boxes."""
+    frames, height, width = video_shape
+    if type(start) is not int or type(stop) is not int or not (0 <= start < stop <= frames):
+        raise ValueError(f"invalid edit window [{start}, {stop}) for {frames} frames")
+
+    track = interpolate_box_keyframes(box_keyframes, frames=frames, width=width, height=height)
+    labels = np.zeros((frames, height, width), dtype=np.uint8)
+    for f in range(start, stop):
+        b = track.get(f)
+        if b is not None:
+            x0, y0, x1, y1 = b
+            labels[f, y0:y1, x0:x1] = 1
+
+    for pbox in protected_boxes:
+        px0, py0, px1, py1 = _box_to_pixels(pbox, width, height)
+        labels[start:stop, py0:py1, px0:px1] = 2
+
+    if reference_frame is not None:
+        if type(reference_frame) is not int or not (0 <= reference_frame < frames):
+            raise ValueError("invalid person_guide.reference_frame")
+        _, bins = project_labels(torch.from_numpy(labels), start=start, stop=stop)
+        ref_bin = int(bins[reference_frame])
+        if reference_box is not None:
+            rx0, ry0, rx1, ry1 = _box_to_pixels(reference_box, width, height)
+        else:
+            rb = track.get(reference_frame)
+            if rb is None:
+                raise ValueError("reference_frame is occluded in box_keyframes; provide reference_box")
+            rx0, ry0, rx1, ry1 = rb
+        gx0 = (rx0 // 32) * 32
+        gy0 = (ry0 // 32) * 32
+        gx1 = min(width, ((rx1 + 31) // 32) * 32)
+        gy1 = min(height, ((ry1 + 31) // 32) * 32)
+        for f in range(frames):
+            if int(bins[f]) == ref_bin:
+                labels[f, gy0:gy1, gx0:gx1] = 2
+
+    for obox in occluded_boxes:
+        ox0, oy0, ox1, oy1 = _box_to_pixels(obox, width, height)
+        labels[start:stop, oy0:oy1, ox0:ox1] = 3
+
+    return labels
+
+
+def parse_audio_window(
+    raw_audio_window: Any,
+    *,
+    unlock_audio: bool,
+    start: int,
+    stop: int,
+    frames: int,
+) -> tuple[int, int] | None:
+    """Resolve optional audio edit window [a_start, a_stop) for joint A/V dialogue LSP."""
+    if raw_audio_window is not None:
+        if (
+            not isinstance(raw_audio_window, (list, tuple))
+            or len(raw_audio_window) != 2
+            or any(type(x) is not int for x in raw_audio_window)
+        ):
+            raise ValueError("audio_window must be [start_frame, stop_frame] of ints")
+        a0, a1 = int(raw_audio_window[0]), int(raw_audio_window[1])
+        if not (0 <= a0 < a1 <= frames):
+            raise ValueError(f"audio_window [{a0}, {a1}) out of range for {frames} frames")
+        return (a0, a1)
+    if unlock_audio:
+        return (int(start), int(stop))
+    return None
+
+
+def _splice_pcm_window(
+    ref_wav: np.ndarray,
+    edit_wav: np.ndarray,
+    *,
+    frames: int,
+    audio_window: tuple[int, int],
+    sample_rate: int = 32000,
+    fade_ms: float = 20.0,
+) -> np.ndarray:
+    """Keep exact reference PCM outside audio_window with a raised-cosine boundary crossfade."""
+    if ref_wav.shape != edit_wav.shape:
+        return edit_wav
+    total_samples = ref_wav.shape[-1]
+    a_start, a_stop = audio_window
+    s0 = max(0, min(total_samples, int(round(a_start * total_samples / frames))))
+    s1 = max(s0, min(total_samples, int(round(a_stop * total_samples / frames))))
+    out = ref_wav.copy()
+    if s1 <= s0:
+        return out
+    out[..., s0:s1] = edit_wav[..., s0:s1]
+    fade_n = min(int(round(sample_rate * max(0.0, fade_ms) / 1000.0)), (s1 - s0) // 2)
+    if fade_n > 1:
+        t = np.linspace(0.0, np.pi, fade_n, dtype=np.float32)
+        ramp_in = 0.5 * (1.0 - np.cos(t))
+        ramp_out = 1.0 - ramp_in
+        if s0 > 0:
+            out[..., s0 : s0 + fade_n] = (
+                ref_wav[..., s0 : s0 + fade_n] * ramp_out
+                + edit_wav[..., s0 : s0 + fade_n] * ramp_in
+            )
+        if s1 < total_samples:
+            out[..., s1 - fade_n : s1] = (
+                edit_wav[..., s1 - fade_n : s1] * ramp_out
+                + ref_wav[..., s1 - fade_n : s1] * ramp_in
+            )
+    return out
+
+
 def build_labels_from_boxes(
     video_shape: tuple[int, int, int],
     start: int,
@@ -249,9 +447,28 @@ def build_person_guide_from_spec(
     regions[ref_bin][full_grid[ref_bin] == 2] = 1
     regions[grid == 1] = 1
 
-    # Optional mouth sub-box (code 2)
+    # Optional mouth sub-box (static `mouth_box` or dynamic `mouth_keyframes`, code 2)
+    mouth_keyframes = spec.get("mouth_keyframes")
     mouth_box = spec.get("mouth_box")
-    if mouth_box is not None and float(mouth) > 0:
+    if mouth_keyframes is not None and float(mouth) > 0:
+        mtrack = interpolate_box_keyframes(mouth_keyframes, frames=frames, width=width, height=height)
+        for f in range(frames):
+            mb = mtrack.get(f)
+            if mb is None:
+                continue
+            mx0, my0, mx1, my1 = mb
+            cx0, cy0 = mx0 // 32, my0 // 32
+            cx1, cy1 = min(grid.shape[2], (mx1 + 31) // 32), min(grid.shape[1], (my1 + 31) // 32)
+            if cy1 <= cy0 or cx1 <= cx0:
+                continue
+            tb = int(bins[f])
+            mouth_slice = torch.zeros((grid.shape[1], grid.shape[2]), dtype=torch.bool)
+            mouth_slice[cy0:cy1, cx0:cx1] = True
+            if tb == ref_bin:
+                regions[ref_bin][mouth_slice & (full_grid[ref_bin] == 2)] = 2
+            if start <= f < stop:
+                regions[tb][mouth_slice & (grid[tb] == 1)] = 2
+    elif mouth_box is not None and float(mouth) > 0:
         mx0, my0, mx1, my1 = _box_to_pixels(mouth_box, width, height)
         cx0, cy0 = mx0 // 32, my0 // 32
         cx1, cy1 = min(grid.shape[2], (mx1 + 31) // 32), min(grid.shape[1], (my1 + 31) // 32)
@@ -453,6 +670,9 @@ def run_lsp_repair(
     person_guide: PersonGuide | None = None,
     optimize_spec: dict[str, Any] | None = None,
     include_retake: bool = False,
+    audio_window: tuple[int, int] | None = None,
+    unlock_audio: bool = False,
+    audio_crossfade_ms: float = 20.0,
     device: torch.device,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
     """Run synchronous LSP local repair from a cached CPU checkpoint and decode RGB + audio."""
@@ -487,6 +707,24 @@ def run_lsp_repair(
         raise ValueError("repair mask projected to zero editable latent cells")
 
     opt_enabled, opt_steps, opt_max_delta, opt_goals = parse_optimize_spec(optimize_spec, grid=grid)
+    resolved_audio_window = parse_audio_window(
+        audio_window,
+        unlock_audio=unlock_audio,
+        start=start,
+        stop=stop,
+        frames=ckpt.video_shape[0],
+    )
+    audio_channels = int(getattr(pipe, "audio_channels", 2))
+    audio_mask_cpu: torch.Tensor | None = None
+    if resolved_audio_window is not None:
+        gen_audio_rows = int(ckpt.audio_latents.shape[0]) - ckpt.na
+        audio_mask_cpu = editable_audio_tokens(
+            gen_audio_rows,
+            frames=ckpt.video_shape[0],
+            start=resolved_audio_window[0],
+            stop=resolved_audio_window[1],
+            audio_channels=audio_channels,
+        )
 
     t_rep = time.perf_counter()
     out = replay_packed_prompt(
@@ -503,6 +741,8 @@ def run_lsp_repair(
         include_retake=include_retake,
         person_guide=person_guide,
         prompt_scale=prompt_scale,
+        audio_window=resolved_audio_window,
+        audio_channels=audio_channels,
     )
     replay_s = time.perf_counter() - t_rep
 
@@ -524,6 +764,7 @@ def run_lsp_repair(
             steps=opt_steps,
             max_delta=opt_max_delta,
             goals=opt_goals,
+            audio_mask=audio_mask_cpu,
             device=device,
         )
 
@@ -545,14 +786,31 @@ def run_lsp_repair(
     ).astype(np.uint8)
 
     audio: np.ndarray | None = None
-    if audio_vae is not None and chosen_pair[1].numel() > 0:
-        aud_lat = _unpack_audio(pipe, chosen_pair[1].to(device=device, dtype=audio_vae.dtype), ckpt.num_audio_latents)
-        a_mean = torch.tensor(audio_vae.config.latents_mean, device=device, dtype=aud_lat.dtype).view(1, -1, 1)
-        a_std = torch.tensor(audio_vae.config.latents_std, device=device, dtype=aud_lat.dtype).view(1, -1, 1)
-        wav = audio_vae.decode(aud_lat * a_std + a_mean, return_dict=False)[0].float().cpu().numpy()
-        if wav.ndim == 3:
-            wav = wav[:, 0, :]
-        audio = wav
+    if audio_vae is not None and chosen_pair[1] is not None and chosen_pair[1].numel() > 0:
+        a_mean = torch.tensor(audio_vae.config.latents_mean, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
+        a_std = torch.tensor(audio_vae.config.latents_std, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
+
+        def _dec_audio(rows_t: torch.Tensor) -> np.ndarray:
+            al = _unpack_audio(pipe, rows_t.to(device=device, dtype=audio_vae.dtype), ckpt.num_audio_latents)
+            w = audio_vae.decode(al * a_std + a_mean, return_dict=False)[0].float().cpu().numpy()
+            if w.ndim == 3:
+                w = w[:, 0, :]
+            return w
+
+        edit_wav = _dec_audio(chosen_pair[1])
+        if resolved_audio_window is not None and audio_crossfade_ms > 0:
+            ref_wav = _dec_audio(ref_pair[1])
+            sr = int(getattr(audio_vae.config, "sampling_rate", 32000))
+            audio = _splice_pcm_window(
+                ref_wav,
+                edit_wav,
+                frames=ckpt.video_shape[0],
+                audio_window=resolved_audio_window,
+                sample_rate=sr,
+                fade_ms=audio_crossfade_ms,
+            )
+        else:
+            audio = edit_wav
     decode_s = time.perf_counter() - t_dec
 
     peak_vram_gb = (
@@ -560,6 +818,20 @@ def run_lsp_repair(
         if torch.cuda.is_available() and device.type == "cuda"
         else 0.0
     )
+
+    if audio_mask_cpu is not None and chosen_pair[1] is not None:
+        am_flat = audio_mask_cpu.squeeze(1)
+        inside_aud_diff = _max_abs(chosen_pair[1][am_flat], ref_pair[1][am_flat])
+        outside_aud_diff = _max_abs(chosen_pair[1][~am_flat], ref_pair[1][~am_flat])
+        editable_audio_tokens_count = int(am_flat.sum().item())
+    else:
+        inside_aud_diff = 0.0
+        outside_aud_diff = (
+            _max_abs(chosen_pair[1], ref_pair[1])
+            if chosen_pair[1] is not None and ref_pair[1] is not None
+            else 0.0
+        )
+        editable_audio_tokens_count = 0
 
     audit: dict[str, Any] = {
         "checkpoint_key": ckpt.key,
@@ -573,7 +845,17 @@ def run_lsp_repair(
         "optimize_enabled": opt_enabled,
         "outside_latent_max_abs": round(_max_abs(chosen_pair[0][~editable_mask], ref_pair[0][~editable_mask]), 6),
         "inside_latent_max_abs": round(_max_abs(chosen_pair[0][editable_mask], ref_pair[0][editable_mask]), 6),
-        "audio_latent_max_abs": round(_max_abs(chosen_pair[1], ref_pair[1]), 6),
+        "audio_unlocked": resolved_audio_window is not None,
+        "audio_window": list(resolved_audio_window) if resolved_audio_window is not None else None,
+        "editable_audio_tokens": editable_audio_tokens_count,
+        "inside_audio_latent_max_abs": round(inside_aud_diff, 6),
+        "outside_audio_latent_max_abs": round(outside_aud_diff, 6),
+        "audio_latent_max_abs": round(
+            _max_abs(chosen_pair[1], ref_pair[1])
+            if chosen_pair[1] is not None and ref_pair[1] is not None
+            else 0.0,
+            6,
+        ),
         "replay_seconds": round(replay_s, 3),
         "decode_seconds": round(decode_s, 3),
         "e2e_seconds": round(time.perf_counter() - t0, 3),

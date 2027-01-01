@@ -1,6 +1,7 @@
 """Opt-in, single-shot FastH3 replay with protected video tokens and reference audio."""
 
 from collections.abc import Callable
+import math
 from typing import TypeAlias
 
 import torch
@@ -15,6 +16,44 @@ def editable_tokens(labels: torch.Tensor, *, start: int, stop: int) -> torch.Ten
     """Project film_lsp_eval labels onto the packed H3 (time, row, column) grid."""
     grid, _ = project_labels(labels, start=start, stop=stop)
     return (grid == 1).reshape(-1, 1)
+
+
+def editable_audio_tokens(
+    num_audio_rows: int,
+    *,
+    frames: int,
+    start: int,
+    stop: int,
+    audio_channels: int = 2,
+) -> torch.Tensor:
+    """Project a video frame window [start, stop) onto channel-major H3 audio rows.
+
+    MiniMax-H3 packs generated audio rows as [audio_channels, num_audio_latents].
+    Returns a CPU bool mask of shape (num_audio_rows, 1) that is True strictly
+    inside the aligned temporal window across all channels.
+    """
+    if type(audio_channels) is not int or audio_channels < 1:
+        raise ValueError("audio_channels must be a positive int")
+    if (
+        type(num_audio_rows) is not int
+        or num_audio_rows < audio_channels
+        or num_audio_rows % audio_channels != 0
+    ):
+        raise ValueError("num_audio_rows must be a positive multiple of audio_channels")
+    if (
+        type(frames) is not int
+        or frames < 5
+        or type(start) is not int
+        or type(stop) is not int
+        or not 0 <= start < stop <= frames
+    ):
+        raise ValueError("invalid audio edit window")
+    num_latents = num_audio_rows // audio_channels
+    a0 = max(0, min(num_latents - 1, int(math.floor(start * num_latents / frames))))
+    a1 = max(a0 + 1, min(num_latents, int(math.ceil(stop * num_latents / frames))))
+    mask = torch.zeros((audio_channels, num_latents), dtype=torch.bool)
+    mask[:, a0:a1] = True
+    return mask.reshape(-1, 1)
 
 
 def project_labels(
@@ -78,6 +117,7 @@ def replay_local(
     start: int,
     stop: int,
     include_retake: bool = False,
+    audio_mask: torch.Tensor | None = None,
     reference: StepFactory,
     edit: StepFactory,
 ) -> tuple[Sample, Sample] | tuple[Sample, Sample, Sample]:
@@ -86,16 +126,32 @@ def replay_local(
     Each factory builds a fresh scheduler from its branch. One call advances
     exactly one scheduled step, using the supplied video/audio as current state.
     With include_retake, call edit again on a fresh branch and append its
-    unmasked video result. Both edits restore the same audio at every step.
+    unmasked video result. By default both edits restore the reference audio at
+    every step; when audio_mask is provided, local replay co-denoises only the
+    masked audio rows while keeping all outside-window audio pinned to reference.
     """
     if labels.shape != video_shape:
         raise ValueError("labels must match source video frames, height and width")
     mask = editable_tokens(labels, start=start, stop=stop).to(device)
+    amask: torch.Tensor | None = None
+    if audio_mask is not None:
+        if (
+            not isinstance(audio_mask, torch.Tensor)
+            or audio_mask.dtype != torch.bool
+            or audio_mask.ndim != 2
+            or audio_mask.shape[1] != 1
+        ):
+            raise ValueError("expected bool audio_mask [audio_rows, 1]")
+        amask = audio_mask.to(device)
     trajectory: list[Sample] = []
     with manager.branch(checkpoint_id, device=device) as branch:
         state = branch.checkpoint
         if state.world_size != 1 or state.latents.shape != (mask.shape[0], 96):
             raise ValueError("expected one packed FastH3 video matching the label grid")
+        if amask is not None and (
+            state.audio_latents is None or state.audio_latents.shape[0] != amask.shape[0]
+        ):
+            raise ValueError("audio_mask does not match packed audio latent rows")
         if not 0 <= state.step_index < len(state.timesteps):
             raise ValueError("missing or invalid checkpoint schedule")
         steps = tuple(enumerate(state.timesteps))[state.step_index :]
@@ -128,7 +184,14 @@ def replay_local(
                     else candidate
                 )
                 # A subsequent in-place step must never mutate the CPU reference.
-                audio = None if sound is None else sound.to(device, copy=True)
+                if sound is None:
+                    audio = None
+                elif amask is None:
+                    audio = sound.to(device, copy=True)
+                elif restrict_video:
+                    audio = torch.where(amask, candidate_audio, sound.to(device))
+                else:
+                    audio = candidate_audio
             return video.cpu(), None if audio is None else audio.cpu()
 
     local = run_edit(restrict_video=True)

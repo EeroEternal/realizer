@@ -29,8 +29,10 @@ from h3_profiles import profile
 from h3_lsp_service import (
     LspCheckpointStore,
     build_labels_from_boxes,
+    build_labels_from_track,
     build_person_guide_from_spec,
     capture_pre_step_hook,
+    parse_audio_window,
     parse_lsp_checkpoint_request,
     run_lsp_repair,
 )
@@ -1297,12 +1299,15 @@ def main() -> None:
         start_frame: int = Form(...),
         stop_frame: int = Form(...),
         box: str | None = Form(None),
+        box_keyframes: str | None = Form(None),
         protected_boxes: str | None = Form(None),
         occluded_boxes: str | None = Form(None),
         edit_prompt: str | None = Form(None),
         prompt_scale: float = Form(1.0),
         person_guide: str | None = Form(None),
         optimize: str | None = Form(None),
+        unlock_audio: bool = Form(False),
+        audio_window: str | None = Form(None),
         include_retake: bool = Form(False),
         labels_npy: UploadFile | None = File(None),
     ):
@@ -1321,20 +1326,40 @@ def main() -> None:
                 raise HTTPException(status_code=400, detail=f"invalid JSON in {name}") from exc
 
         box_val = _parse_json_opt(box, "box")
+        kf_val = _parse_json_opt(box_keyframes, "box_keyframes")
         prot_val = _parse_json_opt(protected_boxes, "protected_boxes") or []
         occ_val = _parse_json_opt(occluded_boxes, "occluded_boxes") or []
         pg_val = _parse_json_opt(person_guide, "person_guide")
         opt_val = _parse_json_opt(optimize, "optimize")
+        aud_win_val = _parse_json_opt(audio_window, "audio_window")
 
         try:
+            resolved_aud_win = parse_audio_window(
+                aud_win_val,
+                unlock_audio=bool(unlock_audio),
+                start=int(start_frame),
+                stop=int(stop_frame),
+                frames=ckpt.video_shape[0],
+            )
             if labels_npy is not None and labels_npy.filename:
                 raw_bytes = await labels_npy.read()
                 labels_np = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
                 if labels_np.dtype != np.uint8 or tuple(labels_np.shape) != ckpt.video_shape:
                     raise ValueError(f"labels_npy must be uint8 with shape {ckpt.video_shape}")
+            elif kf_val is not None:
+                labels_np = build_labels_from_track(
+                    ckpt.video_shape,
+                    int(start_frame),
+                    int(stop_frame),
+                    box_keyframes=kf_val,
+                    protected_boxes=prot_val,
+                    occluded_boxes=occ_val,
+                    reference_frame=pg_val.get("reference_frame") if isinstance(pg_val, dict) else None,
+                    reference_box=pg_val.get("reference_box") if isinstance(pg_val, dict) else None,
+                )
             else:
                 if box_val is None:
-                    raise ValueError("either box or labels_npy is required")
+                    raise ValueError("one of box, box_keyframes, or labels_npy is required")
                 labels_np = build_labels_from_boxes(
                     ckpt.video_shape,
                     int(start_frame),
@@ -1406,6 +1431,7 @@ def main() -> None:
                     person_guide=pg_obj,
                     optimize_spec=opt_val,
                     include_retake=bool(include_retake),
+                    audio_window=resolved_aud_win,
                     device=device,
                 )
 

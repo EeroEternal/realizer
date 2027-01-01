@@ -6,7 +6,7 @@ import math
 
 import torch
 from fast_dit import FastH3Transformer, VideoReference
-from h3_local_repair import project_labels
+from h3_local_repair import editable_audio_tokens, project_labels
 from h3_scheduler_replay import H3SchedulerReplay
 
 
@@ -132,6 +132,8 @@ def replay_packed_prompt(
     include_retake: bool = False,
     person_guide: PersonGuide | None = None,
     prompt_scale: float = 1.0,
+    audio_window: tuple[int, int] | None = None,
+    audio_channels: int = 2,
 ):
     """Synchronously replay the standard H3 block with a layout-preserving edit.
 
@@ -227,6 +229,23 @@ def replay_packed_prompt(
 
         return lambda branch: predict
 
+    audio_mask: torch.Tensor | None = None
+    if audio_window is not None:
+        if (
+            not isinstance(audio_window, (tuple, list))
+            or len(audio_window) != 2
+            or any(type(x) is not int for x in audio_window)
+        ):
+            raise ValueError("audio_window must be a (start_frame, stop_frame) int pair")
+        a_start, a_stop = audio_window
+        audio_mask = editable_audio_tokens(
+            len(audio) - na,
+            frames=video_shape[0],
+            start=a_start,
+            stop=a_stop,
+            audio_channels=audio_channels,
+        )
+
     return saved.replay(
         device=video.device,
         video_shape=video_shape,
@@ -234,6 +253,7 @@ def replay_packed_prompt(
         start=start,
         stop=stop,
         include_retake=include_retake,
+        audio_mask=audio_mask,
         reference=factory(prompt, original_kwargs),
         edit=factory(effective_edit_embeds, edit_kwargs),
     )

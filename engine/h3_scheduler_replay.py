@@ -126,6 +126,7 @@ class H3SchedulerReplay:
         start: int,
         stop: int,
         include_retake: bool = False,
+        audio_mask: torch.Tensor | None = None,
         reference: PredictFactory,
         edit: PredictFactory,
     ):
@@ -138,6 +139,7 @@ class H3SchedulerReplay:
             start=start,
             stop=stop,
             include_retake=include_retake,
+            audio_mask=audio_mask,
             reference=self._factory(reference),
             edit=self._factory(edit),
         )

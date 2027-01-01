@@ -775,3 +775,41 @@ OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_lsp_iteration.py tests/test_
 ```
 
 CPU 集成测试沿用上文单层模型和种子 1947，用模拟评分依次评审局部编辑和平滑结果。两轮各调用模型 4 次，第二轮达标，返回的最佳视频与独立执行平滑提案逐项一致，音频与原片一致。
+
+## LSP v2 · 动态跟踪 Mask 与音画联合对白局部重绘
+
+在保持默认行为不变（静态框 + 全音轨锁定）的前提下，新增两项按需开启（opt-in）能力：
+
+1. **动态跟踪 Mask（`realizer/lsp_tracker.py` + `box_keyframes` / `mouth_keyframes`）**：
+   - `track_face_and_mouth` 使用 MediaPipe `FaceLandmarker` 逐帧跟踪人脸与嘴部（支持多脸按初始框锁人、EMA 平滑、遮挡置 `occluded: true`），并通过 4D Ramer-Douglas-Peucker 压缩为紧凑 `box_keyframes` 与 `mouth_keyframes`。
+   - `track_object_box` 使用双向多尺度归一化互相关（`cv2.TM_CCOEFF_NORMED`）跟踪任意非人脸局部区域并自动标记遮挡帧。
+   - `engine/h3_lsp_service.py` 新增 `interpolate_box_keyframes` 与 `build_labels_from_track`，`build_person_guide_from_spec` 支持逐时间分箱动态 `mouth_keyframes`。
+2. **时间窗音频解冻（音画联合对白 LSP）**：
+   - `engine/h3_local_repair.py` 新增 `editable_audio_tokens`，按 MiniMax-H3 通道优先布局 `[audio_channels, num_audio_latents]` 将 `[audio_start, audio_stop)` 映射为精确音频潜变量掩膜。
+   - `replay_local`、`H3SchedulerReplay.replay`、`replay_packed_prompt`、`optimize_local` 及 `/v1/videos/lsp-repair`（`unlock_audio` / `audio_window`）支持只解冻对白窗口内的音频潜变量与视频局部共同去噪，窗口外视频与音频潜变量均严格锁定为 `0.0`，并在解码 PCM 边界做 20ms 升余弦平滑拼接。
+
+### 真机 50 层 MiniMax-H3 实测（960×544 · 124 帧 · 24 步 · 第 8 步分叉）
+
+在《茶未凉》车窗告别镜头（`start=20, stop=110`，动态跟踪得 10 个人脸关键帧 + 13 个口型关键帧，100% 覆盖 / 0 遮挡）上，联合开启 12 层 `PersonGuide(identity=0.50, mouth=0.30)`、`prompt_scale=2.5`、P2 `optimize_local(steps=3, max_delta=0.05)` 与对白音频窗 `audio_window=[24, 96)`：
+
+| 指标 | 实测值 | 说明 |
+|---|---|---|
+| 可编辑视频 Token | `2270 / 18870`（12.0%） | 动态紧贴移动人脸与口型轨迹 |
+| 选区外视频潜变量最大误差 | `0.0` | 严格逐项锁定 |
+| 选区内视频潜变量最大变化 | `2.5715` | 显著局部重绘 |
+| 像素背景漂移 `BgMAE` | `0.0719 / 255` | 低于静态框 `0.0833`，相对整镜重拍降 **90.0%** |
+| 像素前景变化 `FgMAE` | `2.6082 / 255` | 前后景选择比 **36.3×** |
+| 可编辑音频 Token（`[24, 96)`） | `242 / 414` | 仅解冻对白窗口 |
+| 窗口外音频潜变量最大误差 | `0.0` | 严格逐项锁定 |
+| 窗口内音频潜变量最大变化 | `0.5324` | 音画联合重绘生效（窗口内 PCM 最大变化 `0.1859`） |
+| P2 `optimize_local` | 3/3 步接受（`0.109s`） | 总损失 `0.01861 → 0.01782`，边界损失 `0.00298 → 0.00288` |
+| 峰值显存 | `56.26 GiB` | 单卡 FP8 FastH3 + VAE 解码 |
+
+验证命令：
+
+```bash
+python -m pytest -v tests/test_lsp_tracker.py tests/test_lsp_api.py
+python -m pytest -v -rs tests/test_h3_local_repair.py tests/test_h3_latent_opt.py \
+  tests/test_h3_lsp_service.py tests/test_h3_packed_replay.py \
+  tests/test_h3_scheduler_replay.py tests/test_h3_lsp_program.py tests/test_h3_lsp_iteration.py
+```
