@@ -704,3 +704,42 @@ OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_lsp_program.py tests/test_h3
 ```
 
 沿用上一节的 CPU 模型和输入。1947、1948、1949 三个种子各有 2 个可编辑格，实测各调用模型 4 次。三路视频张量与直接调用回放和优化函数逐项相等，音频保持原样。另测切换区域、缩短时间窗和半强度插值，仅选中的 1 个格发生变化。以上仅验证执行约束，未评测真实镜头的修复效果。
+
+## P2 · 可选的多目标潜变量损失
+
+沿用上文同一次回放的 reference 和 local。仅可信调用方可给 optimize_local 传 goals，受限 JSON 入口不接受监督张量或权重。各权重独立取 [0, 1]，默认全零，保持原空间损失、步长和报告格式。只需提供已开启项的数据。以下示例同时开启五项。
+
+```python
+from h3_latent_losses import LatentGoals
+from h3_latent_opt import optimize_local
+
+goals = LatentGoals(
+    identity=0.5, face=face_mask,
+    lip_sync=0.01, mouth=mouth_mask, lip_axis=axis, lip_target=curve,
+    motion=0.25, geometry=0.25, geometry_pairs=links, protection=1,
+)
+optimized, report = optimize_local(
+    reference, local, labels=run["labels"], video_shape=run["video_shape"],
+    start=run["start"], stop=run["stop"], steps=3, max_delta=0.01, goals=goals,
+)
+```
+
+所有监督张量放在 CPU。以 project_labels 返回的网格 [T,H,W] 为准，时间格与原始视频帧的对应关系取其第二个返回值。掩膜必须非空且只选可编辑格。
+
+| 项 | 输入与计算 |
+|---|---|
+| identity | face 为 bool 网格。对选中行计算与原片潜向量的平均余弦距离，原片方向须有效。 |
+| lip_sync | mouth 为 bool 网格，至少覆盖两个时间格。用预先校准的 float32 单位向量 lip_axis [96] 投影嘴部潜向量，按时间格取均值，与原音轨对齐的开口目标 lip_target [T] 计算均方差。仅统计嘴部可见的时间格。 |
+| motion | 在相邻时间格同一位置且两端均可编辑时，匹配原片的时间一阶差分，计算均方差。 |
+| geometry | geometry_pairs 为 int64 [N,2]，每行给出同一可见表面点在较早和较晚时间格的展平索引 (t*H+y)*W+x。由调用方按深度和相机投影筛除遮挡，两端必须可编辑。匹配原片沿对应点的特征差分。 |
+| protection | 标签 2 本身始终锁定。对其四邻域内去重后的可编辑格计算相对原片的均方差。若该项上升，拒绝本步，即使整体边界误差下降。 |
+
+启用任一项后，losses 为原空间均方差加各项加权和。weights 记录非零权重，components 记录初始及各接受步的未加权分项。每步将梯度按最大绝对分量归一化后乘 max_delta / steps，沿用累计限幅、原精度检查及边界回退。步数只计本次优化。监督数据不参与求导，另行留档其版本、曲线校准和投影来源。
+
+这些损失是潜空间代理指标。身份项依赖原片脸部可信，唇音项需要调用方提供与当前模型匹配的投影轴和同尺度目标曲线，代码不从音频自动估计二者。仍需解码后评测身份和同步。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_latent_opt.py tests/test_h3_packed_replay.py
+```
+
+沿用上文 CPU 随机权重模型和输入种子 1947、1948、1949。左列用作脸和嘴部，右列标为保护区，几何对应为左列跨时间格的点对。用原片第一个通道合成开口目标，仅验证计算路径。三个种子均降低加权损失，边界误差未增加，累计分量改动不超过 0.01，保护区及音频逐项不变。
