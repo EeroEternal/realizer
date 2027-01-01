@@ -35,6 +35,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -960,6 +961,7 @@ class OmniClient:
 
         self.expected_profile: tuple[str, str] | None = None
         self.camera_rays: dict | None = None
+        self.lsp_checkpoint: dict[str, Any] | None = None
 
     async def require_profile(self, partition: str, quality: str) -> tuple[int, float]:
         """Fail closed before uploading media to a profiled FastH3 worker."""
@@ -1062,6 +1064,8 @@ class OmniClient:
             extra_params["consistency_cache_config"] = clamped.consistency_cache_config
         if clamped.mid_preview_config and clamped.mid_preview_config.get("enabled"):
             extra_params["mid_preview_config"] = clamped.mid_preview_config
+        if self.lsp_checkpoint and self.lsp_checkpoint.get("enabled"):
+            extra_params["lsp_checkpoint"] = self.lsp_checkpoint
 
         data: dict[str, str] = {
             "prompt": prompt,
@@ -1175,6 +1179,7 @@ class OmniClient:
                 "quality": response.headers.get("X-H3-Quality"),
                 "head_adapter": response.headers.get("X-H3-Head-Adapter"),
                 "camera": response.headers.get("X-H3-Camera"),
+                "lsp_checkpoint_key": response.headers.get("X-LSP-Checkpoint-Key"),
             },
             denoise_trace=denoise_trace,
         )
@@ -1271,6 +1276,95 @@ class OmniClient:
     async def download(self, url: str, dest: str | Path) -> Path:
         return _copy_local_file(url, dest)
 
+    async def list_lsp_checkpoints(self) -> dict[str, Any]:
+        try:
+            response = await self._client.get(self._url("/v1/lsp/checkpoints"), timeout=15)
+        except httpx.HTTPError as exc:
+            raise H3Error(f"failed to list LSP checkpoints: {exc}") from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+        return _safe_json(response)
+
+    async def delete_lsp_checkpoint(self, key: str) -> dict[str, Any]:
+        if not key or "/" in key or ".." in key:
+            raise H3Error("invalid checkpoint key")
+        try:
+            response = await self._client.delete(self._url(f"/v1/lsp/checkpoints/{key}"), timeout=15)
+        except httpx.HTTPError as exc:
+            raise H3Error(f"failed to delete LSP checkpoint: {exc}") from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+        return _safe_json(response)
+
+    async def lsp_repair(
+        self,
+        *,
+        checkpoint_key: str,
+        start_frame: int,
+        stop_frame: int,
+        box: list[float] | None = None,
+        labels_path: Path | None = None,
+        protected_boxes: list[list[float]] | None = None,
+        occluded_boxes: list[list[float]] | None = None,
+        edit_prompt: str | None = None,
+        prompt_scale: float = 1.0,
+        person_guide: dict[str, Any] | None = None,
+        optimize: dict[str, Any] | None = None,
+        include_retake: bool = False,
+    ) -> tuple[Path, dict[str, Any]]:
+        data: dict[str, str] = {
+            "checkpoint_key": checkpoint_key,
+            "start_frame": str(int(start_frame)),
+            "stop_frame": str(int(stop_frame)),
+            "prompt_scale": str(float(prompt_scale)),
+            "include_retake": "true" if include_retake else "false",
+        }
+        if box is not None:
+            data["box"] = json.dumps(box)
+        if protected_boxes:
+            data["protected_boxes"] = json.dumps(protected_boxes)
+        if occluded_boxes:
+            data["occluded_boxes"] = json.dumps(occluded_boxes)
+        if edit_prompt:
+            data["edit_prompt"] = edit_prompt
+        if person_guide:
+            data["person_guide"] = json.dumps(person_guide)
+        if optimize:
+            data["optimize"] = json.dumps(optimize)
+
+        files = None
+        if labels_path is not None:
+            p = Path(labels_path)
+            if not p.is_file():
+                raise H3Error(f"labels_npy file not found: {p}")
+            files = [("labels_npy", (p.name, p.read_bytes(), "application/octet-stream"))]
+
+        try:
+            response = await self._client.post(
+                self._url("/v1/videos/lsp-repair"), data=data, files=files
+            )
+        except httpx.HTTPError as exc:
+            raise H3Error(f"LSP repair request failed: {exc}", uncertain=True) from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+
+        clip_id = f"lsp-{uuid.uuid4().hex[:10]}"
+        out_path = self.settings.clips_dir / f"{clip_id}.mp4"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(".mp4.tmp")
+        tmp.write_bytes(response.content)
+        tmp.replace(out_path)
+
+        audit: dict[str, Any] = {}
+        raw_audit = response.headers.get("X-LSP-Audit")
+        if raw_audit:
+            try:
+                audit = json.loads(raw_audit)
+            except ValueError:
+                audit = {"raw": raw_audit[:400]}
+        audit["clip_id"] = clip_id
+        return out_path, audit
+
 
 class MockH3:
     """Offline stand-in that renders a synthetic clip with ffmpeg.
@@ -1337,6 +1431,95 @@ class MockH3:
 
     async def download(self, url: str, dest: str | Path) -> Path:
         return _copy_local_file(url, dest)
+
+    async def list_lsp_checkpoints(self) -> dict[str, Any]:
+        try:
+            response = await self._client.get(self._url("/v1/lsp/checkpoints"), timeout=15)
+        except httpx.HTTPError as exc:
+            raise H3Error(f"failed to list LSP checkpoints: {exc}") from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+        return _safe_json(response)
+
+    async def delete_lsp_checkpoint(self, key: str) -> dict[str, Any]:
+        if not key or "/" in key or ".." in key:
+            raise H3Error("invalid checkpoint key")
+        try:
+            response = await self._client.delete(self._url(f"/v1/lsp/checkpoints/{key}"), timeout=15)
+        except httpx.HTTPError as exc:
+            raise H3Error(f"failed to delete LSP checkpoint: {exc}") from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+        return _safe_json(response)
+
+    async def lsp_repair(
+        self,
+        *,
+        checkpoint_key: str,
+        start_frame: int,
+        stop_frame: int,
+        box: list[float] | None = None,
+        labels_path: Path | None = None,
+        protected_boxes: list[list[float]] | None = None,
+        occluded_boxes: list[list[float]] | None = None,
+        edit_prompt: str | None = None,
+        prompt_scale: float = 1.0,
+        person_guide: dict[str, Any] | None = None,
+        optimize: dict[str, Any] | None = None,
+        include_retake: bool = False,
+    ) -> tuple[Path, dict[str, Any]]:
+        data: dict[str, str] = {
+            "checkpoint_key": checkpoint_key,
+            "start_frame": str(int(start_frame)),
+            "stop_frame": str(int(stop_frame)),
+            "prompt_scale": str(float(prompt_scale)),
+            "include_retake": "true" if include_retake else "false",
+        }
+        if box is not None:
+            data["box"] = json.dumps(box)
+        if protected_boxes:
+            data["protected_boxes"] = json.dumps(protected_boxes)
+        if occluded_boxes:
+            data["occluded_boxes"] = json.dumps(occluded_boxes)
+        if edit_prompt:
+            data["edit_prompt"] = edit_prompt
+        if person_guide:
+            data["person_guide"] = json.dumps(person_guide)
+        if optimize:
+            data["optimize"] = json.dumps(optimize)
+
+        files = None
+        if labels_path is not None:
+            p = Path(labels_path)
+            if not p.is_file():
+                raise H3Error(f"labels_npy file not found: {p}")
+            files = [("labels_npy", (p.name, p.read_bytes(), "application/octet-stream"))]
+
+        try:
+            response = await self._client.post(
+                self._url("/v1/videos/lsp-repair"), data=data, files=files
+            )
+        except httpx.HTTPError as exc:
+            raise H3Error(f"LSP repair request failed: {exc}", uncertain=True) from exc
+        if response.status_code >= 400:
+            raise H3Error(f"HTTP {response.status_code}: {response.text[:300]}", http_status=response.status_code)
+
+        clip_id = f"lsp-{uuid.uuid4().hex[:10]}"
+        out_path = self.settings.clips_dir / f"{clip_id}.mp4"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(".mp4.tmp")
+        tmp.write_bytes(response.content)
+        tmp.replace(out_path)
+
+        audit: dict[str, Any] = {}
+        raw_audit = response.headers.get("X-LSP-Audit")
+        if raw_audit:
+            try:
+                audit = json.loads(raw_audit)
+            except ValueError:
+                audit = {"raw": raw_audit[:400]}
+        audit["clip_id"] = clip_id
+        return out_path, audit
 
 
 def build_h3(settings: Settings):

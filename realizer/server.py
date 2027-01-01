@@ -142,6 +142,22 @@ class CinemaGenerateRequest(BaseModel):
     session_id: str | None = None
 
 
+class CinemaLspRepairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_key: str = Field(min_length=1, max_length=64)
+    start_frame: int = Field(ge=0)
+    stop_frame: int = Field(gt=0)
+    box: list[float] | None = None
+    protected_boxes: list[list[float]] | None = None
+    occluded_boxes: list[list[float]] | None = None
+    edit_prompt: str | None = None
+    prompt_scale: float = Field(default=1.0, gt=0.0, le=4.0)
+    person_guide: dict[str, Any] | None = None
+    optimize: dict[str, Any] | None = None
+    include_retake: bool = False
+
+
 def _resolve_cinema_provider(provider: str | None, settings: Settings) -> str:
     if provider and provider != "auto":
         if provider not in BACKEND_CAPABILITIES:
@@ -419,6 +435,76 @@ def create_app(
             "shot": shot.model_dump(mode="json"),
             "compiled": compiled.model_dump(mode="json"),
         }
+
+    def _omni_client():
+        from .h3 import OmniClient
+
+        return OmniClient(settings)
+
+    @app.get("/api/cinema/lsp/checkpoints")
+    async def cinema_lsp_checkpoints() -> dict:
+        from .h3 import H3Error
+
+        client = _omni_client()
+        try:
+            return await client.list_lsp_checkpoints()
+        except H3Error as exc:
+            raise HTTPException(status_code=exc.http_status or 502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.delete("/api/cinema/lsp/checkpoints/{key}")
+    async def cinema_lsp_delete_checkpoint(key: str) -> dict:
+        from .h3 import H3Error
+
+        client = _omni_client()
+        try:
+            return await client.delete_lsp_checkpoint(key)
+        except H3Error as exc:
+            raise HTTPException(status_code=exc.http_status or 400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post("/api/cinema/lsp/repair")
+    async def cinema_lsp_repair(body: CinemaLspRepairRequest) -> dict:
+        from .h3 import H3Error
+
+        if body.stop_frame <= body.start_frame:
+            raise HTTPException(status_code=422, detail="stop_frame must be greater than start_frame")
+        client = _omni_client()
+        try:
+            out_path, audit = await client.lsp_repair(
+                checkpoint_key=body.checkpoint_key,
+                start_frame=body.start_frame,
+                stop_frame=body.stop_frame,
+                box=body.box,
+                protected_boxes=body.protected_boxes,
+                occluded_boxes=body.occluded_boxes,
+                edit_prompt=body.edit_prompt,
+                prompt_scale=body.prompt_scale,
+                person_guide=body.person_guide,
+                optimize=body.optimize,
+                include_retake=body.include_retake,
+            )
+        except H3Error as exc:
+            raise HTTPException(status_code=exc.http_status or 502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+        clip_id = out_path.stem
+        return {
+            "clip_id": clip_id,
+            "clip_url": f"/api/cinema/lsp/clips/{clip_id}",
+            "audit": audit,
+        }
+
+    @app.get("/api/cinema/lsp/clips/{clip_id}")
+    async def cinema_lsp_clip(clip_id: str) -> FileResponse:
+        if not clip_id.startswith("lsp-") or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in clip_id):
+            raise HTTPException(status_code=400, detail="invalid clip_id")
+        clip_path = (settings.clips_dir / f"{clip_id}.mp4").resolve()
+        if clip_path.parent != settings.clips_dir.resolve() or not clip_path.is_file():
+            raise HTTPException(status_code=404, detail="LSP clip not found")
+        return FileResponse(clip_path, media_type="video/mp4")
 
     @app.get("/api/health")
     async def health() -> dict:
