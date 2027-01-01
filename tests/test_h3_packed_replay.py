@@ -446,3 +446,29 @@ def test_shot_iteration_uses_actual_cost_and_retains_optimized_best(packed):
     assert torch.equal(result.original[0], original[0])
     assert torch.equal(result.best[0], optimized[0])
     assert torch.equal(result.best[1], original[1])
+
+
+def test_person_guide_multi_layer_and_validation(packed, tracked):
+    guide = PersonGuide(tracked, 0, (0, 2, 4), identity=0.25, mouth=0.5)
+    prepared = guide.prepare(packed["labels"], 2, 5, torch.arange(6, 10), 5)
+    assert set(prepared.keys()) == {0, 2, 4}
+    assert prepared[0] is prepared[2] is prepared[4]
+    assert len(prepared[0]) == 2
+    for bad_layer in ([], (), (0, 0), (True,), (0, 5), (-1, 0), "0"):
+        bad = PersonGuide(tracked, 0, bad_layer, identity=0.25)
+        with pytest.raises(ValueError, match="layer"):
+            bad.prepare(packed["labels"], 2, 5, torch.arange(6, 10), 5)
+
+
+def test_prompt_scale_amplifies_local_edit_and_validates(packed):
+    advance(packed, 0)
+    ref1, local1 = replay_packed_prompt(**packed, prompt_scale=1.0)
+    ref2, local2 = replay_packed_prompt(**packed, prompt_scale=2.5)
+    assert torch.equal(ref1[0], ref2[0])
+    assert torch.equal(ref1[1], ref2[1])
+    assert torch.equal(local2[0][1::2], ref2[0][1::2])
+    assert torch.equal(local2[1], ref2[1])
+    assert not torch.equal(local2[0][::2], local1[0][::2])
+    for bad in (0, -1.0, 4.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="prompt_scale"):
+            replay_packed_prompt(**packed, prompt_scale=bad)
