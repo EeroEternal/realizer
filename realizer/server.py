@@ -149,12 +149,15 @@ class CinemaLspRepairRequest(BaseModel):
     start_frame: int = Field(ge=0)
     stop_frame: int = Field(gt=0)
     box: list[float] | None = None
+    box_keyframes: list[dict[str, Any]] | None = None
     protected_boxes: list[list[float]] | None = None
     occluded_boxes: list[list[float]] | None = None
     edit_prompt: str | None = None
     prompt_scale: float = Field(default=1.0, gt=0.0, le=4.0)
     person_guide: dict[str, Any] | None = None
     optimize: dict[str, Any] | None = None
+    unlock_audio: bool = False
+    audio_window: list[int] | None = None
     include_retake: bool = False
 
 
@@ -478,12 +481,15 @@ def create_app(
                 start_frame=body.start_frame,
                 stop_frame=body.stop_frame,
                 box=body.box,
+                box_keyframes=body.box_keyframes,
                 protected_boxes=body.protected_boxes,
                 occluded_boxes=body.occluded_boxes,
                 edit_prompt=body.edit_prompt,
                 prompt_scale=body.prompt_scale,
                 person_guide=body.person_guide,
                 optimize=body.optimize,
+                unlock_audio=body.unlock_audio,
+                audio_window=body.audio_window,
                 include_retake=body.include_retake,
             )
         except H3Error as exc:

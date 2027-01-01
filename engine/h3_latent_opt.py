@@ -44,6 +44,7 @@ def optimize_local(
     steps: int = 3,
     device: torch.device = _CPU,
     goals: LatentGoals = _DISABLED,
+    audio_mask: torch.Tensor | None = None,
 ) -> tuple[Sample, dict]:
     """Return a third CPU candidate and scalar diagnostics, leaving both inputs intact.
 
@@ -75,15 +76,32 @@ def optimize_local(
     editable = grid.flatten() == 1
     if not torch.equal(video[~editable], base[~editable]):
         raise ValueError("local replay changed protected video")
-    if (sound is not None or audio is not None) and (
-        sound is None
-        or audio is None
-        or sound.device.type != "cpu"
-        or audio.device.type != "cpu"
-        or audio.dtype != sound.dtype
-        or not torch.equal(sound, audio)
-    ):
-        raise ValueError("local replay changed reference audio")
+    if sound is not None or audio is not None:
+        if (
+            sound is None
+            or audio is None
+            or sound.device.type != "cpu"
+            or audio.device.type != "cpu"
+            or audio.dtype != sound.dtype
+            or audio.shape != sound.shape
+        ):
+            raise ValueError("local replay changed reference audio")
+        if audio_mask is None:
+            if not torch.equal(sound, audio):
+                raise ValueError("local replay changed reference audio")
+        else:
+            if (
+                not isinstance(audio_mask, torch.Tensor)
+                or audio_mask.dtype != torch.bool
+                or audio_mask.ndim != 2
+                or audio_mask.shape != (sound.shape[0], 1)
+            ):
+                raise ValueError("audio_mask must be bool [audio_rows, 1]")
+            protected_audio = ~audio_mask.cpu().squeeze(1)
+            if protected_audio.any() and not torch.equal(
+                sound[protected_audio], audio[protected_audio]
+            ):
+                raise ValueError("local replay changed protected outside-window audio")
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)

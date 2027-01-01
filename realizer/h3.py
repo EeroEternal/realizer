@@ -1303,6 +1303,7 @@ class OmniClient:
         start_frame: int,
         stop_frame: int,
         box: list[float] | None = None,
+        box_keyframes: list[dict[str, Any]] | None = None,
         labels_path: Path | None = None,
         protected_boxes: list[list[float]] | None = None,
         occluded_boxes: list[list[float]] | None = None,
@@ -1310,6 +1311,8 @@ class OmniClient:
         prompt_scale: float = 1.0,
         person_guide: dict[str, Any] | None = None,
         optimize: dict[str, Any] | None = None,
+        unlock_audio: bool = False,
+        audio_window: list[int] | tuple[int, int] | None = None,
         include_retake: bool = False,
     ) -> tuple[Path, dict[str, Any]]:
         data: dict[str, str] = {
@@ -1317,10 +1320,15 @@ class OmniClient:
             "start_frame": str(int(start_frame)),
             "stop_frame": str(int(stop_frame)),
             "prompt_scale": str(float(prompt_scale)),
+            "unlock_audio": "true" if unlock_audio else "false",
             "include_retake": "true" if include_retake else "false",
         }
         if box is not None:
             data["box"] = json.dumps(box)
+        if box_keyframes is not None:
+            data["box_keyframes"] = json.dumps(box_keyframes)
+        if audio_window is not None:
+            data["audio_window"] = json.dumps(list(audio_window))
         if protected_boxes:
             data["protected_boxes"] = json.dumps(protected_boxes)
         if occluded_boxes:
@@ -1459,6 +1467,7 @@ class MockH3:
         start_frame: int,
         stop_frame: int,
         box: list[float] | None = None,
+        box_keyframes: list[dict[str, Any]] | None = None,
         labels_path: Path | None = None,
         protected_boxes: list[list[float]] | None = None,
         occluded_boxes: list[list[float]] | None = None,
@@ -1466,6 +1475,8 @@ class MockH3:
         prompt_scale: float = 1.0,
         person_guide: dict[str, Any] | None = None,
         optimize: dict[str, Any] | None = None,
+        unlock_audio: bool = False,
+        audio_window: list[int] | tuple[int, int] | None = None,
         include_retake: bool = False,
     ) -> tuple[Path, dict[str, Any]]:
         data: dict[str, str] = {
@@ -1473,10 +1484,15 @@ class MockH3:
             "start_frame": str(int(start_frame)),
             "stop_frame": str(int(stop_frame)),
             "prompt_scale": str(float(prompt_scale)),
+            "unlock_audio": "true" if unlock_audio else "false",
             "include_retake": "true" if include_retake else "false",
         }
         if box is not None:
             data["box"] = json.dumps(box)
+        if box_keyframes is not None:
+            data["box_keyframes"] = json.dumps(box_keyframes)
+        if audio_window is not None:
+            data["audio_window"] = json.dumps(list(audio_window))
         if protected_boxes:
             data["protected_boxes"] = json.dumps(protected_boxes)
         if occluded_boxes:
