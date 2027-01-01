@@ -743,3 +743,35 @@ OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_latent_opt.py tests/test_h3_
 ```
 
 沿用上文 CPU 随机权重模型和输入种子 1947、1948、1949。左列用作脸和嘴部，右列标为保护区，几何对应为左列跨时间格的点对。用原片第一个通道合成开口目标，仅验证计算路径。三个种子均降低加权损失，边界误差未增加，累计分量改动不超过 0.01，保护区及音频逐项不变。
+
+## P2 · 单镜有限轮次与回退
+
+离线入口 `engine/h3_lsp_iteration.py` 默认关闭。每镜一次调用，使用同一检查点、模型、种子、提示和区域表。传入已保存的无修改回放 CPU 样本 original，及上文受限执行示例中的 inputs、regions。每轮独立回放，核对原片视频和音频张量完全一致后再评审。若不一致，停止并保留此前结果。
+
+以下用两组模拟评审演示第二轮目标分达标但质量退化时的回退。实际使用时由可信调用方在 review 中解码候选副本，按与原片相同的预登记标准打分。提案只能提供受限 JSON，不能指定分数、评审函数或总预算。
+
+```python
+import json
+from h3_lsp_iteration import Review, iterate_shot
+from h3_lsp_program import Limits
+
+reviews = iter([Review(0.6, 0.9, (True, True)), Review(0.95, 0.8, (True, True))])
+result = iterate_shot(
+    original, [json.dumps(json.loads(source) | {"strength": 0.5}), source],
+    baseline_score=0.2, baseline_quality=0.85, target=0.9,
+    max_rounds=5, prediction_budget=12, review=lambda sample: next(reviews),
+    regions=regions, limits=Limits(6, max_steps=3, max_delta=0.01), **inputs,
+)
+assert result.audit["best_round"] == 1
+assert result.audit["stop_reason"] == "regression"
+```
+
+- 每镜限 1 至 5 轮。每次执行前核算双分支实际所需的前向次数，剩余额度不足时不再取提案。原片已达标、候选达标、轮次用完或提案耗尽均提前结束。总额度只计循环内的回放，原片准备、候选解码与评审另计。每轮内部的梯度步数仍受 Limits 限制。
+- 普通提案评 local，平滑提案评 optimized。score 为修复目标分，quality 为保留质量分，均在 [0, 1] 内且越高越好。相对当前最佳（初始为原片）任一分下降就停止并回退。只有全票通过、目标分严格提高且质量不降才更新最佳。同分保留先前结果。
+- votes 至少一票，True 表示通过。全票否决即停止。意见不一致时优先停止并标记 manual_review，另存争议样本 disputed，不替换 best。结果中的 original 和 best 均为内存样本，best_round 为 0 表示回退到原片。audit 包含各轮程序、成本、评审、采纳情况与停止原因，可序列化为 JSON。入口不覆盖或发布素材。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q tests/test_h3_lsp_iteration.py tests/test_h3_lsp_program.py tests/test_h3_packed_replay.py
+```
+
+CPU 集成测试沿用上文单层模型和种子 1947，用模拟评分依次评审局部编辑和平滑结果。两轮各调用模型 4 次，第二轮达标，返回的最佳视频与独立执行平滑提案逐项一致，音频与原片一致。

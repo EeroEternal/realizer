@@ -403,3 +403,46 @@ def test_joint_losses_on_packed_replay(packed):
     assert torch.equal(video[1::2], reference[0][1::2])
     assert torch.equal(audio, reference[1])
     assert all(p.grad is None for p in packed["transformer"].parameters())
+
+
+@torch.inference_mode()
+def test_shot_iteration_uses_actual_cost_and_retains_optimized_best(packed):
+    from h3_lsp_iteration import Review, iterate_shot
+
+    advance(packed, 0)
+    run = _program_run(packed)
+    plan = {
+        "op": "local_prompt",
+        "region": "face",
+        "start": 0,
+        "stop": 5,
+        "strength": 1,
+        "predictions": 6,
+    }
+    smooth = json.dumps(
+        plan | {"op": "local_prompt_smooth", "steps": 3, "max_delta": 0.01}
+    )
+    original, local, optimized, _ = execute_program(smooth, **run)
+    assert not torch.equal(local[0], optimized[0])
+    scores = iter([0.6, 0.95])
+    calls = []
+    with packed["transformer"].register_forward_pre_hook(
+        lambda module, args: calls.append(1)
+    ):
+        result = iterate_shot(
+            original,
+            [json.dumps(plan), smooth, "invalid"],
+            baseline_score=0.1,
+            baseline_quality=0.9,
+            target=0.9,
+            prediction_budget=8,
+            review=lambda _: Review(next(scores), 0.9, (True,)),
+            **run,
+        )
+    assert result.audit["stop_reason"] == "target"
+    assert result.audit["best_round"] == 2
+    assert result.audit["predictions"] == len(calls) == 8
+    assert "optimization" in result.audit["rounds"][1]
+    assert torch.equal(result.original[0], original[0])
+    assert torch.equal(result.best[0], optimized[0])
+    assert torch.equal(result.best[1], original[1])

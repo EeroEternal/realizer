@@ -79,6 +79,12 @@ def _parse(source, limits):
     return plan
 
 
+def replay_cost(scheduler, index):
+    if type(index) is not int or not 0 <= index < len(scheduler.timesteps):
+        raise ValueError("invalid replay index")
+    return 2 * (len(scheduler.timesteps) - index)
+
+
 @torch.no_grad()
 def execute_program(
     source: str,
@@ -111,9 +117,7 @@ def execute_program(
         or not 0 <= start <= first < last <= stop <= video_shape[0]
     ):
         raise ValueError("invalid label shape or edit window")
-    if type(index) is not int or not 0 <= index < len(scheduler.timesteps):
-        raise ValueError("invalid replay index")
-    predictions = 2 * (len(scheduler.timesteps) - index)
+    predictions = replay_cost(scheduler, index)
     if predictions > plan["predictions"]:
         raise ValueError("insufficient budget for both replay branches")
 
