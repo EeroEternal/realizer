@@ -26,6 +26,14 @@ from safetensors import safe_open
 from transformers import Qwen3VLForConditionalGeneration
 
 from h3_profiles import profile
+from h3_lsp_service import (
+    LspCheckpointStore,
+    build_labels_from_boxes,
+    build_person_guide_from_spec,
+    capture_pre_step_hook,
+    parse_lsp_checkpoint_request,
+    run_lsp_repair,
+)
 from fast_dit import (
     CONTROL_PROTOCOL_VERSION,
     DenoiseCheckpointManager,
@@ -731,6 +739,8 @@ def main() -> None:
     # Phase 6: bounded server-side KV cache keyed strictly by (model, lora, cache_key)
     server_kv_cache: OrderedDict[tuple[str, str, str], dict[int, dict[str, torch.Tensor]]] = OrderedDict()
     kv_cache_max_entries = 16
+    # Opt-in LSP checkpoint store (single-rank only, default OFF per request)
+    lsp_store = LspCheckpointStore(max_entries=4)
 
     infer_lock = asyncio.Lock()
 
@@ -779,6 +789,7 @@ def main() -> None:
             "world_size": world_size,
             "num_transformer_layers": num_layers,
             "kv_cache_entries": len(server_kv_cache),
+            "lsp_checkpoints": len(lsp_store),
             "fp8": USE_FP8,
             "modes": PROFILE.modes,
             "partition": PROFILE.partition,
@@ -805,6 +816,7 @@ def main() -> None:
                 "supports_spatial_regions": True,
                 "supports_kv_cache": True,
                 "supports_mid_preview": True,
+                "supports_lsp_repair": world_size == 1,
                 "num_transformer_layers": num_layers,
                 "param_ranges": {
                     "duration": [5, 14],
@@ -877,6 +889,20 @@ def main() -> None:
         spatial_regions = parse_spatial_region_rules(extra.get("spatial_regions"), duration) if enable_spatial_regions else []
         kv_req = extra.get("consistency_cache_config") if isinstance(extra.get("consistency_cache_config"), dict) else None
         mid_preview_req = extra.get("mid_preview_config") if isinstance(extra.get("mid_preview_config"), dict) else None
+        try:
+            lsp_capture_enabled, lsp_step_index, lsp_key = parse_lsp_checkpoint_request(
+                extra.get("lsp_checkpoint"),
+                num_steps=max(1, int(num_inference_steps)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if lsp_capture_enabled:
+            if world_size != 1:
+                raise HTTPException(status_code=400, detail="lsp_checkpoint requires single-rank (world_size=1) FastH3")
+            if mid_preview_req and mid_preview_req.get("enabled"):
+                raise HTTPException(status_code=400, detail="lsp_checkpoint cannot be combined with mid_preview_config")
+            if geometry_artifact is not None:
+                raise HTTPException(status_code=400, detail="lsp_checkpoint cannot be combined with geometry guidance")
 
         if (input_reference is not None or last_reference is not None) and ref_uploads:
             raise HTTPException(
@@ -1107,10 +1133,31 @@ def main() -> None:
                 pipe.update_components(scheduler=preview_proxy)
 
             aborted_info: dict[str, Any] | None = None
+            lsp_captured: dict[str, Any] = {}
 
             def _run():
                 try:
                     with torch.no_grad():
+                        if lsp_capture_enabled:
+                            meta = {
+                                "video_shape": (num_frames, int(height), int(width)),
+                                "fps": int(fps),
+                                "base_prompt": prompt,
+                                "model_name": model_name,
+                                "partition": PROFILE.partition,
+                                "task_mode": task_mode,
+                                "keyframe_image": image.copy() if image is not None else None,
+                            }
+                            with capture_pre_step_hook(
+                                pipe,
+                                step_index=lsp_step_index,
+                                store=lsp_store,
+                                key=lsp_key,
+                                meta=meta,
+                            ) as cap_map:
+                                res = pipe(**kwargs)
+                                lsp_captured.update(cap_map)
+                                return res
                         if geometry is not None:
                             with geometry.attach(orig_scheduler):
                                 return pipe(**kwargs)
@@ -1158,6 +1205,7 @@ def main() -> None:
                 "negative_prompt_applied": applied_neg,
                 "kv_cache_status": kv_status,
                 "mid_preview": mid_preview_summary,
+                "lsp_checkpoint": lsp_captured[lsp_key].summary() if lsp_key in lsp_captured else None,
             }
 
             if aborted_info is not None:
@@ -1226,7 +1274,160 @@ def main() -> None:
             headers["X-Mid-Preview-Action"] = (
                 preview_proxy.events[-1]["action"] if preview_proxy.events else "continue"
             )
+        if lsp_key in lsp_captured:
+            headers["X-LSP-Checkpoint-Key"] = lsp_key
         return Response(content=mp4_bytes, media_type="video/mp4", headers=headers)
+
+    @app.get("/v1/lsp/checkpoints")
+    async def list_lsp_checkpoints():
+        return {
+            "supported": world_size == 1,
+            "checkpoints": lsp_store.list_meta(),
+        }
+
+    @app.delete("/v1/lsp/checkpoints/{key}")
+    async def delete_lsp_checkpoint(key: str):
+        if not lsp_store.delete(key):
+            raise HTTPException(status_code=404, detail=f"unknown checkpoint: {key}")
+        return {"deleted": key}
+
+    @app.post("/v1/videos/lsp-repair")
+    async def videos_lsp_repair(
+        checkpoint_key: str = Form(...),
+        start_frame: int = Form(...),
+        stop_frame: int = Form(...),
+        box: str | None = Form(None),
+        protected_boxes: str | None = Form(None),
+        occluded_boxes: str | None = Form(None),
+        edit_prompt: str | None = Form(None),
+        prompt_scale: float = Form(1.0),
+        person_guide: str | None = Form(None),
+        optimize: str | None = Form(None),
+        include_retake: bool = Form(False),
+        labels_npy: UploadFile | None = File(None),
+    ):
+        if world_size != 1:
+            raise HTTPException(status_code=400, detail="LSP repair requires single-rank (world_size=1) FastH3")
+        ckpt = lsp_store.get(checkpoint_key)
+        if ckpt is None:
+            raise HTTPException(status_code=404, detail=f"LSP checkpoint not found: {checkpoint_key}")
+
+        def _parse_json_opt(raw_val: str | None, name: str) -> Any:
+            if not raw_val:
+                return None
+            try:
+                return json.loads(raw_val)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"invalid JSON in {name}") from exc
+
+        box_val = _parse_json_opt(box, "box")
+        prot_val = _parse_json_opt(protected_boxes, "protected_boxes") or []
+        occ_val = _parse_json_opt(occluded_boxes, "occluded_boxes") or []
+        pg_val = _parse_json_opt(person_guide, "person_guide")
+        opt_val = _parse_json_opt(optimize, "optimize")
+
+        try:
+            if labels_npy is not None and labels_npy.filename:
+                raw_bytes = await labels_npy.read()
+                labels_np = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+                if labels_np.dtype != np.uint8 or tuple(labels_np.shape) != ckpt.video_shape:
+                    raise ValueError(f"labels_npy must be uint8 with shape {ckpt.video_shape}")
+            else:
+                if box_val is None:
+                    raise ValueError("either box or labels_npy is required")
+                labels_np = build_labels_from_boxes(
+                    ckpt.video_shape,
+                    int(start_frame),
+                    int(stop_frame),
+                    box=box_val,
+                    protected_boxes=prot_val,
+                    occluded_boxes=occ_val,
+                    reference_frame=pg_val.get("reference_frame") if isinstance(pg_val, dict) else None,
+                    reference_box=pg_val.get("reference_box") if isinstance(pg_val, dict) else None,
+                )
+            labels_t = torch.from_numpy(labels_np)
+            pg_obj = (
+                build_person_guide_from_spec(
+                    pg_val,
+                    labels=labels_t,
+                    start=int(start_frame),
+                    stop=int(stop_frame),
+                    video_shape=ckpt.video_shape,
+                    layer_count=num_layers,
+                )
+                if pg_val
+                else None
+            )
+        except (ValueError, TypeError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        async with infer_lock:
+            def _do_repair():
+                if edit_prompt and edit_prompt.strip() and edit_prompt.strip() != ckpt.base_prompt:
+                    from diffusers.modular_pipelines.modular_pipeline import PipelineState
+
+                    st = PipelineState()
+                    kw_in: dict[str, Any] = {
+                        "prompt": edit_prompt.strip(),
+                        "height": ckpt.video_shape[1],
+                        "width": ckpt.video_shape[2],
+                        "num_frames": ckpt.video_shape[0],
+                    }
+                    if ckpt.keyframe_image is not None:
+                        kw_in["image"] = ckpt.keyframe_image
+                    for param in pipe._blocks.inputs:
+                        if param.name in kw_in:
+                            st.set(param.name, kw_in[param.name], param.kwargs_type)
+                        elif param.name is not None and param.name not in st.values:
+                            st.set(param.name, param.default, param.kwargs_type)
+                    with torch.no_grad():
+                        _, st = pipe.blocks.sub_blocks["before_encode"](pipe, st)
+                        _, st = pipe.blocks.sub_blocks["text_encoder"](pipe, st)
+                    edit_embeds = st.get("prompt_embeds").to(device=device, dtype=ckpt.prompt_embeds.dtype)
+                    if edit_embeds.shape != ckpt.prompt_embeds.shape:
+                        raise ValueError(
+                            f"edit_prompt token layout mismatch: expected {tuple(ckpt.prompt_embeds.shape)}, "
+                            f"got {tuple(edit_embeds.shape)} (keep same token count as base prompt)"
+                        )
+                else:
+                    edit_embeds = ckpt.prompt_embeds.to(device=device)
+
+                return run_lsp_repair(
+                    ckpt,
+                    transformer=fast_tr,
+                    vae=local_vae,
+                    audio_vae=pipe.audio_vae,
+                    pipe=pipe,
+                    edit_prompt_embeds=edit_embeds,
+                    labels=labels_t,
+                    start=int(start_frame),
+                    stop=int(stop_frame),
+                    prompt_scale=float(prompt_scale),
+                    person_guide=pg_obj,
+                    optimize_spec=opt_val,
+                    include_retake=bool(include_retake),
+                    device=device,
+                )
+
+            try:
+                rgb, audio, audit = await asyncio.to_thread(_do_repair)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                torch.cuda.empty_cache()
+
+            mp4_bytes = await asyncio.to_thread(_mux_video_audio, rgb, audio, ckpt.fps)
+
+        return Response(
+            content=mp4_bytes,
+            media_type="video/mp4",
+            headers={
+                "X-Engine": "fast_h3_standalone",
+                "X-Engine-Version": ENGINE_VERSION,
+                "X-LSP-Checkpoint-Key": ckpt.key,
+                "X-LSP-Audit": json.dumps(audit, separators=(",", ":")),
+            },
+        )
 
     print(f"[FastH3] Listening on 0.0.0.0:{PORT}", flush=True)
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")

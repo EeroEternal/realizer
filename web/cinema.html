@@ -297,6 +297,7 @@
         <div class="tab" data-tab="look">灯光 &amp; 色彩 LUT</div>
         <div class="tab" data-tab="elements">演员 &amp; 场景</div>
         <div class="tab" data-tab="diffusion">FastH3 控制</div>
+        <div class="tab" data-tab="lsp">LSP 局部精修</div>
         <div class="tab" data-tab="ir">编译 &amp; IR</div>
       </div>
 
@@ -480,6 +481,68 @@
             <label>Negative Prompt</label>
             <input type="text" id="negPrompt" value="flickering, face drift, distorted hands, oversaturated AI look" />
           </div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-lsp" style="display:none">
+        <div class="group">
+          <div class="group-title">检查点选择 (/api/cinema/lsp/checkpoints)</div>
+          <div class="row">
+            <div class="field" style="flex:2">
+              <label>已缓存检查点 (单卡 FastH3 Opt-In)</label>
+              <select id="lspCkptSelect"><option value="">-- 点击刷新获取检查点 --</option></select>
+            </div>
+            <div class="field" style="flex:0 0 auto; align-self:flex-end;">
+              <button class="btn" id="lspRefreshBtn">刷新</button>
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>起始帧 (start)</label>
+              <input type="number" id="lspStartFrame" value="20" min="0" />
+            </div>
+            <div class="field">
+              <label>结束帧 (stop)</label>
+              <input type="number" id="lspStopFrame" value="110" min="1" />
+            </div>
+          </div>
+          <div class="field">
+            <label>目标区域归一化框 [x0, y0, x1, y1]</label>
+            <input type="text" id="lspBox" value="0.35, 0.20, 0.62, 0.68" />
+          </div>
+          <div class="field">
+            <label>局部编辑提示词 (留空则保持原提示词)</label>
+            <input type="text" id="lspEditPrompt" placeholder="保持与原提示词相同 token 数，或留空仅跑人物引导/优化" />
+          </div>
+          <div class="row">
+            <div class="field">
+              <label>Prompt Scale <b id="lspScaleVal">1.0</b></label>
+              <input type="range" id="lspScale" min="0.5" max="3.5" step="0.25" value="1.0" />
+            </div>
+            <div class="field">
+              <label>参考帧 (PersonGuide)</label>
+              <input type="number" id="lspRefFrame" value="2" min="0" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label><input type="checkbox" id="lspPgEnable" checked /> 启用多层 PersonGuide</label>
+              <input type="text" id="lspPgLayers" value="10,12,14,16,18,20,22,24,26,28,30,32" />
+            </div>
+            <div class="field">
+              <label>身份强度 <b id="lspPgIdVal">0.55</b></label>
+              <input type="range" id="lspPgId" min="0" max="1" step="0.05" value="0.55" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label><input type="checkbox" id="lspOptEnable" checked /> 启用 P2 潜变量梯度微调 (4 步)</label>
+            </div>
+            <div class="field" style="text-align:right;">
+              <button class="btn primary" id="lspRunBtn">执行 LSP 局部精修</button>
+            </div>
+          </div>
+          <div class="compile-box" id="lspAuditBox">等待选择检查点并执行局部精修（不影响原片与原音轨）。</div>
         </div>
       </div>
 
@@ -1188,6 +1251,106 @@ document.getElementById("copyBtn").addEventListener("click", async () => {
 window.addEventListener("resize", drawAll);
 loadCapabilities();
 syncUI();
+
+// LSP Local Repair UI
+const lspScaleEl = document.getElementById("lspScale");
+const lspPgIdEl = document.getElementById("lspPgId");
+lspScaleEl.addEventListener("input", () => {
+  document.getElementById("lspScaleVal").textContent = Number(lspScaleEl.value).toFixed(2);
+});
+lspPgIdEl.addEventListener("input", () => {
+  document.getElementById("lspPgIdVal").textContent = Number(lspPgIdEl.value).toFixed(2);
+});
+
+async function refreshLspCheckpoints() {
+  const sel = document.getElementById("lspCkptSelect");
+  const box = document.getElementById("lspAuditBox");
+  try {
+    const res = await fetch("/api/cinema/lsp/checkpoints");
+    const data = await res.json();
+    if (!res.ok) {
+      box.innerHTML = `<div class="err">读取检查点失败: ${data.detail || res.status}</div>`;
+      return;
+    }
+    const list = data.checkpoints || [];
+    if (!list.length) {
+      sel.innerHTML = `<option value="">-- 暂无缓存检查点 (生成时开启 lsp_checkpoint) --</option>`;
+      return;
+    }
+    sel.innerHTML = list
+      .map((c) => `<option value="${c.key}">${c.key} · step ${c.step_index}/${c.total_steps} · ${c.width}x${c.height} (${c.frames}f)</option>`)
+      .join("");
+  } catch (err) {
+    box.innerHTML = `<div class="err">无法连接 FastH3 LSP 服务</div>`;
+  }
+}
+
+document.getElementById("lspRefreshBtn").addEventListener("click", refreshLspCheckpoints);
+document.getElementById("lspRunBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("lspRunBtn");
+  const boxEl = document.getElementById("lspAuditBox");
+  const ckptKey = document.getElementById("lspCkptSelect").value;
+  if (!ckptKey) {
+    showToast("请先选择一个已缓存的 LSP 检查点");
+    return;
+  }
+  const coords = document.getElementById("lspBox").value.split(",").map((x) => Number(x.trim()));
+  if (coords.length !== 4 || coords.some((x) => !Number.isFinite(x))) {
+    showToast("目标区域框格式应为 x0, y0, x1, y1");
+    return;
+  }
+  const payload = {
+    checkpoint_key: ckptKey,
+    start_frame: Number(document.getElementById("lspStartFrame").value),
+    stop_frame: Number(document.getElementById("lspStopFrame").value),
+    box: coords,
+    prompt_scale: Number(lspScaleEl.value),
+  };
+  const editPrompt = document.getElementById("lspEditPrompt").value.trim();
+  if (editPrompt) payload.edit_prompt = editPrompt;
+  if (document.getElementById("lspPgEnable").checked) {
+    const layers = document.getElementById("lspPgLayers").value
+      .split(",").map((x) => parseInt(x.trim(), 10)).filter((x) => Number.isInteger(x));
+    payload.person_guide = {
+      reference_frame: Number(document.getElementById("lspRefFrame").value),
+      layers,
+      identity: Number(lspPgIdEl.value),
+      mouth: 0.0,
+    };
+  }
+  if (document.getElementById("lspOptEnable").checked) {
+    payload.optimize = { enabled: true, steps: 4, max_delta: 0.05, identity: 0.5, motion: 0.25, protection: 1.0 };
+  }
+  btn.disabled = true;
+  boxEl.textContent = "正在执行 LSP 局部精修...";
+  try {
+    const res = await fetch("/api/cinema/lsp/repair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      boxEl.innerHTML = `<div class="err">精修失败 (${res.status}): ${data.detail}</div>`;
+      return;
+    }
+    const a = data.audit || {};
+    boxEl.innerHTML = `
+      <div class="ok">精修完成 (${a.e2e_seconds ?? "?"}s · VRAM ${a.peak_vram_gb ?? "?"}GB)</div>
+      <div>可编辑潜格: <b>${a.editable_tokens}/${a.total_tokens}</b> · 外部潜差: <b>${a.outside_latent_max_abs}</b> · 音频潜差: <b>${a.audio_latent_max_abs}</b></div>
+    `;
+    const vid = document.getElementById("clipPlayer");
+    vid.src = `${data.clip_url}?t=${Date.now()}`;
+    document.getElementById("modeClipBtn").disabled = false;
+    showViewfinderMode(true);
+    vid.play().catch(() => {});
+    showToast("LSP 局部精修完成！");
+  } catch (err) {
+    boxEl.innerHTML = `<div class="err">请求异常: ${err}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
 </script>
 </body>
 </html>
