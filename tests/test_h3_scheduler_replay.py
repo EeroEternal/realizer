@@ -1,3 +1,4 @@
+import inspect
 import sys
 from pathlib import Path
 
@@ -10,12 +11,23 @@ Scheduler = pytest.importorskip(
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 from h3_scheduler_replay import H3SchedulerReplay
 
+_INIT_PARAMS = inspect.signature(Scheduler.__init__).parameters
+_STEP_HAS_GENERATOR = "generator" in inspect.signature(Scheduler.step).parameters
+_HAS_STOCHASTIC = "stochastic_sampling" in _INIT_PARAMS
+
 
 def setup_joint(stochastic=False, seed=1947):
-    video = Scheduler(
-        shift=3, shift_provided_sigmas=True, stochastic_sampling=stochastic
-    )
-    audio = Scheduler(shift=2, stochastic_sampling=stochastic)
+    if stochastic and not _HAS_STOCHASTIC:
+        pytest.skip("MiniMaxH3Scheduler does not support stochastic_sampling")
+    video_kwargs = {"shift": 3}
+    audio_kwargs = {"shift": 2}
+    if "shift_provided_sigmas" in _INIT_PARAMS:
+        video_kwargs["shift_provided_sigmas"] = True
+    if _HAS_STOCHASTIC:
+        video_kwargs["stochastic_sampling"] = stochastic
+        audio_kwargs["stochastic_sampling"] = stochastic
+    video = Scheduler(**video_kwargs)
+    audio = Scheduler(**audio_kwargs)
     video.set_timesteps(sigmas=[1, 0.75, 0.42, 0.1, 0])
     audio.set_timesteps(5)
     return {
@@ -37,9 +49,10 @@ def continuous(state):
     v, a = state["scheduler"], state["audio_scheduler"]
     vt, at = v.timesteps[i], a.timesteps[i]
     dv, da = velocities(i, vt, at, state["video"], state["audio"])
+    step_kwargs = {"generator": state["generator"]} if _STEP_HAS_GENERATOR else {}
     for name, sched, t, pred in (("video", v, vt, dv), ("audio", a, at, da)):
         state[name] = sched.step(
-            pred.float(), t, state[name], generator=state["generator"]
+            pred.float(), t, state[name], **step_kwargs
         ).prev_sample
     state["index"] += 1
 
@@ -86,7 +99,7 @@ def test_midpoint_matches_uninterrupted_joint_sampling(seed, stochastic):
 
 
 def test_global_rng_recovered_after_failed_prediction():
-    state = setup_joint(True)
+    state = setup_joint(_HAS_STOCHASTIC)
     state["generator"] = None
     saved = H3SchedulerReplay(**state)
     rng = torch.get_rng_state()

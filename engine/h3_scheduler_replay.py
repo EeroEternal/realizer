@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -48,12 +49,14 @@ def _restore(saved, device):
 def _advance(scheduler, timestep, velocity, sample, generator):
     if velocity.shape != sample.shape or velocity.device != sample.device:
         raise ValueError("velocity must match generated latent rows")
+    kwargs = {"return_dict": False}
+    if "generator" in inspect.signature(scheduler.step).parameters:
+        kwargs["generator"] = generator
     return scheduler.step(
         velocity.float(),
         timestep,
         sample,
-        generator=generator,
-        return_dict=False,
+        **kwargs,
     )[0]
 
 
