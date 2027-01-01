@@ -1,6 +1,8 @@
 """Opt-in prompt edits from a single FastH3 denoise loop's pre-step state."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 
 import torch
 from fast_dit import FastH3Transformer, VideoReference
@@ -14,9 +16,23 @@ class PersonGuide:
 
     regions: torch.Tensor
     reference_bin: int
-    layer: int
+    layer: int | Sequence[int]
     identity: float = 0.0
     mouth: float = 0.0
+
+    def _resolve_layers(self, layer_count: int) -> tuple[int, ...]:
+        raw = self.layer
+        if type(raw) is int:
+            layers = (raw,)
+        elif isinstance(raw, (tuple, list)) and raw and all(type(x) is int for x in raw):
+            layers = tuple(raw)
+            if len(set(layers)) != len(layers):
+                raise ValueError("duplicate person guide layers")
+        else:
+            raise ValueError("invalid person guide layer")
+        if any(not 0 <= lid < layer_count for lid in layers):
+            raise ValueError("invalid person guide layer")
+        return layers
 
     def prepare(self, labels, start, stop, video_rows, layer_count):
         grid, _ = project_labels(labels, start=start, stop=stop)
@@ -29,8 +45,7 @@ class PersonGuide:
             or regions.max().item() > 2
         ):
             raise ValueError("expected CPU uint8 person regions matching video grid")
-        if type(self.layer) is not int or not 0 <= self.layer < layer_count:
-            raise ValueError("invalid person guide layer")
+        layers = self._resolve_layers(layer_count)
         t = self.reference_bin
         if type(t) is not int or not 0 <= t < len(grid):
             raise ValueError("invalid reference bin")
@@ -57,7 +72,10 @@ class PersonGuide:
                     float(strength),
                 )
             )
-        return {self.layer: tuple(refs)} if refs else {}
+        if not refs:
+            return {}
+        ref_tuple = tuple(refs)
+        return {lid: ref_tuple for lid in layers}
 
 
 def _check_layout(layout, video, audio, prompt, nv, na, shape):
@@ -113,6 +131,7 @@ def replay_packed_prompt(
     stop: int,
     include_retake: bool = False,
     person_guide: PersonGuide | None = None,
+    prompt_scale: float = 1.0,
 ):
     """Synchronously replay the standard H3 block with a layout-preserving edit.
 
@@ -122,6 +141,12 @@ def replay_packed_prompt(
     """
     if transformer.training or transformer.sp_size != 1:
         raise ValueError("expected a single-rank FastH3 transformer in eval mode")
+    if (
+        type(prompt_scale) not in (int, float)
+        or not math.isfinite(prompt_scale)
+        or not 0 < prompt_scale <= 4.0
+    ):
+        raise ValueError("invalid prompt_scale")
     video, audio = block_state.latents, block_state.audio_latents
     nv = block_state.num_condition_video_rows
     na = block_state.num_condition_audio_rows
@@ -132,6 +157,15 @@ def replay_packed_prompt(
         or edit_prompt_embeds.device != prompt.device
     ):
         raise ValueError("edit prompt must preserve shape, dtype and device")
+    if prompt_scale == 1.0:
+        effective_edit_embeds = edit_prompt_embeds
+    else:
+        effective_edit_embeds = (
+            prompt.float()
+            + float(prompt_scale) * (edit_prompt_embeds.float() - prompt.float())
+        ).to(dtype=prompt.dtype)
+        if not torch.isfinite(effective_edit_embeds).all():
+            raise ValueError("nonfinite scaled edit prompt embeds")
     layout = block_state.denoiser_input_fields
     _check_layout(layout, video, audio, prompt, nv, na, video_shape)
     plan = block_state.row_timestep_plan
@@ -201,5 +235,5 @@ def replay_packed_prompt(
         stop=stop,
         include_retake=include_retake,
         reference=factory(prompt, original_kwargs),
-        edit=factory(edit_prompt_embeds, edit_kwargs),
+        edit=factory(effective_edit_embeds, edit_kwargs),
     )
