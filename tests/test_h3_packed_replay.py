@@ -363,3 +363,43 @@ def test_program_narrows_scope_and_blends_prompt(packed):
     assert torch.equal(local[0][:3], ref[0][:3])
     assert not torch.equal(local[0][3], ref[0][3])
     assert torch.equal(local[1], ref[1])
+
+
+@pytest.mark.parametrize("packed", [1947, 1948, 1949], indirect=True)
+def test_joint_losses_on_packed_replay(packed):
+    from h3_latent_losses import LatentGoals
+
+    packed["labels"][:, :, 32:] = 2
+    advance(packed, 0)
+    reference, local = replay_packed_prompt(**packed)
+    mask = torch.tensor([[[True, False]]] * 2)
+    axis = torch.zeros(96)
+    axis[0] = 1
+    goals = LatentGoals(
+        identity=0.5,
+        lip_sync=0.01,
+        motion=0.25,
+        geometry=0.25,
+        protection=1,
+        face=mask,
+        mouth=mask,
+        lip_axis=axis,
+        lip_target=reference[0][::2, 0].float(),
+        geometry_pairs=torch.tensor([[0, 2]]),
+    )
+    (video, audio), report = optimize_local(
+        reference,
+        local,
+        labels=packed["labels"],
+        video_shape=packed["video_shape"],
+        start=0,
+        stop=5,
+        max_delta=0.01,
+        goals=goals,
+    )
+    assert report["losses"][-1] < report["losses"][0]
+    assert report["boundary_after"] <= report["boundary_before"]
+    assert 0 < report["actual_max_delta"] <= 0.01
+    assert torch.equal(video[1::2], reference[0][1::2])
+    assert torch.equal(audio, reference[1])
+    assert all(p.grad is None for p in packed["transformer"].parameters())

@@ -4,9 +4,11 @@ import math
 import time
 
 import torch
+from h3_latent_losses import LatentGoals, prepare_losses
 from h3_local_repair import Sample, project_labels
 
 _CPU = torch.device("cpu")
+_DISABLED = LatentGoals()
 
 
 def _edges(grid):
@@ -41,12 +43,14 @@ def optimize_local(
     max_delta: float,
     steps: int = 3,
     device: torch.device = _CPU,
+    goals: LatentGoals = _DISABLED,
 ) -> tuple[Sample, dict]:
     """Return a third CPU candidate and scalar diagnostics, leaving both inputs intact.
 
     Inputs are the CPU outputs of the same replay_packed_prompt call. Only
     editable video rows participate in autograd, never the model or audio.
     """
+    weights = goals.weights()
     if type(steps) is not int or not 1 <= steps <= 5:
         raise ValueError("expected 1 to 5 optimization steps")
     if type(max_delta) not in (int, float) or not 0 < max_delta <= 1:
@@ -92,39 +96,69 @@ def optimize_local(
     left, right = indices[pairs].to(device).unbind(1)
     boundary = boundary.to(device)
 
+    terms = prepare_losses(goals, grid, pairs, target) if weights else {}
+
     def energy(x):
         residual = torch.cat((x.new_zeros(1, 96), x - target))
         return (residual[left] - residual[right]).square()
 
+    def evaluate(x):
+        errors = energy(x)
+        values = {"spatial": errors.mean()}
+        total = values["spatial"]
+        for name, term in terms.items():
+            values[name] = term(x)
+            total = total + weights[name] * values[name]
+        return total, errors[boundary].mean(), values
+
     current = origin
-    initial = energy(current)
-    boundary_before = boundary_loss = initial[boundary].mean().item()
-    losses = [initial.mean().item()]
-    del initial
+    initial, seam, values = evaluate(current)
+    history = [{k: v.item() for k, v in values.items()}]
+    boundary_before = boundary_loss = seam.item()
+    losses = [initial.item()]
     if not math.isfinite(losses[0]) or not math.isfinite(boundary_loss):
         raise ValueError("non-finite residual energy")
     reason = "budget"
     for _ in range(steps):
-        # The four-neighbour graph Laplacian has spectral norm <= 8.
         with torch.enable_grad():
             variable = current.detach().requires_grad_()
-            (gradient,) = torch.autograd.grad(energy(variable).sum() / 2, variable)
-        proposal = current - gradient / 8
+            # Preserve the original Laplacian step for spatial-only replay.
+            objective = evaluate(variable)[0] if terms else energy(variable).sum() / 2
+            (gradient,) = torch.autograd.grad(objective, variable)
+        if terms:
+            # The objectives use different units and mask sizes. Bound the
+            # largest component of each trial before cumulative projection.
+            scale = gradient.abs().max()
+            if not scale.isfinite():
+                reason = "nonfinite_gradient"
+                break
+            if scale == 0:
+                reason = "no_improvement"
+                break
+            proposal = current - (gradient / scale) * (max_delta / steps)
+        else:
+            proposal = current - gradient / 8
         # Check the cumulative bound and improvement in the delivered dtype.
         proposal = origin + (proposal - origin).clamp(-max_delta, max_delta)
         rounded = proposal.to(video.dtype).float()
         candidate = torch.where(
             (rounded.double() - origin).abs() <= max_delta, rounded, current
         )
-        errors = energy(candidate)
-        loss = errors.mean().item()
-        seam = errors[boundary].mean().item()
+        total, seam, values = evaluate(candidate)
+        loss, seam = total.item(), seam.item()
         if not math.isfinite(loss) or loss >= losses[-1]:
             reason = "no_improvement"
             break
         if not math.isfinite(seam) or seam > boundary_loss:
             reason = "boundary_regression"
             break
+        if (
+            "protection" in terms
+            and values["protection"].item() > history[-1]["protection"]
+        ):
+            reason = "protection_regression"
+            break
+        history.append({k: v.item() for k, v in values.items()})
         boundary_loss = seam
         losses.append(loss)
         current = candidate
@@ -147,4 +181,6 @@ def optimize_local(
         ),
         "elapsed_seconds": time.perf_counter() - started,
     }
+    if terms:
+        report.update(objective="weighted_latent", weights=weights, components=history)
     return (result, None if audio is None else audio.detach().clone()), report
