@@ -1011,3 +1011,79 @@ done
 本段建议以双向 0.35 为起点。相对重编码对照，综合误差降低 13.0%，幅值降低 8.7%；相对同权重单向处理，综合误差仅降低 0.8%。0.65 的误差更低，同时损失约 15.3% 的高频幅值。优先保留原片纹理可用 0.15。
 
 各组的 `audit.json` 统计编码前的逐像素变化，`report.json` 另含重编码后的评测。六组处理均无写入深度连续区域之外的像素。这里没有合成船只或水面效果掩码，实测点中仍可能存在运动物体。误差还受遮挡、光照、压缩、插值和标定精度影响，不能把全部下降归为消除闪烁，也不宜与固定底图实验的绝对值直接比较。
+
+### 在真实航拍轨迹上生成塔楼和双船
+
+赤柱原片前段尚未拍到码头，改从源帧 343 开始，使用三个主段和两个重叠段。源帧边界为 343、471、599、727，累计航程约 379.49 米，成片共 370 帧。复用原片标定和上一节的环境变量。
+
+```bash
+out=data/fly3
+realizer-capture reference "$world" "$D/work/source/stanley.webm" data/fly-ref \
+  --start 343 --segments 3
+OPENBLAS_NUM_THREADS=1 realizer-capture guide "$world" "$out" --start 343 \
+  --segments 3 --bridges --background data/fly-ref --match-reference --reference-overlay \
+  --edit examples/capture/boat-flight.json --anchor-object Launch --anchor-object Ferry \
+  --lock-object Pier_tower --lock-static
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+    --anchor-strength 1 --anchor-sweep --with-transport
+done
+unset H3_GEOMETRY_GUIDE
+export H3_GEOMETRY_SEQUENCE="$PWD/$out/sequence.json"
+export H3_GEOMETRY_BRIDGES=1
+```
+
+`--reference-overlay` 要求背景参考片、`--match-reference`、原始移动相机和仅新增物体的编辑。原有可见测量点以及缺测区域直接取校正后的当帧实拍颜色，保留原有深度和质量。新增建筑、移动船体仍按深度测试决定可见性，水面效果只写入允许的缺测背景。该模式不支持移动或删除原有建筑、太阳重打光或改变相机。实拍底图只约束引导与参考帧，FastH3 仍可重新绘制画面。
+
+启动上文的 FastH3 FL2VA 服务，检查三个主段和两个重叠段均已加载。使用 8 步、种子 3103、末帧参考混合 0.65。如下提示词和命令用于连续生成、水面处理及拼接。
+
+```bash
+prompt='Photorealistic single continuous aerial shot at Stanley, Hong Kong. A drone flies steadily backwards away from the beach and out over the bay, widening the view. A stationary orange waterfront tower recedes with the shoreline. A white motorboat with a cyan roof travels left to right while a white ferry with a pink roof travels right to left. The boats pass one another and leave narrow wakes. Stable hillside buildings, detailed green trees, daylight, realistic water. No cuts. Silent, no music.'
+PYTHONPATH=. python examples/render_capture_sequence.py "$out/sequence.json" \
+  --url http://127.0.0.1:8003 --mix 0.65 --bridges --prompt "$prompt"
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python -m realizer.film_finish "$part/continued.mp4" --water "$part" \
+    --water-reflection 1 --water-foam 0.85 --out "$part/finished.mp4"
+done
+realizer-capture join "$out/sequence.json" data/stanley-fly-guide.mp4
+realizer-capture join "$out/sequence.json" data/stanley-fly-cut.mp4 --clip finished.mp4
+realizer-capture join "$out/sequence.json" data/stanley-fly-detail.mp4 --clip finished.mp4 \
+  --bridge-clip finished.mp4 --bridge-mode detail
+realizer-capture join "$out/sequence.json" data/stanley-fly-facade.mp4 --clip finished.mp4 \
+  --bridge-clip finished.mp4 --bridge-mode detail \
+  --lock-strength 1 --lock-keyframe 185 --lock-keyframe 369
+realizer-capture join "$out/sequence.json" data/stanley-fly-stable.mp4 --clip finished.mp4 \
+  --bridge-clip finished.mp4 --bridge-mode detail \
+  --lock-strength 1 --lock-keyframe 185 --lock-keyframe 369 \
+  --static-strength 0.35 --static-detail 0.4 --temporal-detail 0.35 --bidirectional
+PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
+  data/fly-ref/reference.mp4 data/stanley-fly-{guide,cut,detail,facade,stable}.mp4
+```
+
+#### 远景双船与合成对照
+
+最后一个主段的船体投影最小只有数十个像素，船顶色块检测在该段的引导片上也没有双船同时命中。补充 `both_template_samples` 和 `both_template_hits`。每段排除首尾帧，两船可见掩码各至少 12 像素且模板有纹理时才计入。分别截取当帧引导中的船体外接框，在预期位置周围 12 像素内搜索，要求两船各自的匹配相关系数至少 0.6 且偏移不超过 3 像素。这是局部外观一致性指标，利用已知位置，也可能匹配到背景或邻船。三段分别有 95、121、79 个可评测时刻。
+
+额外合成实验在稳定版上按深度测试后的船体可见掩码，以 85% 权重混入对应引导片像素。它无法消除掩码外的残影。强度 0 为相同编码次数的对照。合成版得分只反映后期贴合程度，不能作为生成模型的独立跟踪成绩。
+
+```bash
+PYTHONPATH=. python examples/finish_capture_boats.py "$out/sequence.json" \
+  data/stanley-fly-stable.mp4 data/stanley-fly-control.mp4 --strength 0
+PYTHONPATH=. python examples/finish_capture_boats.py "$out/sequence.json" \
+  data/stanley-fly-stable.mp4 data/stanley-fly-composite.mp4 --strength 0.85
+PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
+  data/stanley-fly-{control,composite}.mp4
+```
+
+| 版本 | 两处接缝变化均值 | 接缝邻域峰值均值 | 分段双船模板命中 | 双船合计 |
+| --- | ---: | ---: | --- | ---: |
+| 未编辑实拍 | 3.71 | 5.54 | 0 / 0 / 0 | 0 |
+| 三维引导 | 4.20 | 5.72 | 95 / 121 / 79 | 295 |
+| FastH3 直接拼接 | 6.81 | 6.81 | 54 / 1 / 2 | 57 |
+| 重叠段 detail | 2.71 | 5.12 | 51 / 1 / 2 | 54 |
+| 重叠段与塔楼锁定 | 2.71 | 5.10 | 51 / 1 / 2 | 54 |
+| 稳定版（再加实测纹理和双向时序） | 2.52 | 4.37 | 53 / 1 / 2 | 56 |
+| 稳定版重编码 | 2.54 | 4.38 | 51 / 1 / 2 | 54 |
+| 稳定版加船体合成 | 2.55 | 4.40 | 94 / 121 / 78 | 293 |
+
+三个主段中点共有 9,375 个未编辑点，后两个中点相对首个中点的局部颜色平均绝对差从直接拼接的 12.16、19.57 降到稳定版的 9.74、15.69，实拍参考为 7.63、11.39。稳定版的塔楼模板相关系数中位数逐段为 0.628、0.500、0.369。最大模板偏移 52.8 px，远景相关性低，无法将其直接解释为实际位移。第一段青色船有 14 帧完全不可见，第三段粉色船有 1 帧完全不可见。稳定版在不可见时刻仍有 4 帧检测到对应色块。双船合成在 78,099 个可见像素采样中改变了 78,092 个，掩码外未直接混入引导像素。远处建筑仍可能变形，画面中也可能新增无关船只。

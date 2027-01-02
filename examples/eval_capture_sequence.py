@@ -63,6 +63,25 @@ def tower_metrics(images, guide, masks):
     }
 
 
+def boat_template_hits(images, guide, masks):
+    """Measure local appearance agreement even for roofs below the color area threshold."""
+    hits, samples = set(), set()
+    for i in range(1, FRAMES - 1):
+        mask = masks[i]
+        if np.count_nonzero(mask) < 12:
+            continue
+        x, y, w, h = cv2.boundingRect(mask)
+        template = guide[i][y : y + h, x : x + w]
+        match = appearance_offset(images[i], mask, template, radius=12)
+        if match is None:
+            continue
+        samples.add(i)
+        distance, correlation = match
+        if distance <= 3 and correlation >= 0.6:
+            hits.add(i)
+    return samples, hits
+
+
 def segment_metrics(folder, images):
     row = json.loads((folder / "manifest.json").read_text())[0]
     anchors = {row["object_anchor"]["name"]: "object-anchor.npz"}
@@ -71,6 +90,7 @@ def segment_metrics(folder, images):
     both = np.ones(FRAMES, dtype=bool)
     hits = set(range(1, FRAMES - 1))
     control = hits.copy()
+    eligible, local_hits = hits.copy(), hits.copy()
     guide = list(frames(folder / "guide.mp4", range(FRAMES)))
     result = {}
     for name, color in (("Launch", "cyan"), ("Ferry", "pink")):
@@ -80,7 +100,14 @@ def segment_metrics(folder, images):
         control.intersection_update(score(guide, masks, color, include_matches=True)["matches"])
         metrics = score(images, masks, color, include_matches=True)
         hits.intersection_update(metrics.pop("matches"))
+        samples, matched = boat_template_hits(images, guide, masks)
+        eligible.intersection_update(samples)
+        local_hits.intersection_update(matched)
+        metrics["template_samples"] = len(samples)
+        metrics["template_hits"] = len(matched)
         result[name] = metrics
+    result["both_template_samples"] = len(eligible)
+    result["both_template_hits"] = len(local_hits)
     result["both_visible"] = int(both[1:-1].sum())
     result["both_within_8px"] = len(hits)
     result["guide_hits"] = len(control)

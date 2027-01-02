@@ -62,7 +62,7 @@ class Background:
     def close(self):
         self.cap.release()
 
-    def fill(self, i, target, rgb, index):
+    def fill(self, i, target, rgb, index, *, overlay_owners=None):
         fixed = self.edit.camera.fixed_source
         source = np.array(self.original["world_to_camera"][0 if fixed else i])
         # Adjacent guide segments request their shared boundary twice.
@@ -78,6 +78,15 @@ class Background:
             if not ok or frame.shape[:2] != (HEIGHT, WIDTH):
                 raise ValueError("invalid reference frame")
             self.frame = np.clip(frame[:, :, ::-1] * self.edit.gain, 0, 255).astype(np.uint8)
+            self.open = None
+        if overlay_owners is not None:
+            if not np.allclose(target, source, rtol=0, atol=1e-7):
+                raise ValueError("reference overlay requires unchanged camera poses")
+            empty = index < 0
+            keep = empty | (overlay_owners[index] == 0)
+            rgb[keep] = self.frame[keep]
+            return empty
+        if self.open is None:
             _, original = self.rasterize(self.source_xyz, (self.k @ source).astype(np.float32))
             if self.edit.min_density:
                 original[sparse_pixels(original, self.edit.min_density)] = -1

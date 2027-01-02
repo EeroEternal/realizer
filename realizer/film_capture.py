@@ -238,6 +238,7 @@ def render(
     extra_locks: tuple[str, ...] = (),
     lock_static: bool = False,
     match_reference: bool = False,
+    reference_overlay: bool = False,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -249,6 +250,18 @@ def render(
         fixed_source=bool(edit and edit.camera.fixed_source),
         match_reference=match_reference,
     )
+    if reference_overlay and (
+        not background
+        or not match_reference
+        or not edit
+        or edit.move
+        or edit.remove
+        or edit.sun
+        or edit.auto_frame
+        or edit.refine_orbit
+        or edit.camera.fixed_source
+    ):
+        raise ValueError("reference overlay requires matched background and additive edits only")
     if bridges and segments < 2:
         raise ValueError("bridges require at least two segments")
     intervals = len(camera["poses"]) - 1
@@ -272,6 +285,10 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         if not (edit.auto_frame or edit.refine_orbit):
             camera = camera_path(camera, edit.camera, objects, boats=edit.boats)
+    if reference_overlay and not np.allclose(
+        camera["world_to_camera"], original_camera["world_to_camera"], rtol=0, atol=1e-7
+    ):
+        raise ValueError("reference overlay requires unchanged camera poses")
     names = ([lock_object] if lock_object else []) + list(extra_locks)
     if len(set(names)) != len(names):
         raise ValueError("expected distinct locked buildings")
@@ -446,7 +463,10 @@ def render(
                         bound,
                     )
                 coverage.append(float((index >= 0).mean()))
-                mask = plate.fill(frame, rt, rgb, static) if plate else None
+                if reference_overlay:
+                    mask = plate.fill(frame, rt, rgb, static, overlay_owners=cloud["object_id"])
+                else:
+                    mask = plate.fill(frame, rt, rgb, static) if plate else None
                 if motions:
                     moving = index >= static_count
                     rgb[moving] = cloud["rgb"][index[moving]]
@@ -532,6 +552,8 @@ def render(
             row["camera_motion"] = motion_peaks(camera)
         if segments > 1:
             row["sequence"] = {"start": offset, "frames": intervals + 1}
+        if reference_overlay:
+            row["reference_overlay"] = True
         if lock_static:
             row["lock_static"] = True
             np.save(out / "static-depth.npy", captured)
@@ -1073,6 +1095,11 @@ def main():
         "--match-reference", action="store_true",
         help="sample survey poses at the integer source frames decoded by reference",
     )
+    guide.add_argument(
+        "--reference-overlay",
+        action="store_true",
+        help="retain rectified footage outside depth-tested additions on the matched camera path",
+    )
     guide.add_argument("--start", type=float, help="zero-based source frame number")
     guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
     guide.add_argument(
@@ -1149,6 +1176,7 @@ def main():
                 extra_locks=tuple(args.lock_object[1:]),
                 lock_static=args.lock_static,
                 match_reference=args.match_reference,
+                reference_overlay=args.reference_overlay,
             )
         )
 
