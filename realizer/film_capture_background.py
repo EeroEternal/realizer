@@ -1,0 +1,93 @@
+"""Project a matched reference into missing regions without claiming depth evidence."""
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .film_capture_camera import HEIGHT, WIDTH
+
+
+class Background:
+    def __init__(self, folder: Path, original, source_xyz, edit, rasterize):
+        info = json.loads((folder / "reference.json").read_text())
+        indices = np.rint(original["source_frames"]).astype(int).tolist()
+        if info["source_frames"] != indices:
+            raise ValueError("background reference must match the guide source frames")
+        self.original = original
+        self.source_xyz = source_xyz
+        self.edit = edit
+        self.rasterize = rasterize
+        self.cap = cv2.VideoCapture(str(folder / "reference.mp4"))
+        self.k = np.array(original["K"])
+        y, x = np.indices((HEIGHT, WIDTH))
+        self.rays = np.stack([x + 0.5, y + 0.5, np.ones_like(x)], axis=-1) @ np.linalg.inv(self.k).T
+        self.frame = None
+
+    def close(self):
+        self.cap.release()
+
+    def fill(self, i, target, rgb, index):
+        fixed = self.edit.camera.fixed_source
+        source = np.array(self.original["world_to_camera"][0 if fixed else i])
+        if not fixed or self.frame is None:
+            ok, frame = self.cap.read()
+            if not ok or frame.shape[:2] != (HEIGHT, WIDTH):
+                raise ValueError("invalid reference frame")
+            self.frame = np.clip(frame[:, :, ::-1] * self.edit.gain, 0, 255).astype(np.uint8)
+            _, original = self.rasterize(self.source_xyz, (self.k @ source).astype(np.float32))
+            # Exclude old silhouettes including edited and removed buildings.
+            self.open = cv2.dilate((original >= 0).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
+        rt = np.array(target)
+        direction = self.rays @ rt[:, :3]
+        origin = -rt[:, :3].T @ rt[:, 3]
+        source_origin = -source[:, :3].T @ source[:, 3]
+        # Homogeneous plane intersection below the horizon; use infinity for sky.
+        if self.edit.water_z is not None:
+            height = origin[2] - self.edit.water_z
+            if height <= 0:
+                raise ValueError("camera at or below the background water plane")
+            direction += np.maximum(-direction[:, :, 2:], 0) * ((origin - source_origin) / height)
+        uvz = direction @ (self.k @ source[:, :3]).T
+        xy = (uvz[:, :, :2] / np.maximum(uvz[:, :, 2:], 1e-8) - 0.5).astype(np.float32)
+        valid = cv2.remap(self.open.astype(np.uint8), xy, None, cv2.INTER_NEAREST).astype(bool)
+        empty = cv2.dilate((index >= 0).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
+        mask = empty & valid & (uvz[:, :, 2] > 0)
+        projected = cv2.remap(
+            self.frame, xy, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        rgb[mask] = projected[mask]
+        # Extrapolate RGB only. Small gaps borrow the nearest observed color;
+        # beyond the plate boundary reflect the plate instead of stretching a column.
+        unclipped = (
+            (xy[:, :, 0] >= 0)
+            & (xy[:, :, 0] <= WIDTH - 1)
+            & (xy[:, :, 1] >= 0)
+            & (xy[:, :, 1] <= HEIGHT - 1)
+        )
+        mask &= unclipped
+        outside = empty & ~unclipped & (uvz[:, :, 2] > 0)
+        if outside.any():
+            mirrored = cv2.remap(
+                self.frame, xy, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+            )
+            clear = cv2.remap(
+                self.open.astype(np.uint8),
+                xy,
+                None,
+                cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_REFLECT_101,
+            )
+            outside &= clear.astype(bool)
+            rgb[outside] = mirrored[outside]
+        unknown = empty & ~mask & ~outside
+        if unknown.any() and not unknown.all():
+            # Inpaint at reduced resolution to avoid hard seams at the old silhouette.
+            small = (WIDTH // 4, HEIGHT // 4)
+            holes = cv2.resize(unknown.astype(np.uint8), small, interpolation=cv2.INTER_NEAREST)
+            filled = cv2.inpaint(
+                cv2.resize(rgb, small, interpolation=cv2.INTER_AREA), holes, 3, cv2.INPAINT_NS
+            )
+            rgb[unknown] = cv2.resize(filled, (WIDTH, HEIGHT))[unknown]
+        return mask

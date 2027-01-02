@@ -80,3 +80,42 @@ done
 ### 来源
 
 [Stanley Hong Kong Drone 2020](https://commons.wikimedia.org/wiki/File:Stanley_Hong_Kong_Drone_2020.webm)，Bert Brothers，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。DroneToBlender 提供测量、裁剪、分割与重建，Realizer 做去畸变、重采样、体块导出、点云重投影和视频生成对比。分享相关衍生素材时附上以上署名、许可和修改说明。见[上游声明](https://github.com/pradeepxkapoor/DroneToBlender/blob/e1d6280/NOTICE.md)。
+
+## V5 编辑机位与场景
+
+沿用上文的 data/stanley 和 data/ref，源帧起点均为 360。每条命令在原始测量上应用一个 JSON 文件，输出到新目录。直接修改导出的 OBJ 不会改变点云。用下列编辑文件可同步改变导出的 OBJ、逐帧颜色、深度、可见点和 FastH3 引导清单。
+
+```bash
+for name in lower orbit sunset edited; do
+  OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "data/v5-$name" \
+    --start 360 --edit "examples/capture/$name.json" --background data/ref
+done
+python -m realizer.film_camera_eval data/v5-orbit/guide.mp4 \
+  --projection-manifest data/v5-orbit/manifest.json --temporal
+```
+
+### 编辑约定
+
+- 世界坐标以 Z 为上，赤柱示例的距离单位为估计米。对任意尺度的新场景，请先确认尺度和方向。编辑在每次导出时独立应用。输入目录不变。
+- `camera.offset` 和可选 `end_offset` 给出世界坐标位移，段内线性插值。`orbit_deg` 绕过 `pivot` 的 Z 轴旋转，支点可为三维坐标或编辑后的建筑名。相机中心与整个朝向基底一起旋转，最后叠加位移。`fixed_source` 锁定起始相机和背景源帧，允许独立环绕。默认为叠加在实拍轨迹上。
+- `move` 映射建筑名到位移，`remove` 指定删除列表。两者仅选取原有有向包围盒内的测量点，`margin` 是每侧的额外选区宽度。空选区和多个操作选中同一测量点会报错。选区没有语义分割，可能带走附近树木或留下屋檐，也不会重建原来被挡住的街道。
+- `add` 用角点、三个边长、绕 Z 轴的弧度、RGB 颜色和采样间距生成四面墙和屋顶。新体块参与遮挡，具有稳定的点编号。`confidence` 是人为指定的引导权重先验，默认 0.5。比例统计请分开看合成物体和实测点。
+- `gain` 是三个颜色通道的倍率。`sun` 按世界坐标投射方向光阴影，方位角自 +X 向 +Y，仰角从水平向上，均用度。正交光空间每个 `cell` 中离光源最近的点遮挡后方超过 `bias` 的点，阴影区乘以 `shadow`。原片已有光照会保留，这个近似没有材质分解、反射或间接光照。
+- `--background` 读取时间匹配的 reference 输出目录。原相机下已有几何的轮廓会被排除，减少移动建筑后的残影。缺测像素默认按无限远背景投影。指定 `water_z` 后，向下的视线改与水平水面相交。视野外部分用镜像延拓，剩余空隙在低分辨率补色。该近似可能重复边缘纹理，水面附近仍会有稀疏点斑块。背景和补色均不增加深度、点 ID 或几何置信度。省略此选项可检查灰色空洞。
+
+### 验证与来源追踪
+
+`edit.json` 保留参数。对 sample 文件内非负的 point_id，可在 `provenance.npz` 查原始 source_id 和本次 object_id。合成点的 source_id 为 −1，未编辑的实测点 object_id 为 0。manifest 的 object_ids 给出名字，changed_points 记录被操作的点数。配有背景时，sample 文件的 background 为实拍背景投影掩码，point_id 为 −1 且 background 为假的像素来自补色。visibility 每帧记录原样保留的点、各编辑对象、缺测像素、实拍背景和补色的像素数。背景与补色之和等于缺测数。
+
+赤柱 640×384、124 帧、24 fps 的 CPU 几何预演自检如下。三个覆盖比例按全画幅、全部帧平均。几何包含移动及新增物体。跟踪对比点云自身的投影轨迹，不能据此判断实拍新视角或生成视频的质量。
+
+|变体|几何覆盖|实拍背景|推算补色|连续跟踪有效时刻|平均中位误差|
+|---|---:|---:|---:|---:|---:|
+|降低 10 米|47.34%|39.01%|13.65%|35/36|未通过|
+|绕会所 15°|59.16%|26.77%|14.07%|36/36|0.86 px|
+|低角度太阳|49.40%|41.82%|8.78%|36/36|0.81 px|
+|移动会所并新增塔楼|49.37%|41.82%|8.81%|36/36|0.81 px|
+
+降低机位的末帧只有 260/2631 个点通过双向跟踪，低于 10% 阈值。环绕支点的理论投影漂移小于 1e-9 px。编辑组移动 14,021 个原始点并新增 79,000 个体块采样点，未改动的原始点覆盖全画幅 48.18%。会所与塔楼各帧可见像素分别至少为 641 和 1,186。四条预演的 148 个采样文件均验证过缺测像素的深度和置信度为零。
+
+V5 变更实拍视角、建筑位置和光照。分享时沿用上文的原片、测量数据署名和修改说明。用于 FL2VA 时需使用与新机位和编辑结果相符的首尾图，直接沿用原实拍首尾帧会与新构图冲突。

@@ -1,0 +1,135 @@
+import json
+
+import pytest
+
+np = pytest.importorskip("numpy")
+cv2 = pytest.importorskip("cv2")
+
+from realizer.film_capture import render
+from realizer.film_capture_camera import Survey
+from realizer.film_capture_edit import (
+    Building,
+    CameraMove,
+    Edit,
+    Sun,
+    camera_path,
+    edit_scene,
+    shell,
+    sunlight,
+)
+
+
+def pose(x):
+    return {
+        "C": [x, 0, 0],
+        "R": cv2.Rodrigues(np.array([0.0, 0.0, 0.23]))[0].tolist(),
+        "f": 320,
+        "cx": 320,
+        "cy": 192,
+    }
+
+
+def test_orbit_keeps_pivot_and_roll_with_fixed_source():
+    path = Survey({"0": pose(0), "200": pose(5)}, 640, 384, 24).path(0)
+    pivot = np.array([2, 3, 5])
+    p = camera_path(path, CameraMove(orbit_deg=90, pivot=tuple(pivot), fixed_source=True), {})
+    rt = np.array(p["world_to_camera"])
+    assert np.allclose(rt @ [*pivot, 1], rt[0] @ [*pivot, 1])
+    assert np.allclose(p["poses"][-1][1:4], [5, 1, 0])
+    assert np.allclose(np.linalg.det(rt[:, :, :3]), 1)
+    assert np.allclose(rt[0], path["world_to_camera"][0])
+    assert path["poses"][-1][1] == pytest.approx(3.075)
+
+
+def test_offsets_and_unknown_pivot():
+    path = Survey({"0": pose(0), "200": pose(5)}, 640, 384, 24).path(0)
+    p = camera_path(path, CameraMove(offset=[0, 0, -10], end_offset=[1, 2, 3]), {})
+    assert np.allclose(p["poses"][0][1:4], [0, 0, -10])
+    assert np.allclose(p["poses"][-1][1:4], [4.075, 2, 3])
+    with pytest.raises(ValueError, match="pivot"):
+        camera_path(path, CameraMove(pivot="missing", orbit_deg=20), {})
+
+
+def test_rotated_selection_origin_and_new_geometry():
+    obj = {"corner": [0, 0, 0], "size": [2, 1, 4], "yaw_rad": np.pi / 2}
+    meta = {"objects": {"house": obj}}
+    cloud = {
+        "xyz": np.array([[-0.5, 1.5, 2.0], [1.5, 0.5, 2.0]]),
+        "rgb": np.zeros((2, 3), np.uint8),
+        "confidence": np.ones(2),
+    }
+    added = Building(corner=[0, 0, 1], size=[1, 1, 1], color=[255, 0, 0], spacing=1)
+    objects, c, counts = edit_scene(
+        meta, cloud, Edit(move={"house": [1, 0, 0]}, add={"new": added})
+    )
+    assert counts == {"house": 1, "new": 5}
+    assert objects["house"]["corner"] == [1, 0, 0] and obj["corner"] == [0, 0, 0]
+    assert np.allclose(c["xyz"][0], [0.5, 1.5, 2.0]) and cloud["xyz"][0, 0] == -0.5
+    assert np.allclose(c["xyz"][1], cloud["xyz"][1])
+    assert c["source_id"].tolist() == [0, 1] + [-1] * 5
+    assert c["object_id"].tolist() == [1, 0] + [2] * 5
+    assert np.allclose(c["confidence"][2:], 0.5)
+    objects, c, _ = edit_scene(meta, cloud, Edit(remove=["house"]))
+    assert not objects and c["source_id"].tolist() == [1]
+    with pytest.raises(ValueError, match="selection"):
+        edit_scene({"objects": {"a": obj, "b": obj}}, cloud, Edit(remove=["a", "b"]))
+    with pytest.raises(ValueError, match="too large"):
+        shell(added.model_copy(update={"spacing": 1e-5}))
+
+
+def test_shadow_along_x_and_altitude():
+    xyz = np.array([[0, 0, 0], [5, 0, 5], [0, 4, 0]], dtype=float)
+    sun = Sun(azimuth_deg=0, altitude_deg=45, cell=1, bias=0.5, shadow=0.4)
+    assert np.allclose(sunlight(xyz, sun), [0.4, 1, 1])
+
+
+def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_path):
+    from realizer.film_capture import encode
+
+    world = tmp_path / "world"
+    world.mkdir()
+    meta = {
+        "schema": "realizer.capture.v1",
+        "poses": {"0": pose(0), "200": pose(0)},
+        "width": 640,
+        "height": 384,
+        "fps": 24,
+        "units": "arbitrary",
+        "dense_points": 2,
+    }
+    (world / "world.json").write_text(json.dumps(meta))
+    np.savez(
+        world / "mvs_cloud.npz",
+        xyz=[[0, 0, 5], [0, 0, 7]],
+        rgb=np.array([[0, 255, 0], [0, 0, 255]], np.uint8),
+        confidence=[0.7, 0.5],
+        support=[1, 1],
+    )
+    ref = tmp_path / "ref"
+    ref.mkdir()
+    (ref / "reference.json").write_text(json.dumps({"source_frames": list(range(124))}))
+    with encode(ref / "reference.mp4") as stream:
+        frame = bytes([40]) * (640 * 384 * 3)
+        for _ in range(124):
+            stream.write(frame)
+    edit = Edit(
+        camera=CameraMove(fixed_source=True),
+        add={
+            "tower": {
+                "corner": [-0.1, -0.1, 1],
+                "size": [0.2, 0.2, 1],
+                "color": [240, 80, 0],
+                "spacing": 0.05,
+            }
+        },
+    )
+    out = tmp_path / "out"
+    row = json.loads(render(world, out, edit=edit, background=ref).read_text())[0]
+    assert row["visibility"][0]["objects"]["tower"] > 0
+    assert row["object_ids"] == {"1": "tower"}
+    with np.load(out / "sample-000.npz") as sample, np.load(out / "provenance.npz") as src:
+        mask = sample["background"]
+        assert mask.sum() > 0 and not sample["confidence"][mask].any()
+        assert (sample["point_id"][mask] == -1).all()
+        assert (src["source_id"][sample["point_id"][sample["point_id"] >= 0]] == -1).any()
+    assert "o tower" in (out / "buildings.obj").read_text()

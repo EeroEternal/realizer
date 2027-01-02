@@ -3,12 +3,13 @@
 import argparse
 import json
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from .film_capture_background import Background
 from .film_capture_camera import (
     FPS,
     FRAMES,
@@ -18,7 +19,8 @@ from .film_capture_camera import (
     import_world,
     load_cloud,
 )
-from .film_capture_layout import export_layout
+from .film_capture_edit import Edit, camera_path, edit_scene
+from .film_capture_layout import export_layout, write_layout
 from .media import ffmpeg_path
 
 
@@ -194,26 +196,65 @@ def reference(world: Path, source: Path, out: Path, start=None, segments=1):
     return video
 
 
-def render(world: Path, out: Path, start: float | None = None):
+def render(
+    world: Path,
+    out: Path,
+    start: float | None = None,
+    edit: Edit | None = None,
+    background: Path | None = None,
+):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
         raise ValueError("guide requires an imported world with dense MVS measurements")
     survey = Survey(meta["poses"], meta["width"], meta["height"], meta["fps"])
     camera = survey.path(survey.times[0] if start is None else start)
     cloud = load_cloud(world / "mvs_cloud.npz", True)
-    xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
-    if len(xyz) != meta["dense_points"]:
+    if len(cloud["xyz"]) != meta["dense_points"]:
         raise ValueError("dense cloud size differs from world metadata")
+    if background and not edit:
+        edit = Edit()
+    original_camera = camera
+    source_xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
+    if edit:
+        objects, cloud, changes = edit_scene(meta, cloud, edit)
+        camera = camera_path(camera, edit.camera, objects)
+    xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
     out.mkdir(parents=True, exist_ok=False)
+    if edit:
+        if objects:
+            write_layout({**meta, "objects": objects}, out / "buildings.obj")
+        (out / "edit.json").write_text(edit.model_dump_json(indent=2))
+        np.savez(out / "provenance.npz", source_id=cloud["source_id"], object_id=cloud["object_id"])
+        stats = []
     samples = np.rint(np.linspace(0, FRAMES - 1, 37)).astype(int)
     tracks, confidence, coverage = [], [], []
     video = out / "guide.mp4"
-    with encode(video) as stream:
+    context = (
+        closing(Background(background, original_camera, source_xyz, edit, rasterize))
+        if background
+        else nullcontext()
+    )
+    with context as plate, encode(video) as stream:
         for i, rt in enumerate(camera["world_to_camera"]):
             projection = (survey.K @ rt).astype(np.float32)
             depth, index = rasterize(xyz, projection)
             rgb, quality = paint(index, cloud)
             coverage.append(float((index >= 0).mean()))
+            mask = plate.fill(i, rt, rgb, index) if plate else None
+            if edit:
+                seen = index[index >= 0]
+                counts = np.bincount(cloud["object_id"][seen], minlength=len(changes) + 1)
+                stats.append(
+                    {
+                        "unchanged": int(counts[0]),
+                        "objects": {
+                            name: int(n) for name, n in zip(changes, counts[1:], strict=True)
+                        },
+                        "missing": int(index.size - len(seen)),
+                        "background": int(mask.sum()) if plate else 0,
+                        "inferred_rgb": int(((index < 0) & ~mask).sum()) if plate else None,
+                    }
+                )
             if i == 0:
                 first, first_depth = index, depth
                 gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -224,7 +265,11 @@ def render(world: Path, out: Path, start: float | None = None):
                 grid = quality.reshape(HEIGHT // 32, 32, WIDTH // 32, 32).mean(axis=(1, 3))
                 confidence.append(grid.tolist())
                 np.savez(
-                    out / f"sample-{i:03}.npz", depth=depth, point_id=index, confidence=quality
+                    out / f"sample-{i:03}.npz",
+                    depth=depth,
+                    point_id=index,
+                    confidence=quality,
+                    **({"background": mask} if plate else {}),
                 )
             if i in (0, FRAMES - 1):
                 save_boundary(out, i, rgb[:, :, ::-1])
@@ -244,6 +289,11 @@ def render(world: Path, out: Path, start: float | None = None):
         "fps": FPS,
         "prompt": "",
     }
+    if edit:
+        row["edit"] = edit.model_dump()
+        row["visibility"] = stats
+        row["object_ids"] = {i: name for i, name in enumerate(changes, 1)}
+        row["changed_points"] = changes
     geometry = {
         "K": camera["K"],
         "world_to_camera": camera["world_to_camera"],
@@ -280,6 +330,10 @@ def main():
     guide.add_argument("world", type=Path)
     guide.add_argument("out", type=Path)
     guide.add_argument("--start", type=float, help="zero-based source frame number")
+    guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
+    guide.add_argument(
+        "--background", type=Path, help="matched reference folder for unmeasured regions"
+    )
     args = parser.parse_args()
     if args.command == "import":
         print(import_world(args.source, args.out, args.dense))
@@ -288,7 +342,8 @@ def main():
     elif args.command == "layout":
         print(export_layout(args.world, args.out))
     else:
-        print(render(args.world, args.out, args.start))
+        edit = Edit.model_validate_json(args.edit.read_bytes()) if args.edit else None
+        print(render(args.world, args.out, args.start, edit, args.background))
 
 
 if __name__ == "__main__":
