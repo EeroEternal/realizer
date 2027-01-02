@@ -19,6 +19,23 @@ def sparse_pixels(index, threshold, owners=None):
     return drop
 
 
+def plate_coordinates(rays, k, source, target, water_z):
+    """Map target rays to a source plate, treating sky as infinitely far away."""
+    rt = np.array(target)
+    direction = rays @ rt[:, :3]
+    origin = -rt[:, :3].T @ rt[:, 3]
+    source_origin = -source[:, :3].T @ source[:, 3]
+    # Homogeneous plane intersection below the horizon; use infinity for sky.
+    if water_z is not None:
+        height = origin[2] - water_z
+        if height <= 0:
+            raise ValueError("camera at or below the background water plane")
+        direction += np.maximum(-direction[:, :, 2:], 0) * ((origin - source_origin) / height)
+    uvz = direction @ (k @ source[:, :3]).T
+    xy = (uvz[:, :, :2] / np.maximum(uvz[:, :, 2:], 1e-8) - 0.5).astype(np.float32)
+    return xy, uvz[:, :, 2] > 0
+
+
 class Background:
     def __init__(self, folder: Path, original, source_xyz, edit, rasterize):
         info = json.loads((folder / "reference.json").read_text())
@@ -51,21 +68,10 @@ class Background:
                 original[sparse_pixels(original, self.edit.min_density)] = -1
             # Exclude old silhouettes including edited and removed buildings.
             self.open = cv2.dilate((original >= 0).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
-        rt = np.array(target)
-        direction = self.rays @ rt[:, :3]
-        origin = -rt[:, :3].T @ rt[:, 3]
-        source_origin = -source[:, :3].T @ source[:, 3]
-        # Homogeneous plane intersection below the horizon; use infinity for sky.
-        if self.edit.water_z is not None:
-            height = origin[2] - self.edit.water_z
-            if height <= 0:
-                raise ValueError("camera at or below the background water plane")
-            direction += np.maximum(-direction[:, :, 2:], 0) * ((origin - source_origin) / height)
-        uvz = direction @ (self.k @ source[:, :3]).T
-        xy = (uvz[:, :, :2] / np.maximum(uvz[:, :, 2:], 1e-8) - 0.5).astype(np.float32)
+        xy, front = plate_coordinates(self.rays, self.k, source, target, self.edit.water_z)
         valid = cv2.remap(self.open.astype(np.uint8), xy, None, cv2.INTER_NEAREST).astype(bool)
         empty = cv2.dilate((index >= 0).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
-        mask = empty & valid & (uvz[:, :, 2] > 0)
+        mask = empty & valid & front
         projected = cv2.remap(
             self.frame, xy, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
         )
@@ -79,7 +85,7 @@ class Background:
             & (xy[:, :, 1] <= HEIGHT - 1)
         )
         mask &= unclipped
-        outside = empty & ~unclipped & (uvz[:, :, 2] > 0)
+        outside = empty & ~unclipped & front
         if outside.any():
             mirrored = cv2.remap(
                 self.frame, xy, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101

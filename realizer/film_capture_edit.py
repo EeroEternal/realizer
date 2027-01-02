@@ -21,6 +21,7 @@ class CameraMove(Spec):
     end_offset: Vec | None = None
     pivot: Vec | str | None = None
     orbit_deg: float = Field(default=0, ge=-180, le=180)
+    tilt_deg: float = Field(default=0, ge=-90, le=90)
     fixed_source: bool = False
     follow: tuple[str, ...] = ()
 
@@ -107,6 +108,7 @@ class Water(Spec):
 
 
 class Edit(Spec):
+    auto_frame: bool = False
     camera: CameraMove = Field(default_factory=CameraMove)
     boats: dict[str, Boat] = Field(default_factory=dict)
     remove: list[str] = Field(default_factory=list)
@@ -128,6 +130,8 @@ class Edit(Spec):
             raise ValueError("water effects require boats")
         if self.boats and self.water_z is None:
             raise ValueError("boat routes require water_z")
+        if self.auto_frame and not self.camera.follow:
+            raise ValueError("auto_frame requires camera.follow")
         self.camera.follow_targets(self.boats)
         names = [*self.remove, *self.move, *self.add, *self.boats]
         if len(set(names)) != len(names) or any(
@@ -156,6 +160,9 @@ def camera_path(camera, move, objects, *, boats=None):
         obj = objects[pivot]
         pivot = np.array(obj["corner"]) + yaw(obj["yaw_rad"]) @ (np.array(obj["size"]) / 2)
     pivot = np.zeros(3) if pivot is None else np.asarray(pivot)
+    angle = np.deg2rad(move.tilt_deg)
+    c, s = np.cos(angle), np.sin(angle)
+    tilt = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
     poses, extrinsics = [], []
     path = camera["world_to_camera"]
     for i, rt in enumerate(path):
@@ -167,7 +174,7 @@ def camera_path(camera, move, objects, *, boats=None):
         # Z-axis orbit only needs the horizontal coordinates of the water plane.
         current = midpoint(t) if targets else pivot
         center = current + spin @ (center - pivot) + shift
-        rotation = rt[:, :3] @ spin.T
+        rotation = tilt @ rt[:, :3] @ spin.T
         poses.append([i + 1, *center, *(center + rotation[2])])
         extrinsics.append(np.column_stack((rotation, -rotation @ center)).tolist())
     return {**camera, "poses": poses, "world_to_camera": extrinsics}

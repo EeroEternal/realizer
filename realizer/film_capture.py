@@ -22,6 +22,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
+from .film_capture_plan import plan_camera, target_visibility
 from .film_capture_texture import bind_texture, filter_texture
 from .film_capture_water import FOAM_RGB, shade_water
 from .media import ffmpeg_path
@@ -275,21 +276,6 @@ def render(
         masks = np.empty((FRAMES, HEIGHT, WIDTH), dtype=np.uint8)
         boxes = []
         additional = {name: (list(changes).index(name) + 1, [], []) for name in extra_anchors}
-    out.mkdir(parents=True, exist_ok=False)
-    if edit:
-        if objects:
-            write_layout({**meta, "objects": objects}, out / "buildings.obj")
-        (out / "edit.json").write_text(edit.model_dump_json(indent=2))
-        np.savez(out / "provenance.npz", source_id=cloud["source_id"], object_id=cloud["object_id"])
-        stats = []
-    samples = np.rint(np.linspace(0, FRAMES - 1, 37)).astype(int)
-    tracks, confidence, coverage = [], [], []
-    video = out / "guide.mp4"
-    context = (
-        closing(Background(background, original_camera, source_xyz, edit, rasterize))
-        if background
-        else nullcontext()
-    )
 
     def project(frame, matrix):
         depth, pixels = rasterize(xyz[:static_count], matrix)
@@ -306,6 +292,47 @@ def render(
         merged = merge_boats(depth, pixels, moving_depth, moving, static_count)
         return depth, merged, pixels, rejected, poses
 
+    if out.exists():
+        raise FileExistsError(out)
+    plan = None
+    if edit and edit.auto_frame:
+        move, camera, plan = plan_camera(
+            original_camera,
+            edit,
+            objects,
+            xyz,
+            motions,
+            project,
+            rasterize,
+            plate=background is not None,
+        )
+        edit = edit.model_copy(update={"camera": move, "auto_frame": False})
+        plan["verification"] = {
+            name: {
+                "hidden_frames": [],
+                "clipped_frames": [],
+                "margin_px": [],
+                "visible_fraction": [],
+            }
+            for name in move.follow
+        }
+
+    out.mkdir(parents=True, exist_ok=False)
+    if edit:
+        if objects:
+            write_layout({**meta, "objects": objects}, out / "buildings.obj")
+        (out / "edit.json").write_text(edit.model_dump_json(indent=2))
+        np.savez(out / "provenance.npz", source_id=cloud["source_id"], object_id=cloud["object_id"])
+        stats = []
+    samples = np.rint(np.linspace(0, FRAMES - 1, 37)).astype(int)
+    tracks, confidence, coverage = [], [], []
+    video = out / "guide.mp4"
+    context = (
+        closing(Background(background, original_camera, source_xyz, edit, rasterize))
+        if background
+        else nullcontext()
+    )
+
     def additional_views():
         for frame, path in texture_views:
             matrix = (survey.K @ camera["world_to_camera"][frame]).astype(np.float32)
@@ -318,6 +345,17 @@ def render(
             depth, index, static, rejected, poses = project(i, projection)
             if motions:
                 motion_poses.append(poses)
+            if plan:
+                for name, audit in plan["verification"].items():
+                    margin, fraction = target_visibility(
+                        xyz, motions[name][0], projection, index, rasterize
+                    )
+                    audit["margin_px"].append(margin)
+                    audit["visible_fraction"].append(fraction)
+                    if margin < 0:
+                        audit["clipped_frames"].append(i)
+                    if fraction == 0:
+                        audit["hidden_frames"].append(i)
             if anchor_object is not None:
                 masks[i], box = object_anchor(index, cloud["object_id"], anchor_id)
                 boxes.append(box)
@@ -426,6 +464,8 @@ def render(
         "fps": FPS,
         "prompt": "",
     }
+    if plan:
+        row["camera_plan"] = plan
     if edit:
         if water:
             np.savez_compressed(
