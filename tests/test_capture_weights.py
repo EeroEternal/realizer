@@ -77,3 +77,40 @@ def test_late_anchors_pack_visible_cells_and_sparse_facades(tmp_path):
     np.savez(tmp_path / "boat.npz", visible=masks * 2)
     with pytest.raises(ValueError, match="anchor masks"):
         late_anchor_map(tmp_path, row, (3, 1, 2), 5)
+
+
+def test_boat_color_guidance_respects_area_occlusion_and_identity(tmp_path):
+    import numpy as np
+
+    from engine.h3_geometry_guide import boost_boat_colors
+
+    masks = np.zeros((5, 16, 20), np.uint8)
+    masks[1, 0, :8] = 1
+    masks[2, 0, :16] = 1
+    masks[3, :2, :12] = 1
+    masks[4, :10] = 1
+    np.savez(tmp_path / "a.npz", visible=masks)
+    other = np.zeros_like(masks)
+    other[3, 10:12] = 1
+    np.savez(tmp_path / "b.npz", visible=other)
+    row = {
+        "object_anchor": {"name": "a", "masks": "a.npz"},
+        "additional_anchors": [{"name": "b", "masks": "b.npz"}],
+        "edit": {"boats": {"a": {"color": [0, 200, 220]}, "b": {"color": [240, 20, 180]}}},
+    }
+    frames = torch.full((5, 16, 20, 3), 100, dtype=torch.uint8)
+    boost_boat_colors(frames, tmp_path, row, 0)
+    assert (frames == 100).all()
+    boost_boat_colors(frames, tmp_path, row, 1)
+    assert (frames[:2] == 100).all()
+    assert frames[2, 0, 0].tolist() == frames[4, 0, 0].tolist() == [50, 150, 160]
+    assert frames[3, 0, 0].tolist() == [0, 200, 220]
+    assert frames[3, 11, 0].tolist() == [240, 20, 180]
+    assert (frames[(masks | other) == 0] == 100).all()
+    with pytest.raises(ValueError, match="boat color strength"):
+        boost_boat_colors(frames, tmp_path, row, float("nan"))
+    with pytest.raises(ValueError, match="boat anchor"):
+        boost_boat_colors(frames, tmp_path, {}, 1)
+    row["edit"]["boats"]["a"]["color"][0] = 256
+    with pytest.raises(ValueError, match="RGB"):
+        boost_boat_colors(frames, tmp_path, row, 1)

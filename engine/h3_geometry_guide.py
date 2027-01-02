@@ -122,6 +122,53 @@ def anchor_weights(weights, row, shape, strength, *, sweep=False):
     return torch.lerp(weights, torch.ones_like(weights), coverage.reshape(-1, 1) * strength)
 
 
+def visible_anchor_masks(folder, row, shape):
+    import numpy as np
+
+    anchors = ([row["object_anchor"]] if "object_anchor" in row else []) + row.get(
+        "additional_anchors", []
+    )
+    for anchor in anchors:
+        path = folder / anchor["masks"]
+        if path.parent != folder:
+            raise ValueError("expected local anchor masks")
+        with np.load(path, allow_pickle=False) as data:
+            masks = data["visible"]
+        if masks.shape != shape or not np.isin(masks, [0, 1]).all():
+            raise ValueError("invalid late anchor masks")
+        yield anchor, masks.astype(bool, copy=False)
+
+
+def boost_boat_colors(images, folder, row, strength):
+    """Tint only visible boat pixels in the RGB conditioning frames before VAE encoding."""
+    import numpy as np
+
+    if not 0 <= strength <= 1:
+        raise ValueError("expected boat color strength in [0,1]")
+    if not strength:
+        return
+    boats = row.get("edit", {}).get("boats", {})
+    found = False
+    shape = (len(images), *images[0].shape[:2])
+    for anchor, masks in visible_anchor_masks(folder, row, shape):
+        if anchor["name"] not in boats:
+            continue
+        color = np.asarray(boats[anchor["name"]]["color"], dtype=np.float32)
+        if color.shape != (3,) or not ((color >= 0) & (color <= 255)).all():
+            raise ValueError("invalid RGB boat color")
+        found = True
+        for image, mask in zip(images, masks, strict=True):
+            area = int(mask.sum())
+            if area <= 8:
+                continue
+            # Fade out at occlusion and preserve hull detail on larger boats.
+            alpha = strength * min(1, (area - 8) / 16, 100 / area)
+            rgb = image.numpy()
+            rgb[mask] = np.rint(rgb[mask] * (1 - alpha) + color * alpha)
+    if not found:
+        raise ValueError("expected a boat anchor for color guidance")
+
+
 def late_anchor_map(folder, row, shape, frames):
     """Pack visible anchors and locked facades into H3's four 16px cells per patch."""
     import numpy as np
@@ -135,18 +182,8 @@ def late_anchor_map(folder, row, shape, frames):
     ):
         raise ValueError("expected capture sample indices matching the latent timeline")
     visible = np.zeros((times, h * 32, w * 32), bool)
-    anchors = ([row["object_anchor"]] if "object_anchor" in row else []) + row.get(
-        "additional_anchors", []
-    )
-    for anchor in anchors:
-        path = folder / anchor["masks"]
-        if path.parent != folder:
-            raise ValueError("expected local anchor masks")
-        with np.load(path, allow_pickle=False) as data:
-            masks = data["visible"]
-        if masks.shape != (frames, h * 32, w * 32) or not np.isin(masks, [0, 1]).all():
-            raise ValueError("invalid late anchor masks")
-        visible |= masks[samples].astype(bool)
+    for _, masks in visible_anchor_masks(folder, row, (frames, h * 32, w * 32)):
+        visible |= masks[samples]
     if row.get("lock_object"):
         for n in range(1 + len(row.get("extra_locks", []))):
             name = f"static-lock-{n}.npz" if n else "static-lock.npz"
@@ -497,7 +534,15 @@ def main():
         help="apply anchor strength to all cells crossed by the object at any guide sample",
     )
     parser.add_argument(
-        "--late-anchors", action="store_true", help="encode local boat and facade masks for late guidance"
+        "--late-anchors",
+        action="store_true",
+        help="encode local boat and facade masks for late guidance",
+    )
+    parser.add_argument(
+        "--boat-color-strength",
+        type=float,
+        default=0,
+        help="tint small visible boat silhouettes before VAE encoding (0 to 1)",
     )
     confidence = parser.add_mutually_exclusive_group()
     confidence.add_argument("--ignore-confidence", action="store_true", help="use baseline weights")
@@ -556,6 +601,7 @@ def main():
             images.append(torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
     finally:
         cap.release()
+    boost_boat_colors(images, args.manifest.parent, row, args.boat_color_strength)
     pipe = MiniMaxH3ModularPipeline.from_pretrained(args.root, local_files_only=True)
     vae = (
         AutoencoderKLMiniMaxH3.from_pretrained(

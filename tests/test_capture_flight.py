@@ -184,3 +184,29 @@ def test_boat_composite_only_uses_visible_masks_and_keeps_shared_frame(tmp_path,
     assert audit["changed"] == audit["visible"] == 4
     assert out[1:3, 1, 0].min() == out[3:, 1, 1].min() == 100
     assert np.count_nonzero(out) == 12
+
+    class ColoredClip(Clip):
+        def __init__(self, source):
+            self.donor = source == "donor"
+            self.index = 0
+
+        def read(self):
+            self.index += 1
+            frame = blank + 128
+            if self.donor:
+                frame[:, :, 0] += 10 * self.index
+            return True, frame
+
+        def grab(self):
+            return self.index != 5
+
+    monkeypatch.setattr(cv2, "VideoCapture", ColoredClip)
+    monkeypatch.setattr(boats, "read_segment", lambda path: pytest.fail("unexpected guide read"))
+    target = tmp_path / "chroma.mp4"
+    audit = boats.finish(sequence, "clip", target, 1, chroma_source="donor")
+    out = np.fromfile(target, np.uint8).reshape(5, 3, 4, 3)
+    assert audit["changed"] == 4
+    assert np.count_nonzero((out != 128).any(axis=-1)) == 4
+    assert out[1, 1, 0, 2] < out[2, 1, 0, 2] < out[3, 1, 1, 2] < out[4, 1, 1, 2]
+    gray = cv2.cvtColor(out.reshape(-1, 4, 3), cv2.COLOR_RGB2GRAY)
+    assert np.abs(gray.astype(float) - 128).max() <= 1

@@ -60,6 +60,31 @@ def score(images, masks, color="cyan", *, include_matches=False):
     }
 
 
+def hull_depth(local, pose, projection):
+    x, y, z, a = pose
+    points = (local @ yaw(a).T + [x, y, z]).astype(np.float32)
+    return rasterize(points, projection)[0]
+
+
+def projected_leaks(row, images, name, color, hidden):
+    """Look for a matching component within 8 pixels of the hidden hull."""
+    if not hidden:
+        return []
+    local = hull(Boat.model_validate(row["edit"]["boats"][name]))[0]
+    camera = row["camera"]
+    leaks = []
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    for i in hidden:
+        projection = (np.asarray(camera["K"]) @ camera["world_to_camera"][i]).astype(np.float32)
+        depth = hull_depth(local, row["boat_poses_xyz_yaw_rad"][i][name], projection)
+        region = cv2.dilate((depth > 0).astype(np.uint8), kernel)
+        roof = cv2.inRange(cv2.cvtColor(images[i], cv2.COLOR_BGR2HSV), *ROOFS[color])
+        _, _, stats, _ = cv2.connectedComponentsWithStats(roof & region)
+        if (stats[1:, 4] >= 6).any():
+            leaks.append(i)
+    return leaks
+
+
 def overlap_frames(row, masks):
     """Use the unoccluded hull projections to locate actual boat-on-boat overlap."""
     bodies = {name: hull(Boat.model_validate(row["edit"]["boats"][name]))[0] for name in masks}
@@ -69,11 +94,9 @@ def overlap_frames(row, masks):
         zip(camera["world_to_camera"], row["boat_poses_xyz_yaw_rad"], strict=True)
     ):
         projection = (np.asarray(camera["K"]) @ rt).astype(np.float32)
-        depths = {}
-        for name, local in bodies.items():
-            x, y, z, a = poses[name]
-            points = (local @ yaw(a).T + [x, y, z]).astype(np.float32)
-            depths[name] = rasterize(points, projection)[0]
+        depths = {
+            name: hull_depth(local, poses[name], projection) for name, local in bodies.items()
+        }
         near, far = depths["Ferry"], depths["Launch"]
         shared = (near > 0) & (far > 0)
         visible = masks["Ferry"][i] | masks["Launch"][i]

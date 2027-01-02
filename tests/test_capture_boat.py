@@ -105,3 +105,34 @@ def test_crossing_requires_visible_overlap_not_just_aligned_boat_centers():
     masks = {k: np.zeros((3, 384, 640), np.uint8) for k in boats}
     masks["Ferry"][[0, 2]] = 1
     assert overlap_frames(row, masks) == [0]
+
+
+def test_projected_boat_colors_ignore_background_and_count_opposite_hue():
+    from examples.eval_capture_sequence import boat_color_hits
+
+    masks = np.zeros((7, 10, 12), np.uint8)
+    masks[:, 1:4, 2:6] = 1
+    masks[4, 1, 2] = 0
+    images = np.zeros((7, 10, 12, 3), np.uint8)
+    images[:, 5:] = [241, 218, 0]
+    images[[0, 1, 3, 4, 6], 1:4, 2:4] = [241, 218, 0]
+    images[[2, 3], 1:4, 4:6] = [175, 26, 255]
+    assert boat_color_hits(images, masks, "cyan") == ({1}, {2})
+    assert boat_color_hits(images, masks, "pink") == ({2}, {1})
+
+
+def test_hidden_hull_rejects_distant_cyan_component():
+    from examples.eval_capture_boat import projected_leaks
+
+    row = {
+        "edit": {"boats": {"Launch": {"route": [[0, 0], [1, 0], [2, 0]]}}},
+        "camera": {
+            "K": [[80, 0, 320], [0, 80, 192], [0, 0, 1]],
+            "world_to_camera": [np.eye(3, 4).tolist()] * 2,
+        },
+        "boat_poses_xyz_yaw_rad": [{"Launch": [0, 0, 25, 0]}] * 2,
+    }
+    images = np.zeros((2, 384, 640, 3), np.uint8)
+    images[:, 300:310, 100:110] = [241, 218, 0]
+    images[1, 190:194, 318:322] = [241, 218, 0]
+    assert projected_leaks(row, images, "Launch", "cyan", [0, 1]) == [1]

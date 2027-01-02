@@ -1126,3 +1126,51 @@ PYTHONPATH=. python examples/eval_capture_temporal.py "$out/sequence.json" \
 | 1 | 77 / 44 / 45 | 166 | 4 | 1.80 px | 2.81 | 20.65 |
 
 这条航线上，强度 1 对中远景模板的改善最大。但在引导片能按颜色同时定位双船的 90 帧中，三组分别保留 52、52、51 帧。船顶颜色和遮挡仍需单独检查，不能由模板命中推断两船身份始终一致。强度 1 时塔楼模板相关系数中位数逐段为 0.723、0.496、0.390，远景仍可能丢失立面细节。仅测了一个种子，默认保持关闭。
+
+### 小船颜色与遮挡复核
+
+在上节的 `--late-strength 1` 条件下，尝试在 VAE 编码前增强小船颜色。新选项 `--boat-color-strength` 默认为 0。设一艘船当帧的可见像素数为 A，A ≤ 8 时跳过，否则按 `strength × min(1, (A-8)/16, 100/A)` 将可见轮廓内的 RGB 向该船在编辑文件中的颜色混合。像素很少时减弱增强，大船则保留更多原有明暗。强度 1 会将 24 至 100 像素的小船在编码输入中涂成单色，可能牺牲白色船壳和纹理。首尾参考图、评测用的 `guide.mp4` 和生成后的画面都不执行这一步。
+
+在上节相同的引导目录副本中重新编码，使用新的输出路径。将服务的 `H3_GEOMETRY_SEQUENCE` 指向该副本的 `sequence.json`，启用重叠段并重启服务。保留上节的提示词和生成参数。
+
+```bash
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+    --anchor-strength 1 --anchor-sweep --with-transport --late-anchors --boat-color-strength 1
+done
+# 服务加载上述五份引导后再运行以下命令
+PYTHONPATH=. python examples/render_capture_sequence.py "$out/sequence.json" \
+  --url http://127.0.0.1:8003 --mix 0.65 --bridges --prompt "$prompt" \
+  --name color100 --late-strength 1
+python -m realizer.film_capture join "$out/sequence.json" data/stanley-color100.mp4 \
+  --clip color100.mp4 --bridge-clip color100.mp4 --bridge-mode detail
+PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
+  data/stanley-{continued,late100,color100}.mp4
+```
+
+`both_colors_in_mask` 在双船模板评测的有效帧中分别检查两艘船的可见轮廓。各船至少有 6 个像素符合原有 HSV 范围，且多于另一艘船的颜色像素，才记为同时命中。两船均以对方颜色占优且达到同样门槛时计入 `both_colors_swapped`。两者都未命中的帧可能缺少足够的颜色信息。`both_colors_and_templates` 要求颜色和模板在同一帧均匹配。上述像素计数不要求连通，原来的 `both_within_8px` 仍按固定搜索区域中最大连通色块的中心计分。
+
+完全不可见时，原有 `leaks` 统计整个搜索区域中至少 6 个连通像素的同色色块。新增 `projected_leaks` 按当帧位姿单独投影未受遮挡的船体，向外扩展 8 px，仅统计这个范围内达到相同连通面积的色块。上节局部引导的 4 帧青色报警均在投影范围以外。两项均为颜色检测，不能排除灰白残影。
+
+全强度着色让船壳趋于单色。为保留原有明暗，另做一组后期对照。使用两次生成的同轨迹、同帧率成片，只在可见船体掩码内混合 YCrCb 的 Cr、Cb，保留局部引导版的 Y。转换回 RGB 时可能发生截断，视频重编码仍会改变部分像素。指定 `--chroma-source` 后不读取引导片 RGB。须自行保证两次生成的相机和时间线一致，脚本检查帧数、尺寸和帧率。强度 0 单独衡量重编码的影响。
+
+```bash
+for pair in 0:0 55:0.55 100:1; do
+  PYTHONPATH=. python examples/finish_capture_boats.py "$out/sequence.json" \
+    data/stanley-late100.mp4 "data/stanley-chroma${pair%:*}.mp4" \
+    --chroma-source data/stanley-color100.mp4 --strength "${pair#*:}"
+done
+PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
+  data/stanley-chroma{0,55,100}.mp4
+```
+
+| 版本 | 双船轮廓内颜色命中 | 双船模板命中 | 同帧均命中 | 分段同帧均命中 | 全区报警 / 投影附近报警 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 未编辑实拍 | 0 | 0 | 0 | 0 / 0 / 0 | 0 / 0 |
+| 局部引导 100% | 51 | 166 | 51 | 51 / 0 / 0 | 4 / 0 |
+| 编码前着色 100% | 259 | 25 | 24 | 24 / 0 / 0 | 0 / 0 |
+| 仅重编码 | 52 | 165 | 52 | 52 / 0 / 0 | 4 / 0 |
+| 色度混合 55% | 155 | 134 | 94 | 60 / 30 / 4 | 4 / 0 |
+| 色度混合 100% | 225 | 86 | 75 | 58 / 14 / 3 | 4 / 0 |
+
+在 295 个有效帧中，55% 色度混合的联合命中最多，但比仅重编码少了 31 帧模板命中。第三段仅 4/79 帧通过联合检查。各版均未检出两船同时交换颜色，颜色缺失时无法确认身份。接缝均值从仅重编码的 2.82 变为 2.83，双向时序 MAE 均约 20.39。以上只覆盖一条航线和一个种子，未改变默认流程。
