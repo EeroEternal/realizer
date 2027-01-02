@@ -25,9 +25,13 @@ def buildings(path: Path):
 
 def export_layout(world: Path, output: Path):
     meta = json.loads((world / "world.json").read_text())
+    return write_layout(meta, output)
+
+
+def write_layout(meta, output: Path):
     if not meta.get("objects"):
         raise ValueError("world has no fitted buildings")
-    lines = ["# Z-up, " + meta["units"], "# " + meta["credit"]]
+    lines = ["# Z-up, " + meta["units"], "# " + meta.get("credit", "")]
     for i, (name, obj) in enumerate(meta["objects"].items()):
         corner = np.array(obj["corner"], dtype=float)
         size = np.array(obj["size"], dtype=float)

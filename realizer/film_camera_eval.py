@@ -199,12 +199,14 @@ def projection_error(video, tracks, *, temporal=False):
     }
 
 
-def projection_samples(video, tracks, *, temporal=False, frames=None, size=None):
+def projection_samples(video, tracks, *, temporal=False, frames=None, size=None, offset=0):
     """Yield diagnostics and pixel errors indexed by Blender point, NaN for lost tracks."""
     cap = cv2.VideoCapture(str(video))
     samples = []
     try:
-        count = frames if frames is not None else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if offset < 0 or not all(cap.grab() for _ in range(offset)):
+            raise ValueError("invalid projection start offset")
+        count = frames if frames is not None else int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - offset
         if not tracks or count <= len(tracks):
             raise ValueError("need a video longer than the projection sample count")
         times = np.rint(np.linspace(0, count - 1, len(tracks) + 1)).astype(int)

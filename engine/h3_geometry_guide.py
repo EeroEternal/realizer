@@ -99,6 +99,120 @@ def manifest_weights(row, shape, *, uniform=False):
     return weighted
 
 
+def anchor_weights(weights, row, shape, strength, *, sweep=False):
+    """Increase only patches covered by visible object pixels, up to unit weight."""
+    if not 0 <= strength <= 1:
+        raise ValueError("invalid anchor strength")
+    if not strength:
+        return weights
+    coverage = torch.as_tensor(
+        row.get("anchor_union_coverage", row.get("object_anchor", {}).get("coverage", [])),
+        dtype=torch.float32,
+    )
+    if (
+        coverage.shape != shape
+        or not coverage.isfinite().all()
+        or (coverage < 0).any()
+        or (coverage > 1).any()
+    ):
+        raise ValueError("expected object anchor coverage matching the guide grid")
+    if sweep:
+        # Keep guiding the vacated water and occluder, including fully hidden frames.
+        coverage = (coverage.amax(dim=0) > 0).float().expand_as(coverage)
+    return torch.lerp(weights, torch.ones_like(weights), coverage.reshape(-1, 1) * strength)
+
+
+def visible_anchor_masks(folder, row, shape):
+    import numpy as np
+
+    anchors = ([row["object_anchor"]] if "object_anchor" in row else []) + row.get(
+        "additional_anchors", []
+    )
+    for anchor in anchors:
+        path = folder / anchor["masks"]
+        if path.parent != folder:
+            raise ValueError("expected local anchor masks")
+        with np.load(path, allow_pickle=False) as data:
+            masks = data["visible"]
+        if masks.shape != shape or not np.isin(masks, [0, 1]).all():
+            raise ValueError("invalid late anchor masks")
+        yield anchor, masks.astype(bool, copy=False)
+
+
+def boost_boat_colors(images, folder, row, strength):
+    """Tint only visible boat pixels in the RGB conditioning frames before VAE encoding."""
+    import numpy as np
+
+    if not 0 <= strength <= 1:
+        raise ValueError("expected boat color strength in [0,1]")
+    if not strength:
+        return
+    boats = row.get("edit", {}).get("boats", {})
+    found = False
+    shape = (len(images), *images[0].shape[:2])
+    for anchor, masks in visible_anchor_masks(folder, row, shape):
+        if anchor["name"] not in boats:
+            continue
+        color = np.asarray(boats[anchor["name"]]["color"], dtype=np.float32)
+        if color.shape != (3,) or not ((color >= 0) & (color <= 255)).all():
+            raise ValueError("invalid RGB boat color")
+        found = True
+        for image, mask in zip(images, masks, strict=True):
+            area = int(mask.sum())
+            if area <= 8:
+                continue
+            # Fade out at occlusion and preserve hull detail on larger boats.
+            alpha = strength * min(1, (area - 8) / 16, 100 / area)
+            rgb = image.numpy()
+            rgb[mask] = np.rint(rgb[mask] * (1 - alpha) + color * alpha)
+    if not found:
+        raise ValueError("expected a boat anchor for color guidance")
+
+
+def late_anchor_map(folder, row, shape, frames):
+    """Pack visible anchors and locked facades into H3's four 16px cells per patch."""
+    import numpy as np
+
+    times, h, w = shape
+    samples = row.get("sample_indices")
+    if (
+        not isinstance(samples, list)
+        or any(type(i) is not int for i in samples)
+        or samples != np.rint(np.linspace(0, frames - 1, times)).astype(int).tolist()
+    ):
+        raise ValueError("expected capture sample indices matching the latent timeline")
+    visible = np.zeros((times, h * 32, w * 32), bool)
+    for _, masks in visible_anchor_masks(folder, row, (frames, h * 32, w * 32)):
+        visible |= masks[samples]
+    if row.get("lock_object"):
+        for n in range(1 + len(row.get("extra_locks", []))):
+            name = f"static-lock-{n}.npz" if n else "static-lock.npz"
+            with np.load(folder / name, allow_pickle=False) as data:
+                offsets, pixels = data["offsets"], data["pixels"]
+            if (
+                offsets.shape != (frames + 1,)
+                or offsets.dtype.kind != "i"
+                or offsets[0] != 0
+                or offsets[-1] != len(pixels)
+                or (np.diff(offsets) < 0).any()
+                or pixels.ndim != 1
+                or pixels.dtype.kind != "i"
+                or (pixels < 0).any()
+                or (pixels >= h * w * 1024).any()
+            ):
+                raise ValueError("invalid late facade masks")
+            for dest, i in zip(visible, samples, strict=True):
+                dest.ravel()[pixels[offsets[i] : offsets[i + 1]]] = True
+    if not visible.any():
+        raise ValueError("no visible late anchors")
+    cells = torch.from_numpy(visible.reshape(times, h * 2, 16, w * 2, 16).any(axis=(2, 4))).float()
+    # Allow for the temporal receptive field and feather the spatial edge.
+    core = torch.nn.functional.max_pool3d(cells[None, None], (3, 1, 1), 1, (1, 0, 0))[0, 0]
+    halo = torch.nn.functional.max_pool2d(core, 3, 1, 1)
+    weights = torch.maximum(core, halo * 0.35)
+    return weights.reshape(times, h, 2, w, 2).transpose(2, 3).reshape(-1, 4)
+
+
 def structure_delta(delta, weights, patch_grid):
     """Smooth on the actual latent grid, without mixing frames or unsupported pixels."""
     from torch.nn.functional import pad
@@ -132,7 +246,7 @@ def structure_delta(delta, weights, patch_grid):
 
 
 class LatentGuide:
-    """Guide only target video rows, with a late free denoise phase."""
+    """Release global guidance late, optionally retaining local anchor weights."""
 
     def __init__(
         self,
@@ -147,6 +261,8 @@ class LatentGuide:
         plate_strength=0.0,
         transport=None,
         transport_mix=0.0,
+        late_anchors=None,
+        late_strength=0.0,
     ):
         if (
             guide.ndim != 2
@@ -223,21 +339,68 @@ class LatentGuide:
             moved = first[transport.clamp_min(0)].transpose(1, 2).reshape_as(guide)
             self.guide = guide.float().lerp(moved.float(), transport_mix)
             weights = weights * (transport >= 0).repeat(1, 24)
+        if late_anchors is not None and (
+            late_anchors.shape != (len(guide), 4)
+            or guide.shape[1] != 96
+            or not late_anchors.is_floating_point()
+            or not late_anchors.isfinite().all()
+            or (late_anchors < 0).any()
+            or (late_anchors > 1).any()
+        ):
+            raise ValueError("invalid late anchor map")
+        if not 0 <= late_strength <= 1 or (
+            late_strength and (late_anchors is None or structure_mix or transport_mix or not strength)
+        ):
+            raise ValueError("late strength requires anchors and direct geometry guidance")
+        self.late_anchors = late_anchors
+        self.late_weights = late_anchors.repeat(1, 24) * late_strength if late_strength else None
         self.weights = weights
         self.strength = strength
         self.release = release
         self.structure_mix = structure_mix
         self.patch_grid = patch_grid
+        self.capture_tail = False
+        self.tail = None
+        self.carry = None
+
+    def continue_from(self, residual, strength):
+        """Advect the old shot's terminal error along the new shot's visible tracks."""
+        if self.transport is None or not 0 < strength <= 1:
+            raise ValueError("continuation needs transport and a positive strength")
+        patches = self.patch_grid[0] * self.patch_grid[1]
+        if residual.shape != (patches, 96) or not residual.isfinite().all():
+            raise ValueError("invalid continuation grid")
+        frames = min(4, len(self.guide) // patches - 1)
+        mapping = self.transport[: frames * patches]
+        src = residual.float().reshape(-1, 24, 4).transpose(1, 2).reshape(-1, 24)
+        moved = src[mapping.clamp_min(0)] * (mapping >= 0).unsqueeze(-1)
+        fade = 1 - torch.arange(frames, dtype=torch.float32) / frames
+        self.carry = moved.transpose(1, 2).reshape(-1, 96) * (
+            strength * fade.repeat_interleave(patches)[:, None]
+        )
+
+    def boundary_step(self, guided, t):
+        if t >= 1 - 1e-6:
+            if self.capture_tail:
+                patches = self.patch_grid[0] * self.patch_grid[1]
+                self.tail = guided[-patches:].detach().float().cpu() - self.guide[-patches:].float()
+            if self.carry is not None:
+                guided = guided.clone()
+                guided[: len(self.carry)] += self.carry.to(guided)
+        return guided
 
     def apply(self, predicted, noise, t):
         if noise.shape != self.guide.shape or predicted.shape != noise.shape:
             raise ValueError("guide and H3 video layout differ")
         if not 0 <= t <= 1:
             raise ValueError("invalid H3 time")
-        if t >= self.release or not self.strength:
+        if (t >= self.release and self.late_weights is None) or not self.strength:
             return predicted
-        fade = min(1.0, (self.release - t) / 0.15)
+        fade = max(0.0, min(1.0, (self.release - t) / 0.15))
         amount = self.weights.to(predicted.device) * (self.strength * fade)
+        # A local floor keeps the original schedule everywhere else.
+        if self.late_weights is not None:
+            amount = torch.maximum(amount, self.late_weights.to(predicted.device))
         target = noise.float().lerp(self.guide.to(predicted.device).float(), t)
         if self.structure_mix:
             delta = target - predicted.float()
@@ -261,7 +424,7 @@ class LatentGuide:
                 noise = sample.detach().clone()
             result = original(model_output, timestep, sample, return_dict=return_dict)
             t = 1.0 - float(scheduler.sigmas[scheduler.step_index])
-            guided = self.apply(result[0], noise, t)
+            guided = self.boundary_step(self.apply(result[0], noise, t), t)
             if return_dict:
                 result["prev_sample"] = guided
                 return result
@@ -305,6 +468,7 @@ def load_guide(path):
             guide,
             f.get_tensor("weights"),
             plate_coverage=coverage,
+            late_anchors=f.get_tensor("late_anchors") if "late_anchors" in keys else None,
             patch_grid=(height // 32, width // 32),
             transport=f.get_tensor("transport") if "transport" in keys else None,
         )
@@ -325,9 +489,10 @@ def configure_guide(artifact, request, *, frames, height, width):
         "structure_mix",
         "plate_strength",
         "transport_mix",
+        "late_strength",
     }:
         raise ValueError(
-            "expected geometry strength, release, structure_mix, plate_strength or transport_mix"
+            "expected geometry strength, release, structure_mix, plate_strength, transport_mix or late_strength"
         )
     if any(type(v) not in (float, int) for v in request.values()):
         raise ValueError("expected numeric geometry settings")
@@ -335,6 +500,7 @@ def configure_guide(artifact, request, *, frames, height, width):
         base.guide,
         base.weights,
         plate_coverage=base.plate_coverage,
+        late_anchors=base.late_anchors,
         transport=base.transport,
         patch_grid=(height // 32, width // 32),
         **request,
@@ -360,6 +526,24 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--root", default="/models/MiniMax-H3")
     parser.add_argument("--row", type=int, default=-1)
+    parser.add_argument(
+        "--anchor-strength", type=float, default=0, help="visible object weight boost, 0 to 1"
+    )
+    parser.add_argument(
+        "--anchor-sweep", action="store_true",
+        help="apply anchor strength to all cells crossed by the object at any guide sample",
+    )
+    parser.add_argument(
+        "--late-anchors",
+        action="store_true",
+        help="encode local boat and facade masks for late guidance",
+    )
+    parser.add_argument(
+        "--boat-color-strength",
+        type=float,
+        default=0,
+        help="tint small visible boat silhouettes before VAE encoding (0 to 1)",
+    )
     confidence = parser.add_mutually_exclusive_group()
     confidence.add_argument("--ignore-confidence", action="store_true", help="use baseline weights")
     confidence.add_argument(
@@ -371,6 +555,8 @@ def main():
         help="include the visible first-frame feature map",
     )
     args = parser.parse_args()
+    if args.anchor_sweep and not args.anchor_strength:
+        parser.error("--anchor-sweep requires nonzero --anchor-strength")
     if args.output.exists():
         parser.error("choose a new output")
     row = json.loads(args.manifest.read_text())[args.row]
@@ -393,7 +579,13 @@ def main():
             parser.error("expected H3-sized Blender video with 17*n+5 frames")
         shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
         weights = manifest_weights(row, shape, uniform=args.uniform_confidence)
-        tensors = {"weights": weights}
+        tensors = {
+            "weights": anchor_weights(
+                weights, row, shape, args.anchor_strength, sweep=args.anchor_sweep
+            )
+        }
+        if args.late_anchors:
+            tensors["late_anchors"] = late_anchor_map(args.manifest.parent, row, shape, frames)
         if args.with_transport:
             tensors["transport"] = transport_indices(row["trajectory_tracks"], shape)
         if "plate_coverage" in row:
@@ -409,6 +601,7 @@ def main():
             images.append(torch.from_numpy(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
     finally:
         cap.release()
+    boost_boat_colors(images, args.manifest.parent, row, args.boat_color_strength)
     pipe = MiniMaxH3ModularPipeline.from_pretrained(args.root, local_files_only=True)
     vae = (
         AutoencoderKLMiniMaxH3.from_pretrained(

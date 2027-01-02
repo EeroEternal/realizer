@@ -77,8 +77,17 @@ class Survey:
         axis = cv2.Rodrigues(self.rotations[i] @ start.T)[0]
         return center, cv2.Rodrigues(axis * a)[0] @ start
 
-    def path(self, start):
-        frames = start + np.arange(FRAMES) * self.fps / FPS
+    def path(self, start, segments=1, *, fixed_source=False, match_reference=False):
+        if segments < 1:
+            raise ValueError("expected at least one segment")
+        frames = start + np.arange(1 + (FRAMES - 1) * segments) * self.fps / FPS
+        if fixed_source:
+            frames.fill(start)
+        if match_reference:
+            # reference() decodes nearest integer frames, including ties to even.
+            self.sample(frames[0])
+            self.sample(frames[-1])
+            frames = np.rint(frames)
         poses, matrices = [], []
         for i, frame in enumerate(frames):
             center, rotation = self.sample(frame)

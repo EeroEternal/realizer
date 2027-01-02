@@ -711,6 +711,14 @@ def main() -> None:
     proxy = DistributedDiTProxy(fast_tr, rank=0, world_size=world_size)
     vae_proxy = DistributedVAEProxy(local_vae, rank=0, world_size=world_size)
     geometry_artifact = None
+    sequence = None
+    if sequence_path := os.environ.get("H3_GEOMETRY_SEQUENCE"):
+        if PROFILE.reference or os.environ.get("H3_GEOMETRY_GUIDE"):
+            raise ValueError("sequence requires FL2VA without a single guide")
+        from h3_sequence import SequenceGuides
+        sequence = SequenceGuides(
+            sequence_path, bridges=os.environ.get("H3_GEOMETRY_BRIDGES") == "1"
+        )
     if guide_path := os.environ.get("H3_GEOMETRY_GUIDE"):
         if PROFILE.reference:
             raise ValueError("geometry guidance requires FL2VA")
@@ -784,7 +792,9 @@ def main() -> None:
             "camera_adapter": bool(CAMERA_PATH or RAY_PATH),
             "layer_adapters": layer_kinds,
             "layer_camera": bool(RAY_PATH),
-            "geometry_grid": geometry_artifact[0] if geometry_artifact else None,
+            "geometry_grid": sequence.size if sequence else (geometry_artifact[0] if geometry_artifact else None),
+            "geometry_segments": len(sequence.segments) if sequence else None,
+            "geometry_bridges": len(sequence.bridges) if sequence else None,
             "actor_memory": bool(ACTOR_PATH),
             "actor_adaptive": adaptive_available,
             "refiner": proxy.refiner_kind,
@@ -903,7 +913,7 @@ def main() -> None:
                 raise HTTPException(status_code=400, detail="lsp_checkpoint requires single-rank (world_size=1) FastH3")
             if mid_preview_req and mid_preview_req.get("enabled"):
                 raise HTTPException(status_code=400, detail="lsp_checkpoint cannot be combined with mid_preview_config")
-            if geometry_artifact is not None:
+            if geometry_artifact is not None or sequence is not None:
                 raise HTTPException(status_code=400, detail="lsp_checkpoint cannot be combined with geometry guidance")
 
         if (input_reference is not None or last_reference is not None) and ref_uploads:
@@ -980,11 +990,19 @@ def main() -> None:
             if fps != 24 or (mid_preview_req and mid_preview_req.get("enabled")):
                 raise HTTPException(status_code=422, detail="geometry requires 24 fps without checkpoint preview")
             try:
-                geometry = configure_guide(
-                    geometry_artifact, extra["geometry_guide"],
-                    frames=num_frames, height=height, width=width,
-                )
-            except ValueError as exc:
+                if sequence is not None:
+                    if task_mode != "fl2va":
+                        raise ValueError("sequence requires FL2VA")
+                    geometry, image, segment = sequence.prepare(
+                        extra["geometry_guide"], image, last_image,
+                        frames=num_frames, height=height, width=width,
+                    )
+                else:
+                    geometry = configure_guide(
+                        geometry_artifact, extra["geometry_guide"],
+                        frames=num_frames, height=height, width=width,
+                    )
+            except (ValueError, TypeError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         camera = extra.get("camera_rays")
         if camera is not None:
@@ -1242,6 +1260,9 @@ def main() -> None:
             else:
                 audio = None
             mp4_bytes = await asyncio.to_thread(_mux_video_audio, videos, audio, fps)
+            continuation = None
+            if sequence is not None and geometry is not None and geometry.capture_tail:
+                continuation = sequence.store(segment, geometry, Image.fromarray(videos[-1]))
             t_e2e = time.perf_counter() - t_start
 
         headers = {
@@ -1272,6 +1293,8 @@ def main() -> None:
             "X-Prompt-Schedule-Segments": str(len(schedule)),
             "X-Denoise-Trace": json.dumps(trace_payload, separators=(",", ":")),
         }
+        if continuation:
+            headers["X-H3-Continuation"] = continuation
         if preview_proxy is not None:
             headers["X-Mid-Preview-Action"] = (
                 preview_proxy.events[-1]["action"] if preview_proxy.events else "continue"
