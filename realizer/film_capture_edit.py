@@ -21,12 +21,15 @@ class CameraMove(Spec):
     end_offset: Vec | None = None
     pivot: Vec | str | None = None
     orbit_deg: float = Field(default=0, ge=-180, le=180)
+    orbit_bend_deg: float = Field(default=0, ge=-15, le=15)
     tilt_deg: float = Field(default=0, ge=-90, le=90)
     fixed_source: bool = False
     follow: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def check_pivot(self):
+        if self.orbit_bend_deg and not self.follow:
+            raise ValueError("orbit_bend_deg requires follow")
         if self.follow and self.pivot is not None:
             raise ValueError("follow supplies its own pivot")
         if len(set(self.follow)) != len(self.follow):
@@ -109,6 +112,7 @@ class Water(Spec):
 
 class Edit(Spec):
     auto_frame: bool = False
+    refine_orbit: bool = False
     camera: CameraMove = Field(default_factory=CameraMove)
     boats: dict[str, Boat] = Field(default_factory=dict)
     remove: list[str] = Field(default_factory=list)
@@ -130,6 +134,8 @@ class Edit(Spec):
             raise ValueError("water effects require boats")
         if self.boats and self.water_z is None:
             raise ValueError("boat routes require water_z")
+        if self.refine_orbit and not self.camera.follow:
+            raise ValueError("refine_orbit requires camera.follow")
         if self.auto_frame and not self.camera.follow:
             raise ValueError("auto_frame requires camera.follow")
         self.camera.follow_targets(self.boats)
@@ -175,6 +181,13 @@ def camera_path(camera, move, objects, *, boats=None):
         current = midpoint(t) if targets else pivot
         center = current + spin @ (center - pivot) + shift
         rotation = tilt @ rt[:, :3] @ spin.T
+        if move.orbit_bend_deg:
+            # Preserve both boundary poses and velocities. Rotate the entire rig
+            # after translation so the tracked midpoint stays on its original ray.
+            weight = 16 * t**2 * (1 - t) ** 2
+            bend = yaw(np.deg2rad(move.orbit_bend_deg * weight))
+            center = current + bend @ (center - current)
+            rotation = rotation @ bend.T
         poses.append([i + 1, *center, *(center + rotation[2])])
         extrinsics.append(np.column_stack((rotation, -rotation @ center)).tolist())
     return {**camera, "poses": poses, "world_to_camera": extrinsics}

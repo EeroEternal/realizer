@@ -528,3 +528,46 @@ PYTHONPATH=. python examples/eval_capture_edit.py "$out" data/auto-strong/{basel
 |双船航线增强引导|1.36|84|20|
 
 选择增强组用于对照手工跟拍成片，保持相同的倒影和泡沫参数。后期后同时匹配 85/116，交会时 20/20。仅首尾帧组的全片同时匹配次数最高。该指标使用颜色阈值和 8 像素距离，预演自身也只匹配 85/116。一次实验无法判断自动规划对不同场景的普遍收益。
+
+### 固定首尾机位的轨迹微调
+
+在编辑文件顶层启用 `"refine_orbit": true` 并指定 `camera.follow`。可独立用于已选定的跟拍镜头，也可与 `auto_frame` 一起使用，先选择机位，再微调轨迹。两项都默认关闭。
+
+微调以船队水面中点为轴心，在世界坐标中同步旋转相机位置和朝向，保留中点在原构图中的位置。归一化时间 t 从 0 到 1，额外旋转角度为 `camera.orbit_bend_deg * 16 * t² * (1 - t)²`。首尾的额外角度与一阶导数均为零，镜头中间达到指定角度。它保持首尾位姿和瞬时速度，不能保证与相邻镜头的加速度连续。
+
+规划器在原角度上尝试 0、−1、+1、−2、+2 度的调整，跳过超出 ±15° 范围的结果。每条候选都完整投影 124 帧，最多增加 620 次深度合成。优先减少出画次数，然后补足 32 像素边距。其余条件相同时，最大化有效可见比例均值减去参考图缺失比例和运动惩罚。船体可见比例 v 对应的有效值为 `max(0, v - 0.05) / 0.95`。露出不到 5% 的船体不计收益，避免一两个像素改变整个镜头的评分。运动惩罚为调整角度平方乘以 0.001，对应固定时长下额外角加速度平方积分的相对大小。此项不限制实际航速或加速度。
+
+`camera_plan.refinement` 保存逐帧评分汇总与选中序号。可见性次数按每艘跟拍船分别计数，低于一半的次数包含完全遮挡。最终逐帧数据仍在 `camera_plan.verification`。输出的 `edit.json` 已写入选定角度并关闭两项搜索，回放无需重新评分。
+
+```bash
+out=data/smooth
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat-smooth.json --background data/ref \
+  --anchor-object Launch --anchor-object Ferry
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" --anchor-strength 1 --anchor-sweep
+# 加载本次 sweep.safetensors，保持与自动机位相同的生成参数
+python examples/render_capture_pair.py "$out" chase --url http://127.0.0.1:8003 \
+  --strength 0.95 --release 0.88 --out data/smooth-strong
+PYTHONPATH=. python examples/eval_capture_boat.py --crossing "$out" data/smooth-strong/{baseline,generated}.mp4
+```
+
+赤柱样例中，首尾 PNG 字节完全一致。五条轨迹都没有船体出画，最小边距都是 35.17 像素。下表汇总 124 帧 × 2 艘船。−2° 在第 24 帧（从 1 开始）只剩 1 个船体像素。只按完全遮挡次数会选中它，按有效可见比例、背景缺失和运动惩罚综合评分则选中 +2°。
+
+|中段偏移|完全不可见|可见不足一半|平均可见比例|超出参考图且无点云|
+|---|---:|---:|---:|---:|
+|0°|6|52|77.99%|3.69%|
+|−1°|6|53|77.85%|3.89%|
+|+1°|6|52|78.11%|3.50%|
+|−2°|5|53|77.65%|4.09%|
+|+2°|6|51|78.30%|3.33%|
+
+选中轨迹的相机位置与原轨迹最多相差 5.24 个场景单位。按 24 fps 对相机中心做有限差分，峰值速度从 5.40 增至 8.35 个场景单位/秒，峰值加速度从 0.38 增至 5.99 个场景单位/秒²。中段运动更快，完全遮挡时间未缩短。此例仅验证有限候选中的构图权衡，不代表真实飞行器能执行该轨迹。
+
+用相同首尾帧和同一场景渲染两条路径后，可交叉比较两个视频对两条预演轨迹的误差。脚本按首帧像素位置和深度对齐两组静态地标，只统计两个视频均跟踪到的点，排除首尾帧。每个视频的结果数组依次对应原轨迹、微调轨迹。
+
+```bash
+PYTHONPATH=. python examples/eval_capture_orbit.py data/auto data/smooth \
+  data/auto-strong/generated.mp4 data/smooth-strong/generated.mp4
+```
+
+赤柱 0° 与 +2° 的 FastH3 增强组使用相同的首尾图、提示词、种子 3103 和 8 步参数。在 35 个共同采样时刻，原视频对两条路径的误差分别为 1.37 和 4.50 像素，微调视频分别为 2.78 和 2.02 像素。两组生成结果均更接近各自的引导，但微调组自身误差较大。按 +2° 预演评测，增强组双船匹配 83/116，加相同水面后期后为 86/116，交会时均匹配 19/19。交会帧数随视角变化。颜色阈值会受后期影响，单次结果不能证明船体控制精度提高。

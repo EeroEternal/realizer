@@ -295,7 +295,7 @@ def render(
     if out.exists():
         raise FileExistsError(out)
     plan = None
-    if edit and edit.auto_frame:
+    if edit and (edit.auto_frame or edit.refine_orbit):
         move, camera, plan = plan_camera(
             original_camera,
             edit,
@@ -306,7 +306,7 @@ def render(
             rasterize,
             plate=background is not None,
         )
-        edit = edit.model_copy(update={"camera": move, "auto_frame": False})
+        edit = edit.model_copy(update={"camera": move, "auto_frame": False, "refine_orbit": False})
         plan["verification"] = {
             name: {
                 "hidden_frames": [],

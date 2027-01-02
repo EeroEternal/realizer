@@ -46,7 +46,7 @@ def target_visibility(xyz, span, matrix, index, rasterize):
     margin = float(min(uv.min(), (np.array([WIDTH, HEIGHT]) - uv).min()))
     full = np.count_nonzero(rasterize(points, matrix)[0])
     seen = np.count_nonzero((index >= span.start) & (index < span.stop))
-    return margin, seen / max(1, full)
+    return margin, float(seen / max(1, full))
 
 
 def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plate=False):
@@ -55,14 +55,10 @@ def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plat
     frames = np.rint(np.linspace(0, len(camera["poses"]) - 1, 25)).astype(int)
     y, x = np.mgrid[4:HEIGHT:8, 4:WIDTH:8]
     rays = np.stack([x + 0.5, y + 0.5, np.ones_like(x)], axis=-1) @ np.linalg.inv(k).T
-    scores = []
-    best = None
-    for move in candidates(camera, edit, objects):
-        path = camera_path(camera, move, objects, boats=edit.boats)
-        if min(p[3] for p in path["poses"]) <= edit.water_z:
-            continue
+
+    def measure(move, path, indices):
         visibility, margins, gaps = [], [], []
-        for i in frames:
+        for i in indices:
             matrix = (k @ path["world_to_camera"][i]).astype(np.float32)
             _, index, _, _, _ = project(int(i), matrix)
             if plate:
@@ -78,19 +74,33 @@ def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plat
                 )
                 margins.append(margin)
                 visibility.append(fraction)
-        score = {
+        return {
             "camera": move.model_dump(mode="json"),
             "clipped": sum(m < 0 for m in margins),
+            "below_half": sum(v < 0.5 for v in visibility),
             "hidden": visibility.count(0.0),
+            # Suppress one-pixel slivers without a discontinuous visibility bonus.
+            "usable_visibility": float(
+                np.mean(np.maximum(0, np.asarray(visibility) - 0.05) / 0.95)
+            ),
             "min_margin_px": min(margins),
             "outside_plate": float(np.mean(gaps)) if gaps else 0.0,
             "mean_visible": float(np.mean(visibility)),
         }
+
+    scores = []
+    best = None
+    options = candidates(camera, edit, objects) if edit.auto_frame else [edit.camera]
+    for move in options:
+        path = camera_path(camera, move, objects, boats=edit.boats)
+        if min(p[3] for p in path["poses"]) <= edit.water_z:
+            continue
+        score = measure(move, path, frames)
         scores.append(score)
         key = (
             score["clipped"],
             score["hidden"],
-            max(0, 32 - min(margins)),
+            max(0, 32 - score["min_margin_px"]),
             score["outside_plate"] - score["mean_visible"],
         )
         if best is None or key < best[0]:
@@ -98,8 +108,35 @@ def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plat
     if best is None:
         raise ValueError("no camera candidate above water")
     _, selected, move, path = best
-    return (
-        move,
-        path,
-        {"sample_indices": frames.tolist(), "selected": selected, "candidates": scores},
-    )
+    plan = {"sample_indices": frames.tolist(), "selected": selected, "candidates": scores}
+    if edit.refine_orbit:
+        move, path, plan["refinement"] = refine_orbit(camera, move, objects, edit.boats, measure)
+    return move, path, plan
+
+
+def refine_orbit(camera, base, objects, boats, measure):
+    """Try bounded, smooth changes to a follow orbit, scoring every frame."""
+    scores = []
+    best = None
+    indices = range(len(camera["poses"]))
+    for change in (0, -1, 1, -2, 2):
+        angle = base.orbit_bend_deg + change
+        if abs(angle) > 15:
+            continue
+        move = base.model_copy(update={"orbit_bend_deg": angle})
+        path = camera_path(camera, move, objects, boats=boats)
+        score = measure(move, path, indices)
+        # Integrated squared angular acceleration of the quartic deviation
+        # is proportional to the squared amplitude for a fixed shot length.
+        penalty = 0.001 * change**2
+        score["motion_penalty"] = penalty
+        scores.append(score)
+        key = (
+            score["clipped"],
+            max(0, 32 - score["min_margin_px"]),
+            score["outside_plate"] - score["usable_visibility"] + penalty,
+        )
+        if best is None or key < best[0]:
+            best = (key, len(scores) - 1, move, path)
+    _, selected, move, path = best
+    return move, path, {"selected": selected, "candidates": scores}

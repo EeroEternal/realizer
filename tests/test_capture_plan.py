@@ -83,10 +83,12 @@ def test_plate_penalty_uses_uncovered_pixels():
     assert all(0 <= c["outside_plate"] <= 1 for c in plan["candidates"])
 
 
-def test_render_records_full_verification_and_resolved_edit(tmp_path):
+@pytest.mark.parametrize("refine", [False, True])
+def test_render_records_full_verification_and_resolved_edit(tmp_path, refine):
     from realizer.film_capture import render
 
     camera, edit = scene()
+    edit.refine_orbit = refine
     pose = {
         "C": camera["poses"][0][1:4],
         "R": np.array(camera["world_to_camera"][0])[:, :3].tolist(),
@@ -121,4 +123,109 @@ def test_render_records_full_verification_and_resolved_edit(tmp_path):
     ]
     resolved = Edit.model_validate_json((out / "edit.json").read_text())
     assert not resolved.auto_frame and edit.auto_frame
-    assert resolved.camera.model_dump(mode="json") == plan["candidates"][plan["selected"]]["camera"]
+    assert not resolved.refine_orbit and edit.refine_orbit == refine
+    stage = plan["refinement"] if refine else plan
+    winner = stage["candidates"][stage["selected"]]
+    assert resolved.camera.model_dump(mode="json") == winner["camera"]
+    if refine:
+        assert winner["hidden"] == len(audit["hidden_frames"])
+        assert winner["below_half"] == sum(v < 0.5 for v in audit["visible_fraction"])
+
+
+def test_bend_preserves_boundaries_and_moving_pivot_even_with_offsets():
+    camera, edit = scene()
+    move = edit.camera.model_copy(
+        update={"orbit_deg": -10, "offset": (1, 2, 3), "end_offset": (2, 3, 1), "tilt_deg": 8}
+    )
+    base = camera_path(camera, move, {}, boats=edit.boats)
+    bent = camera_path(camera, move.model_copy(update={"orbit_bend_deg": 2}), {}, boats=edit.boats)
+    a, b = [np.array(path["world_to_camera"]) for path in (base, bent)]
+    assert np.allclose(a[[0, -1]], b[[0, -1]])
+    assert not np.allclose(a[60], b[60])
+    assert np.allclose(np.linalg.det(b[:, :, :3]), 1)
+    for i, t in enumerate(np.linspace(0, 1, len(a))):
+        pivot = [*edit.boats["boat"].center_xy(t), edit.water_z, 1]
+        assert np.allclose(a[i] @ pivot, b[i] @ pivot)
+    delta = np.array(bent["poses"])[:, 1:4] - np.array(base["poses"])[:, 1:4]
+    assert np.linalg.norm(delta[[1, -2]], axis=1).max() < 0.002
+
+
+def test_refine_without_reframing_recovers_occluded_point():
+    camera, edit = scene()
+    edit.camera.tilt_deg = 15
+    edit.auto_frame = False
+    edit.refine_orbit = True
+    move, path, plan = select(camera, edit, blocker=True)
+    assert len(plan["candidates"]) == 1
+    assert move.offset == edit.camera.offset and move.tilt_deg == 15
+    report = plan["refinement"]
+    original = report["candidates"][0]
+    assert original["hidden"] == 124
+    winner = report["candidates"][report["selected"]]
+    assert 2 <= winner["hidden"] < original["hidden"]
+    assert winner["camera"] == move.model_dump(mode="json")
+    assert path == camera_path(camera, move, {}, boats=edit.boats)
+    assert select(camera, edit)[2]["refinement"]["selected"] == 0
+
+
+def test_bend_requires_follow_and_limits_search():
+    with pytest.raises(ValueError, match="follow"):
+        Edit(refine_orbit=True)
+    with pytest.raises(ValueError, match="follow"):
+        Edit(camera={"orbit_bend_deg": 2})
+    camera, edit = scene()
+    edit.auto_frame = False
+    edit.refine_orbit = True
+    edit.camera.orbit_bend_deg = 15
+    _, _, plan = select(camera, edit)
+    assert [s["camera"]["orbit_bend_deg"] for s in plan["refinement"]["candidates"]] == [15, 14, 13]
+
+
+def test_tiny_visible_sliver_does_not_outweigh_motion_cost():
+    from realizer.film_capture_plan import refine_orbit
+
+    camera, edit = scene()
+
+    def measure(move, path, indices):
+        return {
+            "clipped": 0,
+            "min_margin_px": 50,
+            "hidden": 0 if move.orbit_bend_deg else len(indices),
+            "outside_plate": 0,
+            "usable_visibility": 0,
+        }
+
+    move, _, report = refine_orbit(camera, edit.camera, {}, edit.boats, measure)
+    assert move.orbit_bend_deg == 0
+    assert report["selected"] == 0
+
+
+def test_cross_score_aligns_visible_surfaces_by_first_pixel_and_depth():
+    from examples.eval_capture_orbit import align_tracks
+
+    first = [[0.2, 0.1, 0.3, 0.1, 7], [0.4, 0.6, 0.4, 0.6, 9], [0.5, 0.1, 0.5, 0.1, 1]]
+    second = [[0.4, 0.6, 0.7, 0.6, 9], [0.2, 0.1, 0.4, 0.1, 7], [0.5, 0.1, 0.2, 0.2, 2]]
+    a, b = align_tracks([first, []], [second, []])
+    assert a == [first[:2], []]
+    assert b == [[second[1], second[0]], []]
+
+
+def test_cross_score_rejects_different_endpoints(tmp_path):
+    from examples.eval_capture_orbit import compare
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        folder.mkdir()
+        (folder / "frame001.png").write_bytes(b"start")
+        (folder / "frame124.png").write_bytes(folder.name.encode())
+    with pytest.raises(ValueError, match="frame124"):
+        compare(a, b, None, None)
+
+
+def test_motion_stats_use_centers_and_frame_rate():
+    from examples.eval_capture_orbit import motion_stats
+
+    row = {"fps": 2, "camera": {"poses": [[1, 0, 0, 0], [2, 3, 4, 0], [3, 6, 8, 1]]}}
+    assert motion_stats(row) == pytest.approx(
+        {"peak_speed": 2 * np.sqrt(26), "peak_acceleration": 4}
+    )
