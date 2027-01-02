@@ -2,6 +2,8 @@
 
 import numpy as np
 
+FOAM_RGB = (216, 241, 235)
+
 
 def water_samples(mask, projection, level, bounds):
     """Intersect eligible pixel rays with the bounded world XY plane."""
@@ -39,14 +41,17 @@ def wake(xy, poses, size, fps, lifetime):
     return np.clip(foam * (0.9 + 0.32 * noise), 0, 1)
 
 
-def shade_water(rgb, mask, projection, edit, history, xyz, colors, rasterize, fps):
+def shade_water(rgb, mask, projection, edit, history, xyz, colors, rasterize, fps, *, passes=None):
     """Apply only to the background plate, never to foreground geometry or its depth."""
     spec = edit.water
     y, x, xy = water_samples(mask, projection, edit.water_z, spec.bounds)
     layers = np.zeros((*mask.shape, 2), np.uint8)
+    if passes is not None:
+        passes.append(np.empty((0, 2, 3), dtype=np.uint8))
     if not len(x):
         return layers
     base = rgb[y, x].astype(float)
+    reflection = np.zeros((len(x), 3), np.uint8)
     if spec.reflection:
         mirror = xyz.copy()
         mirror[:, 2] = 2 * edit.water_z - mirror[:, 2]
@@ -57,7 +62,8 @@ def shade_water(rgb, mask, projection, edit, history, xyz, colors, rasterize, fp
         lookup = reflected[y, np.clip(x + shift, 0, mask.shape[1] - 1)]
         seen = lookup >= 0
         alpha = spec.reflection * (0.68 + 0.3 * wave[seen])
-        base[seen] += (colors[lookup[seen]] - base[seen]) * alpha[:, None]
+        reflection[seen] = colors[lookup[seen]]
+        base[seen] += (reflection[seen] - base[seen]) * alpha[:, None]
         layers[y[seen], x[seen], 0] = np.rint(255 * alpha)
     if spec.foam:
         strength = np.zeros(len(x))
@@ -65,7 +71,11 @@ def shade_water(rgb, mask, projection, edit, history, xyz, colors, rasterize, fp
             poses = np.array([frame[name] for frame in history])
             strength = np.maximum(strength, wake(xy, poses, boat.size, fps, spec.lifetime))
         alpha = strength * spec.foam
-        base += (np.array([216, 241, 235]) - base) * alpha[:, None]
+        base += (np.array(FOAM_RGB) - base) * alpha[:, None]
         layers[y, x, 1] = np.rint(255 * alpha)
+    if passes is not None:
+        # Row-major order of the nonzero alpha pixels, shared with the finish pass.
+        active = layers[y, x].any(axis=1)
+        passes[-1] = np.stack((rgb[y[active], x[active]], reflection[active]), axis=1)
     rgb[y, x] = np.rint(base).astype(np.uint8)
     return layers

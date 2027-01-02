@@ -23,7 +23,7 @@ from .film_capture_camera import (
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
 from .film_capture_texture import bind_texture, filter_texture
-from .film_capture_water import shade_water
+from .film_capture_water import FOAM_RGB, shade_water
 from .media import ffmpeg_path
 
 
@@ -237,6 +237,7 @@ def render(
     if water and not background:
         raise ValueError("water effects require a background plate")
     if water:
+        water_passes = []
         water_layers = np.zeros((FRAMES, HEIGHT, WIDTH, 2), np.uint8)
     if background and not edit:
         edit = Edit()
@@ -361,6 +362,7 @@ def render(
                     cloud["rgb"][static_count:],
                     rasterize,
                     FPS,
+                    passes=water_passes,
                 )
             if edit:
                 seen = index[index >= 0]
@@ -413,7 +415,12 @@ def render(
     }
     if edit:
         if water:
-            np.savez_compressed(out / "water.npz", alpha=water_layers)
+            np.savez_compressed(
+                out / "water.npz",
+                alpha=water_layers,
+                samples=np.concatenate(water_passes),
+                foam_rgb=np.array(FOAM_RGB, np.uint8),
+            )
             row["water_effects"] = {"file": "water.npz", "channels": ["reflection", "foam"]}
         if motions:
             row["boat_poses_xyz_yaw_rad"] = motion_poses
