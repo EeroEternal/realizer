@@ -51,3 +51,29 @@ def test_union_keeps_both_boats_in_the_sweep():
         [0.4, 0, 0, 0.15]
     )
     assert anchor_weights(base, row, (2, 1, 2), 1, sweep=True).eq(1).all()
+
+
+def test_late_anchors_pack_visible_cells_and_sparse_facades(tmp_path):
+    import numpy as np
+
+    from engine.h3_geometry_guide import late_anchor_map
+
+    masks = np.zeros((5, 32, 64), np.uint8)
+    masks[0, 17, 1] = 1
+    masks[1, :, :] = 1  # Between samples.
+    np.savez(tmp_path / "boat.npz", visible=masks)
+    np.savez(tmp_path / "static-lock.npz", offsets=[0, 0, 0, 0, 0, 1], pixels=[63])
+    row = {
+        "sample_indices": [0, 2, 4],
+        "object_anchor": {"masks": "boat.npz"},
+        "lock_object": "tower",
+    }
+    weights = late_anchor_map(tmp_path, row, (3, 1, 2), 5).reshape(3, 2, 4)
+    assert weights[0, 0].tolist() == pytest.approx([0.35, 0.35, 1, 0.35])
+    assert weights[0, 1].sum() == weights[2, 0].sum() == 0
+    assert weights[1, 0, 2] == weights[1, 1, 1] == weights[2, 1, 1] == 1
+    with pytest.raises(ValueError, match="sample indices"):
+        late_anchor_map(tmp_path, dict(row, sample_indices=[0, 1, 4]), (3, 1, 2), 5)
+    np.savez(tmp_path / "boat.npz", visible=masks * 2)
+    with pytest.raises(ValueError, match="anchor masks"):
+        late_anchor_map(tmp_path, row, (3, 1, 2), 5)

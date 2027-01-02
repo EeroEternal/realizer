@@ -120,8 +120,9 @@ def test_sequence_renders_bridges_from_adjacent_midpoints(tmp_path, monkeypatch)
     client = httpx.Client(transport=httpx.MockTransport(request), base_url="http://test")
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
     monkeypatch.setattr(seq, "midpoint", lambda path: path.read_bytes())
-    seq.run(path, "http://test", "silent", mix=0.65, bridges=True)
+    seq.run(path, "http://test", "silent", mix=0.65, bridges=True, late_strength=0.55)
     assert len(posts) == 5
+    assert all(b'"late_strength": 0.55' in post for post in posts)
     for n, post in enumerate(posts[3:], 1):
         assert f'"bridge": {n}'.encode() in post and b"continuation" not in post
         assert post.index(f"generated-{n}".encode()) < post.index(f"generated-{n + 1}".encode())

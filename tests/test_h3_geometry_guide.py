@@ -255,3 +255,30 @@ def test_transport_rejects_missing_or_corrupt_map():
             plate_coverage=weights,
             plate_strength=0.1,
         )
+
+
+def test_late_guidance_is_local_and_request_scoped(tmp_path):
+    path = tmp_path / "local.safetensors"
+    z = torch.ones(37, 96)
+    anchors = torch.zeros(37, 4)
+    anchors[1, 2] = 1
+    save_file(
+        {"guide": z, "weights": z[:, :1].contiguous(), "late_anchors": anchors},
+        path,
+        metadata={
+            "format_version": "realizer-geometry-1",
+            "frames": "124",
+            "height": "32",
+            "width": "32",
+        },
+    )
+    artifact = load_guide(path)
+    size = {"frames": 120, "height": 32, "width": 32}
+    active = configure_guide(artifact, {"late_strength": 0.55}, **size)
+    zero = torch.zeros_like(z)
+    assert torch.equal(active.apply(zero, zero, 1), anchors.repeat(1, 24) * 0.55)
+    assert configure_guide(artifact, {}, **size).apply(zero, zero, 1) is zero
+    with pytest.raises(ValueError, match="late strength"):
+        LatentGuide(z, z[:, :1], late_strength=1)
+    with pytest.raises(ValueError, match="late anchor map"):
+        LatentGuide(z, z[:, :1], late_anchors=anchors * 2)

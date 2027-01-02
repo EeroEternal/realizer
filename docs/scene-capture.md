@@ -1087,3 +1087,42 @@ PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
 | 稳定版加船体合成 | 2.55 | 4.40 | 94 / 121 / 78 | 293 |
 
 三个主段中点共有 9,375 个未编辑点，后两个中点相对首个中点的局部颜色平均绝对差从直接拼接的 12.16、19.57 降到稳定版的 9.74、15.69，实拍参考为 7.63、11.39。稳定版的塔楼模板相关系数中位数逐段为 0.628、0.500、0.369。最大模板偏移 52.8 px，远景相关性低，无法将其直接解释为实际位移。第一段青色船有 14 帧完全不可见，第三段粉色船有 1 帧完全不可见。稳定版在不可见时刻仍有 4 帧检测到对应色块。双船合成在 78,099 个可见像素采样中改变了 78,092 个，掩码外未直接混入引导像素。远处建筑仍可能变形，画面中也可能新增无关船只。
+
+### 在 FastH3 去噪结束前保留局部引导
+
+沿用上一节的航线、参考帧、提示词和种子。编码时加 `--late-anchors`，从各船的可见掩码和塔楼的稀疏像素索引生成权重。每个 32×32 图块内单独标记四个 16×16 单元，合并前后各一个潜帧的覆盖范围，外围一圈权重为核心的 35%。`--late-strength` 指定整个去噪过程中的局部权重下限，其他区域照常在 0.88 释放。取 1 时核心单元在最后一步直接采用引导视频的 VAE 潜变量，仍会受到解码和压缩影响。默认值 0 保持原有行为，旧引导文件也可以使用。非零值要求开启几何引导，不能与 `structure_mix` 或 `transport_mix` 同用。
+
+复现时在新目录执行上节的引导生成，在启动服务前将编码循环改为以下命令。保留每段的 NPZ 文件。本次实验复用了原先编码的潜变量，向独立副本添加同一函数生成的 `late_anchors` 张量。
+
+```bash
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+    --anchor-strength 1 --anchor-sweep --with-transport --late-anchors
+done
+```
+
+按上节设置序列和过渡段环境变量并启动服务。三组均只用 `detail` 拼接，跳过水面处理、静态纹理、塔楼锁定和船体像素合成。
+
+```bash
+for pair in continued:0 late55:0.55 late100:1; do
+  name=${pair%:*}
+  PYTHONPATH=. python examples/render_capture_sequence.py "$out/sequence.json" \
+    --url http://127.0.0.1:8003 --mix 0.65 --bridges --prompt "$prompt" \
+    --name "$name" --late-strength "${pair#*:}"
+  python -m realizer.film_capture join "$out/sequence.json" "data/stanley-$name.mp4" \
+    --clip "$name.mp4" --bridge-clip "$name.mp4" --bridge-mode detail
+  PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" "data/stanley-$name.mp4"
+done
+PYTHONPATH=. python examples/eval_capture_temporal.py "$out/sequence.json" \
+  data/stanley-{continued,late55,late100}.mp4
+```
+
+三个主段的核心单元分别占时空网格的 2.33%、1.22%、0.90%，含外围一圈分别为 5.76%、3.38%、2.94%。这些比例只描述直接施加权重的范围，模型可通过注意力和解码影响周围区域。双船模板评测排除每段首尾帧，要求两船各有至少 12 个可见像素，模板相关系数均达到 0.6，且各自偏移不超过 3 px。结果衡量的是局部外观与引导的吻合度。
+
+| 局部强度 | 分段双船命中 | 合计 / 295 | 遮挡时颜色误检 | 塔楼橙色框中心偏移中位数 | 两处接缝变化均值 | 实测表面双向时序 MAE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 51 / 1 / 3 | 55 | 5 | 4.53 px | 2.86 | 20.74 |
+| 0.55 | 66 / 16 / 18 | 100 | 0 | 2.37 px | 2.97 | 20.69 |
+| 1 | 77 / 44 / 45 | 166 | 4 | 1.80 px | 2.81 | 20.65 |
+
+这条航线上，强度 1 对中远景模板的改善最大。但在引导片能按颜色同时定位双船的 90 帧中，三组分别保留 52、52、51 帧。船顶颜色和遮挡仍需单独检查，不能由模板命中推断两船身份始终一致。强度 1 时塔楼模板相关系数中位数逐段为 0.723、0.496、0.390，远景仍可能丢失立面细节。仅测了一个种子，默认保持关闭。

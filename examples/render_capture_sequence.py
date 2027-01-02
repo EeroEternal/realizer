@@ -29,7 +29,20 @@ def midpoint(path):
         cap.release()
 
 
-def run(sequence, url, prompt, *, seed=3103, carry=0.0, mix=0.0, name="continued", bridges=False):
+def run(
+    sequence,
+    url,
+    prompt,
+    *,
+    seed=3103,
+    carry=0.0,
+    mix=0.0,
+    name="continued",
+    bridges=False,
+    late_strength=0.0,
+):
+    if not 0 <= late_strength <= 1:
+        raise ValueError("expected late strength in [0,1]")
     if not 0 <= carry <= 1 or not 0 <= mix <= 1:
         raise ValueError("expected carry and mix in [0,1]")
     if not name or not name.replace("-", "").replace("_", "").isalnum():
@@ -58,6 +71,8 @@ def run(sequence, url, prompt, *, seed=3103, carry=0.0, mix=0.0, name="continued
             raise ValueError("load this 124-frame 640x384 guide sequence first")
 
         def submit(folder, settings, first, last):
+            if late_strength:
+                settings["late_strength"] = late_strength
             files = {
                 "input_reference": ("frame001.png", first, "image/png"),
                 "last_reference": ("frame124.png", last, "image/png"),
@@ -110,6 +125,12 @@ if __name__ == "__main__":
     parser.add_argument("--name", default="continued")
     parser.add_argument("--carry", type=float, default=0)
     parser.add_argument("--mix", type=float, default=0)
+    parser.add_argument(
+        "--late-strength",
+        type=float,
+        default=0.0,
+        help="local guidance floor through the final denoise step (requires --late-anchors)",
+    )
     parser.add_argument("--seed", type=int, default=3103)
     parser.add_argument(
         "--prompt",
