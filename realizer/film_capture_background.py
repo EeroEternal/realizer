@@ -51,6 +51,7 @@ class Background:
         y, x = np.indices((HEIGHT, WIDTH))
         self.rays = np.stack([x + 0.5, y + 0.5, np.ones_like(x)], axis=-1) @ np.linalg.inv(self.k).T
         self.frame = None
+        self.frame_index = None
 
     def close(self):
         self.cap.release()
@@ -58,7 +59,9 @@ class Background:
     def fill(self, i, target, rgb, index):
         fixed = self.edit.camera.fixed_source
         source = np.array(self.original["world_to_camera"][0 if fixed else i])
-        if not fixed or self.frame is None:
+        # Adjacent guide segments request their shared boundary twice.
+        if self.frame is None or (not fixed and i != self.frame_index):
+            self.frame_index = i
             ok, frame = self.cap.read()
             if not ok or frame.shape[:2] != (HEIGHT, WIDTH):
                 raise ValueError("invalid reference frame")

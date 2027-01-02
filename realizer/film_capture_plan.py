@@ -3,7 +3,7 @@
 import numpy as np
 
 from .film_capture_background import plate_coordinates
-from .film_capture_camera import FPS, HEIGHT, WIDTH
+from .film_capture_camera import FPS, FRAMES, HEIGHT, WIDTH
 from .film_capture_edit import camera_path
 
 
@@ -90,7 +90,10 @@ def target_visibility(xyz, span, matrix, index, rasterize):
 def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plate=False):
     """Rank whole moves, preferring no clipping, fewer occlusions and 32 px clearance."""
     k = np.asarray(camera["K"])
-    frames = np.rint(np.linspace(0, len(camera["poses"]) - 1, 25)).astype(int)
+    # Keep the same sampling density on extended takes and score each seam once.
+    last = len(camera["poses"]) - 1
+    segments = max(1, last // (FRAMES - 1))
+    frames = np.rint(np.linspace(0, last, 24 * segments + 1)).astype(int)
     y, x = np.mgrid[4:HEIGHT:8, 4:WIDTH:8]
     rays = np.stack([x + 0.5, y + 0.5, np.ones_like(x)], axis=-1) @ np.linalg.inv(k).T
 

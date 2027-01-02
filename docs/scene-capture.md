@@ -606,3 +606,42 @@ PYTHONPATH=. python examples/eval_capture_orbit.py data/smooth "$out" \
 三组首尾 PNG 字节一致，最小边距都是 35.17 像素，青色船均被完全遮挡 6 帧。+1° 相对 +2° 降低了运动峰值，但原自动机位 0° 的三个峰值仍最低。
 
 两版 FastH3 增强组沿用种子 3103、相同首尾图及提示词。按 35 个共同采样时刻交叉评测，+2° 视频对 +2°、+1° 轨迹的地标误差为 2.03、1.64 像素，+1° 视频对应为 3.32、1.73 像素。两组视频都更接近 +1° 轨迹，无法据此证明模型严格遵循 1° 的轨迹差异。+1° 版本双船同时匹配 83/116，加水面后期后为 84/116，交会时均为 19/19。上述运动上限只约束预演相机。
+
+### 多段连续跟拍
+
+`guide --segments N` 先在同一条时间线上计算相机和船只，再导出 N 段 124 帧的 FastH3 引导。相邻两段共享一帧，合并后为 `123 * N + 1` 帧。默认 N 为 1，仍直接输出原有单段目录。整条路线按总时长走完一次，增加段数会放慢同一路线上的运动。起始帧和总时长必须在相机标定区间内。
+
+自动选机位时整条轨迹采样 `24 * N + 1` 个时刻。微调与运动上限检查覆盖完整时间线，包含跨段差分。所有段共用静态点 ID、首帧纹理绑定、船只位姿历史和水面时间，`--texture-view` 的帧号相对整条时间线。非固定背景在接缝处复用同一帧。每段单独计算相对于本段首帧的地标轨迹、37 组几何采样和锚点掩码，方便直接使用现有的生成、评测与水面后期工具。
+
+根目录的 `sequence.json` 记录各段清单路径、从零开始且含两端的帧号、总帧数及整条轨迹的运动峰值。如启用自动规划，完整评分与逐帧复核也在这里。每段的 `manifest.json` 使用段内帧号，`sequence.start` 是全局偏移。回放时请用根目录的 `edit.json`，并保持相同的 `--start` 和 `--segments`。
+
+```bash
+out=data/take
+realizer-capture reference data/stanley "$D/work/source/stanley.webm" data/take-ref --start 360 --segments 2
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 --segments 2 \
+  --edit examples/capture/boat-take.json --background data/take-ref \
+  --anchor-object Launch --anchor-object Ferry
+realizer-capture join "$out/sequence.json" data/take-guide.mp4
+for part in "$out"/segment-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" --anchor-strength 1 --anchor-sweep
+done
+```
+
+分别让 FastH3 加载对应段的 `sweep.safetensors`，为每段执行以下命令。第二段将 `part` 改为 `data/take/segment-002`。
+
+```bash
+part=data/take/segment-001
+python examples/render_capture_pair.py "$part" chase --url http://127.0.0.1:8003 --strength 0.95 --release 0.88
+python -m realizer.film_finish "$part/generated.mp4" --water "$part" --water-reflection 1 --water-foam 0.85 --out "$part/finished.mp4"
+```
+
+```bash
+realizer-capture join data/take/sequence.json data/take-cut.mp4 --clip finished.mp4
+realizer-capture join data/take/sequence.json data/take-final.mp4 --clip finished.mp4 --blend 8
+```
+
+`join` 检查段序、帧率、分辨率和片长，输出无声 MP4。默认保留前段末帧，去掉后段重复的首帧。可选的 `--blend` 指定接缝单侧过渡半径，范围为 0–62 帧。非零时取两段共享帧的平均值，用本段光流对齐另一段的边界图像，再按时间距离和亮度匹配程度衰减混合权重。此操作不改变总帧数。在大遮挡和快速运动下仍可能出现重影。
+
+赤柱样例复用上节选中的 +1° 机位，按 24 fps 输出 247 帧，约 10.29 秒。第 124 帧正处于双船交会。两个引导段的边界 PNG、位姿、深度、点 ID、锚点、水面透明度和水面颜色样本完全一致。整段相机速度、加速度和加加速度峰值分别为 3.39、0.76、0.47。FastH3 两次独立生成，均采用种子 3103 和 8 步，未共享模型内部状态。
+
+在带水面后期的合并文件中，按 8 位 RGB 各通道绝对差取平均，第 124 到 125 帧的变化从直接拼接的 9.59 降至光流过渡的 2.93。接缝前后各 12 组相邻帧的中位数分别为 1.77 和 1.81。该指标只反映像素变化，不能证明生成视频的运动速度或外观完全连续。
