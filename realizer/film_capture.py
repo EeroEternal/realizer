@@ -22,7 +22,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
-from .film_capture_plan import plan_camera, target_visibility
+from .film_capture_plan import motion_peaks, plan_camera, target_visibility, violations
 from .film_capture_texture import bind_texture, filter_texture
 from .film_capture_water import FOAM_RGB, shade_water
 from .media import ffmpeg_path
@@ -317,6 +317,11 @@ def render(
             for name in move.follow
         }
 
+    if edit and edit.camera.motion_limits:
+        peaks = motion_peaks(camera)
+        if exceeded := violations(edit.camera, peaks):
+            raise ValueError(f"camera exceeds motion_limits: {', '.join(exceeded)}")
+
     out.mkdir(parents=True, exist_ok=False)
     if edit:
         if objects:
@@ -464,6 +469,8 @@ def render(
         "fps": FPS,
         "prompt": "",
     }
+    if edit and edit.camera.motion_limits:
+        row["camera_motion"] = peaks
     if plan:
         row["camera_plan"] = plan
     if edit:

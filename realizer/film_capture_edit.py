@@ -16,7 +16,20 @@ class Spec(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class MotionLimits(Spec):
+    max_speed: Positive | None = None
+    max_acceleration: Positive | None = None
+    max_jerk: Positive | None = None
+
+    @model_validator(mode="after")
+    def require_limit(self):
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("motion_limits requires at least one bound")
+        return self
+
+
 class CameraMove(Spec):
+    motion_limits: MotionLimits | None = None
     offset: Vec = (0, 0, 0)
     end_offset: Vec | None = None
     pivot: Vec | str | None = None

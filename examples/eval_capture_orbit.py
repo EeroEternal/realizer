@@ -4,10 +4,9 @@ import argparse
 import json
 from pathlib import Path
 
-import numpy as np
-
 from examples.eval_capture_edit import shared_errors, static_tracks
 from realizer.film_camera_eval import projection_samples
+from realizer.film_capture_plan import motion_peaks
 
 
 def align_tracks(left, right):
@@ -22,14 +21,7 @@ def align_tracks(left, right):
 
 
 def motion_stats(row):
-    """World-space finite differences, in scene units per second and second squared."""
-    centers = np.asarray(row["camera"]["poses"])[:, 1:4]
-    velocity = np.diff(centers, axis=0) * row["fps"]
-    acceleration = np.diff(velocity, axis=0) * row["fps"]
-    return {
-        "peak_speed": float(np.max(np.linalg.norm(velocity, axis=1))),
-        "peak_acceleration": float(np.max(np.linalg.norm(acceleration, axis=1))),
-    }
+    return motion_peaks(row["camera"], row["fps"])
 
 
 def compare(original, refined, first_video, second_video):

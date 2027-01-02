@@ -3,8 +3,46 @@
 import numpy as np
 
 from .film_capture_background import plate_coordinates
-from .film_capture_camera import HEIGHT, WIDTH
+from .film_capture_camera import FPS, HEIGHT, WIDTH
 from .film_capture_edit import camera_path
+
+
+def motion_peaks(path, fps=FPS):
+    """Finite differences of world-space camera centers at the output frame rate."""
+    samples = np.asarray(path["poses"], dtype=float)[:, 1:4]
+    peaks = {}
+    for name in ("speed", "acceleration", "jerk"):
+        samples = np.diff(samples, axis=0) * fps
+        if len(samples):
+            peaks["peak_" + name] = float(np.linalg.norm(samples, axis=1).max())
+    return peaks
+
+
+def violations(move, peaks):
+    if move.motion_limits is None:
+        return []
+    return [
+        name
+        for name, limit in move.motion_limits.model_dump(exclude_none=True).items()
+        if not peaks.get(name.replace("max_", "peak_"), np.inf) <= limit
+    ]
+
+
+def orbit_options(base):
+    for change in (0, -1, 1, -2, 2):
+        angle = base.orbit_bend_deg + change
+        if abs(angle) <= 15:
+            yield change, base.model_copy(update={"orbit_bend_deg": angle})
+
+
+def can_refine(camera, move, objects, boats):
+    """An over-limit base can still seed a feasible follow orbit."""
+    for change, trial in orbit_options(move):
+        if change:
+            path = camera_path(camera, trial, objects, boats=boats)
+            if not violations(trial, motion_peaks(path)):
+                return True
+    return False
 
 
 def candidates(camera, edit, objects):
@@ -95,7 +133,17 @@ def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plat
         path = camera_path(camera, move, objects, boats=edit.boats)
         if min(p[3] for p in path["poses"]) <= edit.water_z:
             continue
+        peaks = motion_peaks(path)
+        exceeded = violations(move, peaks)
+        if exceeded and not (edit.refine_orbit and can_refine(camera, move, objects, edit.boats)):
+            scores.append(
+                {"camera": move.model_dump(mode="json"), "motion": peaks, "rejected": exceeded}
+            )
+            continue
         score = measure(move, path, frames)
+        score["motion"] = peaks
+        if exceeded:
+            score["requires_refinement"] = exceeded
         scores.append(score)
         key = (
             score["clipped"],
@@ -106,6 +154,9 @@ def plan_camera(camera, edit, objects, xyz, motions, project, rasterize, *, plat
         if best is None or key < best[0]:
             best = (key, len(scores) - 1, move, path)
     if best is None:
+        if scores:
+            failed = sorted({name for score in scores for name in score["rejected"]})
+            raise ValueError(f"no camera candidate satisfies motion_limits: {', '.join(failed)}")
         raise ValueError("no camera candidate above water")
     _, selected, move, path = best
     plan = {"sample_indices": frames.tolist(), "selected": selected, "candidates": scores}
@@ -119,13 +170,16 @@ def refine_orbit(camera, base, objects, boats, measure):
     scores = []
     best = None
     indices = range(len(camera["poses"]))
-    for change in (0, -1, 1, -2, 2):
-        angle = base.orbit_bend_deg + change
-        if abs(angle) > 15:
-            continue
-        move = base.model_copy(update={"orbit_bend_deg": angle})
+    for change, move in orbit_options(base):
         path = camera_path(camera, move, objects, boats=boats)
+        peaks = motion_peaks(path)
+        if exceeded := violations(move, peaks):
+            scores.append(
+                {"camera": move.model_dump(mode="json"), "motion": peaks, "rejected": exceeded}
+            )
+            continue
         score = measure(move, path, indices)
+        score["motion"] = peaks
         # Integrated squared angular acceleration of the quartic deviation
         # is proportional to the squared amplitude for a fixed shot length.
         penalty = 0.001 * change**2
@@ -138,5 +192,7 @@ def refine_orbit(camera, base, objects, boats, measure):
         )
         if best is None or key < best[0]:
             best = (key, len(scores) - 1, move, path)
+    if best is None:
+        raise ValueError("no orbit candidate satisfies motion_limits")
     _, selected, move, path = best
     return move, path, {"selected": selected, "candidates": scores}

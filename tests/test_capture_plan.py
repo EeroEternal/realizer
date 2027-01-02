@@ -7,8 +7,8 @@ pytest.importorskip("cv2")
 
 from realizer.film_capture import rasterize
 from realizer.film_capture_camera import Survey
-from realizer.film_capture_edit import Edit, camera_path
-from realizer.film_capture_plan import plan_camera
+from realizer.film_capture_edit import Edit, MotionLimits, camera_path
+from realizer.film_capture_plan import motion_peaks, plan_camera, violations
 
 
 def scene():
@@ -89,6 +89,7 @@ def test_render_records_full_verification_and_resolved_edit(tmp_path, refine):
 
     camera, edit = scene()
     edit.refine_orbit = refine
+    edit.camera.motion_limits = MotionLimits(max_speed=1)
     pose = {
         "C": camera["poses"][0][1:4],
         "R": np.array(camera["world_to_camera"][0])[:, :3].tolist(),
@@ -127,6 +128,11 @@ def test_render_records_full_verification_and_resolved_edit(tmp_path, refine):
     stage = plan["refinement"] if refine else plan
     winner = stage["candidates"][stage["selected"]]
     assert resolved.camera.model_dump(mode="json") == winner["camera"]
+    assert row["camera_motion"] == winner["motion"] == motion_peaks(row["camera"])
+    resolved.camera.motion_limits = MotionLimits(max_speed=0.01)
+    with pytest.raises(ValueError, match="max_speed"):
+        render(tmp_path, tmp_path / "replay", edit=resolved)
+    assert not (tmp_path / "replay").exists()
     if refine:
         assert winner["hidden"] == len(audit["hidden_frames"])
         assert winner["below_half"] == sum(v < 0.5 for v in audit["visible_fraction"])
@@ -229,3 +235,44 @@ def test_motion_stats_use_centers_and_frame_rate():
     assert motion_stats(row) == pytest.approx(
         {"peak_speed": 2 * np.sqrt(26), "peak_acceleration": 4}
     )
+
+
+@pytest.mark.parametrize(
+    "limits", [{}, {"max_speed": 0}, {"max_jerk": -1}, {"max_acceleration": float("inf")}]
+)
+def test_invalid_motion_limits(limits):
+    with pytest.raises(ValueError):
+        Edit(camera={"motion_limits": limits})
+
+
+def test_motion_peaks_include_jerk_and_accept_equality():
+    path = {"poses": [[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 3, 4, 0]]}
+    peaks = motion_peaks(path, 2)
+    assert peaks == {"peak_speed": 10, "peak_acceleration": 20, "peak_jerk": 40}
+    move = Edit(
+        camera={"motion_limits": {"max_speed": 10, "max_acceleration": 19, "max_jerk": 39}}
+    ).camera
+    assert violations(move, peaks) == ["max_acceleration", "max_jerk"]
+
+
+def test_reject_infeasible_camera_before_projection():
+    camera, edit = scene()
+    edit.camera.motion_limits = MotionLimits(max_speed=0.1)
+    with pytest.raises(ValueError, match="motion_limits"):
+        plan_camera(camera, edit, {}, None, None, None, None)
+
+
+def test_refinement_repairs_infeasible_bend_without_scoring_rejected_angles():
+    camera, edit = scene()
+    edit.camera.motion_limits = MotionLimits(max_jerk=0.01)
+    edit.camera.orbit_bend_deg = 2
+    edit.auto_frame = False
+    edit.refine_orbit = True
+    move, _, plan = select(camera, edit)
+    assert plan["candidates"][0]["requires_refinement"] == ["max_jerk"]
+    assert move.orbit_bend_deg == 0
+    stage = plan["refinement"]
+    for i, candidate in enumerate(stage["candidates"]):
+        if i != stage["selected"]:
+            assert candidate["rejected"] == ["max_jerk"]
+            assert "mean_visible" not in candidate

@@ -571,3 +571,38 @@ PYTHONPATH=. python examples/eval_capture_orbit.py data/auto data/smooth \
 ```
 
 赤柱 0° 与 +2° 的 FastH3 增强组使用相同的首尾图、提示词、种子 3103 和 8 步参数。在 35 个共同采样时刻，原视频对两条路径的误差分别为 1.37 和 4.50 像素，微调视频分别为 2.78 和 2.02 像素。两组生成结果均更接近各自的引导，但微调组自身误差较大。按 +2° 预演评测，增强组双船匹配 83/116，加相同水面后期后为 86/116，交会时均匹配 19/19。交会帧数随视角变化。颜色阈值会受后期影响，单次结果不能证明船体控制精度提高。
+
+### 限制摄影机的平移速度、加速度与加加速度
+
+在 `camera.motion_limits` 中设置 `max_speed`、`max_acceleration` 和 `max_jerk`，可以只指定其中一项。每项必须是有限正数，省略整个对象时不设上限。样例 `examples/capture/boat-limited.json` 使用 7、3、4，分别以场景单位/秒、场景单位/秒² 和场景单位/秒³ 计。这些数值只用于赤柱镜头对照，换场景时需要考虑坐标尺度。
+
+规划器以输出帧率 24 fps 对世界坐标系下的摄影机中心连续做三次一阶差分，每次差分乘以帧率。各阶向量的欧氏长度在整段中的最大值分别为速度、加速度和加加速度峰值。判断覆盖每一帧，不受 25 个构图采样时刻的限制。这里只检查离散位置序列，不限制旋转速度、帧间连续极值或实际飞行器的运动。
+
+自动选机位和轨迹微调都排除不合格的候选。启用微调时，若超限的初始机位可以通过调整中段角度达到要求，可保留它参与构图排序，但最终轨迹必须满足全部上限。手工镜头和 `edit.json` 回放也会在创建输出目录前检查。无可行候选时会报错，不会自动放宽上限或修改镜头时长。
+
+启用上限后，`manifest.json` 的 `camera_motion` 记录最终峰值。`camera_plan` 中各候选的 `motion` 记录相同指标，`rejected` 列出排除原因，`requires_refinement` 标记需要微调才能使用的初始机位。
+
+```bash
+out=data/limited
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat-limited.json --background data/ref \
+  --anchor-object Launch --anchor-object Ferry
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" --anchor-strength 1 --anchor-sweep
+# 在 FastH3 载入新引导后，沿用上一节的生成参数
+python examples/render_capture_pair.py "$out" chase --url http://127.0.0.1:8003 \
+  --strength 0.95 --release 0.88 --out data/limited-strong
+PYTHONPATH=. python examples/eval_capture_orbit.py data/smooth "$out" \
+  data/smooth-strong/generated.mp4 data/limited-strong/generated.mp4
+```
+
+赤柱双船的 −1° 候选超过加速度上限，±2° 三项均超限，0° 和 +1° 合格。规划器从合格轨迹中选中 +1°。以下数据来自三维预演。
+
+|轨迹|峰值速度|峰值加速度|峰值加加速度|平均可见比例|
+|---|---:|---:|---:|---:|
+|原自动机位 0°|5.40|0.38|0.01|77.99%|
+|无上限微调 +2°|8.35|5.99|7.38|78.30%|
+|有上限微调 +1°|6.78|2.96|3.70|78.11%|
+
+三组首尾 PNG 字节一致，最小边距都是 35.17 像素，青色船均被完全遮挡 6 帧。+1° 相对 +2° 降低了运动峰值，但原自动机位 0° 的三个峰值仍最低。
+
+两版 FastH3 增强组沿用种子 3103、相同首尾图及提示词。按 35 个共同采样时刻交叉评测，+2° 视频对 +2°、+1° 轨迹的地标误差为 2.03、1.64 像素，+1° 视频对应为 3.32、1.73 像素。两组视频都更接近 +1° 轨迹，无法据此证明模型严格遵循 1° 的轨迹差异。+1° 版本双船同时匹配 83/116，加水面后期后为 84/116，交会时均为 19/19。上述运动上限只约束预演相机。
