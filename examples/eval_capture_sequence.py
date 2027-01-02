@@ -108,6 +108,15 @@ def segment_metrics(folder, images):
         return result, static_colors(archive["point_id"], owners, images[mid])
 
 
+def street_detail(image):
+    """Spatial detail proxies in a fixed Stanley street crop, independent of frame rate."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=0.125)
+    dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, scale=0.125)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F)).mean()
+    return float(lap), float(cv2.magnitude(dx, dy).mean())
+
+
 def evaluate(sequence, video):
     info = json.loads(sequence.read_text())
     parts = info["segments"]
@@ -115,6 +124,8 @@ def evaluate(sequence, video):
         raise ValueError("invalid sequence timing")
     cap = cv2.VideoCapture(str(video))
     segments, samples, diffs = [], [], []
+    street = np.s_[130:240, 70:510]
+    detail, changes = [], []
     last = None
     try:
         if not cap.isOpened() or not np.isclose(cap.get(cv2.CAP_PROP_FPS), FPS):
@@ -132,7 +143,9 @@ def evaluate(sequence, video):
                 ok, img = cap.read()
                 if not ok or img.shape != (HEIGHT, WIDTH, 3):
                     raise ValueError("invalid joined video frame")
+                detail.append(street_detail(img[street]))
                 if last is not None:
+                    changes.append(float(cv2.absdiff(last[street], img[street]).mean()))
                     diffs.append(float(cv2.absdiff(last, img).mean()))
                 images.append(img)
                 last = img
@@ -155,7 +168,17 @@ def evaluate(sequence, video):
                 "peak": max(diffs[i - 12 : i + 13]),
             }
         )
-    return {"segments": segments, "seams": seams, "static": color_drift(samples)}
+    lap, gradient = np.mean(detail, axis=0)
+    return {
+        "segments": segments,
+        "seams": seams,
+        "static": color_drift(samples),
+        "street": {
+            "frame_mae": float(np.mean(changes)),
+            "mean_absolute_laplacian": float(lap),
+            "mean_gradient": float(gradient),
+        },
+    }
 
 
 if __name__ == "__main__":

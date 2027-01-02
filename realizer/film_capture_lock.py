@@ -121,10 +121,42 @@ class Keyframe:
     projection: np.ndarray
     depth: np.ndarray | None
     faces: list[np.ndarray]
+    texture: np.ndarray
+    quality: np.ndarray | None
+
+
+def static_texture(image, depth, detail, select):
+    """Measure local contrast and recover bounded luminance detail inside depth surfaces."""
+    if depth is None or not (select or detail):
+        return image, None
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # No filter tap may touch a hole, protected pixel or unrelated depth layer.
+    low = cv2.erode(depth, None)
+    high = cv2.dilate(depth, None)
+    interior = (low > 0) & (high - low <= 0.02 * depth)
+    quality = None
+    if select:
+        dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=0.125)
+        dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, scale=0.125)
+        contrast = np.minimum(cv2.magnitude(dx, dy), 32)
+        contrast[~interior] = 0
+        quality = cv2.GaussianBlur(contrast, (11, 11), 2)
+    if detail:
+        residual = gray - cv2.GaussianBlur(gray, (3, 3), 0)
+        boost = detail * np.clip(residual, -12, 12)
+        boost[~interior] = 0
+        image = np.clip(np.rint(image + boost[..., None]), 0, 255).astype(np.uint8)
+    return image, quality
 
 
 class StaticLock:
-    def __init__(self, root, strength, static_strength=0, fallback_scale=0.5):
+    def __init__(
+        self, root, strength, static_strength=0, fallback_scale=0.5, *, select=False, detail=0
+    ):
+        if not 0 <= detail <= 1:
+            raise ValueError("static detail must be in [0, 1]")
+        self.select = select
+        self.detail = detail
         if not 0 < fallback_scale <= 1:
             raise ValueError("static fallback scale must be in (0, 1]")
         self.fallback_scale = fallback_scale
@@ -176,14 +208,18 @@ class StaticLock:
         return i, self.projections[i], depth
 
     def add_key(self, frame, index):
-        """Store an unmodified joined view. Earlier views take priority at each pixel."""
+        """Keep an unmodified joined view for facades and prepare its static texture."""
         i, projection, depth = self.locate(index)
+        image = frame.copy()
+        texture, quality = static_texture(image, depth, self.detail, self.select)
         self.keys.append(
             Keyframe(
-                frame.copy(),
+                image,
                 projection,
                 None if depth is None else depth.copy(),
                 [f.face_map(i) for f in self.facades],
+                texture,
+                quality,
             )
         )
 
@@ -201,15 +237,31 @@ class StaticLock:
         out = frame.copy()
         if depth is not None:
             y, x = np.nonzero(depth)
+            best = np.zeros(depth.shape, np.float32) if self.select else None
             for key in self.keys:
                 if not len(y):
                     break
-                y, x = self.transfer(out, projection, depth, key, y, x)
+                valid, u, v, z = self.project(projection, depth, key, y, x)
+                rows, cols = y[valid], x[valid]
+                if best is None:
+                    y, x = y[~valid], x[~valid]
+                else:
+                    # Prefer finer projected sampling and strong local edges. Require
+                    # a clear gain before switching away from an earlier view.
+                    score = (
+                        2 + key.quality[np.rint(v).astype(int), np.rint(u).astype(int)]
+                    ) * np.clip(depth[rows, cols] / z, 0.5, 2)
+                    take = score > 1.5 * best[rows, cols]
+                    rows, cols, u, v = rows[take], cols[take], u[take], v[take]
+                    best[rows, cols] = score[take]
+                if len(rows):
+                    self.transfer(frame, out, key, rows, cols, u, v)
         for n, facade in enumerate(self.facades):
             facade.apply(out, i, projection, self.keys, n, self.strength)
         return out
 
-    def transfer(self, out, projection, depth, key, y, x):
+    @staticmethod
+    def project(projection, depth, key, y, x):
         # Invert the current camera at measured pixel centers, then project into the keyframe.
         matrix = key.projection[:, :3] @ np.linalg.inv(projection[:, :3])
         shift = key.projection[:, 3] - matrix @ projection[:, 3]
@@ -231,12 +283,12 @@ class StaticLock:
             [np.abs(key.depth[q + dy, p + dx] - z) <= 0.02 * z for dy in (0, 1) for dx in (0, 1)]
         )
         valid[valid] = support
-        remaining = y[~valid], x[~valid]
-        x, y = x[valid], y[valid]
+        return valid, u[support], v[support], z[support]
+
+    def transfer(self, frame, out, key, y, x, u, v):
         coords = np.zeros((HEIGHT, WIDTH, 2), np.float32)
-        coords[y, x, 0], coords[y, x, 1] = u[support], v[support]
-        warped = cv2.remap(key.image, coords, None, cv2.INTER_LINEAR)
+        coords[y, x, 0], coords[y, x, 1] = u, v
+        warped = cv2.remap(key.texture, coords, None, cv2.INTER_LINEAR)
         # A weaker secondary view limits flicker as noisy depth switches sources.
         w = self.static_strength * (1 if key is self.keys[0] else self.fallback_scale)
-        out[y, x] = cv2.addWeighted(out, 1 - w, warped, w, 0)[y, x]
-        return remaining
+        out[y, x] = cv2.addWeighted(frame, 1 - w, warped, w, 0)[y, x]

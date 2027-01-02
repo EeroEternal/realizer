@@ -237,3 +237,56 @@ def test_building_first_visible_in_later_key(tmp_path):
     lock.add_key(blank + 220, 123)
     assert lock.apply(blank, 0) is blank
     assert lock.apply(blank, 1)[0, 1, 0] == 220
+
+
+def test_detail_is_bounded_and_excludes_depth_edges_and_holes():
+    from realizer.film_capture_lock import static_texture
+
+    depth = np.full((25, 25), 10, np.float32)
+    depth[2, 2] = 0
+    depth[18, 18] = 7
+    image = np.full((25, 25, 3), 40, np.uint8)
+    image[2, 2] = 255
+    image[18, 18] = 255
+    image[10, 10] = 180
+    texture, score = static_texture(image, depth, 1, True)
+    assert np.array_equal(texture[:4, :4], image[:4, :4])
+    assert np.array_equal(texture[16:, 16:], image[16:, 16:])
+    assert score[2, 2] == score[18, 18] == 0
+    assert score[10, 10] > 0
+    assert texture[10, 10, 0] == 192
+    assert image[10, 10, 0] == 180
+    assert static_texture(image, depth, 0, False)[0] is image
+
+
+def test_quality_selection_compares_valid_views_before_blending(tmp_path):
+    make_part(tmp_path, 1)
+    path = tmp_path / "segment-001" / "manifest.json"
+    row = json.loads(path.read_text())[0]
+    row["lock_static"] = True
+    path.write_text(json.dumps([row]))
+    depth = np.lib.format.open_memmap(
+        path.parent / "static-depth.npy", mode="w+", shape=(124, 384, 640), dtype=np.float32
+    )
+    depth[:3, :40, :40] = 10
+    depth[2, 10, 15] = 5
+    depth[1, 12, 15] = 0
+    blank = np.zeros((384, 640, 3), np.uint8)
+    sharp = blank.copy()
+    sharp[:, 15:] = 200
+    for select in (False, True):
+        lock = StaticLock(tmp_path, 0, 0.5, select=select)
+        lock.add_key(blank + 60, 0)
+        lock.add_key(sharp, 2)
+        out = lock.apply(blank, 1)
+        assert out[20, 15, 0] == (50 if select else 30)
+        assert out[10, 15, 0] == 30  # later source is at a different depth
+        assert out[12, 15, 0] == 0  # current frame is masked
+        assert out[20, 32, 0] == 30  # equal scores retain the first source
+        assert not blank.any()
+    with pytest.raises(ValueError, match="static detail"):
+        StaticLock(tmp_path, 0, 1, detail=float("nan"))
+    with pytest.raises(ValueError, match="positive static strength"):
+        join(path, tmp_path / "out.mp4", static_detail=0.5)
+    with pytest.raises(ValueError, match="additional lock keyframes"):
+        join(path, tmp_path / "out.mp4", static_select=True, static_strength=1)

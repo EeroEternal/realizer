@@ -346,6 +346,9 @@ def test_sequence_evaluator_uses_shared_frame_once(tmp_path, monkeypatch):
     assert [s["after_frame"] for s in result["seams"]] == [124, 247]
     assert np.allclose([s["mae"] for s in result["seams"]], [60, 90], atol=5)
     assert all(s["nearby_median"] == 0 for s in result["seams"])
+    assert result["street"]["frame_mae"] == pytest.approx(150 / 369, abs=0.03)
+    assert result["street"]["mean_absolute_laplacian"] == 0
+    assert result["street"]["mean_gradient"] == 0
     path.write_text(json.dumps({"fps": 24, "frames": 247, "segments": parts[:2]}))
     with pytest.raises(ValueError, match="too many"):
         evaluation.evaluate(path, clip)

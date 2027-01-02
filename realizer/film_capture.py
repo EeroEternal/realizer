@@ -847,12 +847,25 @@ def join(
     static_strength=0.0,
     lock_keyframes=(),
     static_fallback_scale=0.5,
+    static_select=False,
+    static_detail=0.0,
 ):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
     if not 0 <= lock_strength <= 1 or not 0 <= static_strength <= 1:
         raise ValueError("expected lock strength in [0,1]")
+    if (static_select or static_detail) and not static_strength:
+        raise ValueError("static selection and detail require positive static strength")
+    if static_select and not lock_keyframes:
+        raise ValueError("static selection requires additional lock keyframes")
     lock = (
-        StaticLock(sequence.parent, lock_strength, static_strength, static_fallback_scale)
+        StaticLock(
+            sequence.parent,
+            lock_strength,
+            static_strength,
+            static_fallback_scale,
+            select=static_select,
+            detail=static_detail,
+        )
         if lock_strength or static_strength
         else None
     )
@@ -1007,6 +1020,12 @@ def main():
         default=0.5,
         help="multiply measured surface strength for additional keys by this factor (0, 1]",
     )
+    assemble.add_argument(
+        "--static-select", action="store_true", help="prefer better sampled, sharper measured views"
+    )
+    assemble.add_argument(
+        "--static-detail", type=float, default=0, help="restore measured keyframe luma detail, 0–1"
+    )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
     guide = commands.add_parser("guide")
@@ -1079,6 +1098,8 @@ def main():
                 static_strength=args.static_strength,
                 lock_keyframes=args.lock_keyframe,
                 static_fallback_scale=args.static_fallback_scale,
+                static_select=args.static_select,
+                static_detail=args.static_detail,
             )
         )
     elif args.command == "layout":
