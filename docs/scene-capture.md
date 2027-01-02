@@ -195,3 +195,42 @@ PYTHONPATH=. python examples/eval_capture_edit.py data/plate-edited \
 |写实|开|4.68|10.12|0.392|
 
 只比较写实两版时，共同有效时刻为 26/35，误差从 6.33 降至 4.79 px。重绘首尾图的橙色区域中心偏差分别为 2.24 和 3.50 px。中间帧仍有漂移。写实版减少了近海色块，增加了平台倒影，但窗格数在两端不一致。该单种子实验无法证明楼层细节或几何精度得到改善。
+
+### Object Anchor 实验
+
+对移动或新增的单个物体可选用 `--anchor-object`。下例使用上文的赤柱数据和机位。先生成一次 guide，再分别以不同权重编码。两个服务运行时都要加载各自的 safetensors，保持首尾图、种子和请求参数相同。将两次生成的 guided 视频分别存为 control.mp4 和 s75.mp4。
+
+```bash
+out=data/anchor-v2
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/edited-plate.json --background data/ref --anchor-object Pier_tower
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/control.safetensors"
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/s75.safetensors" --anchor-strength 0.75
+PYTHONPATH=. python examples/eval_capture_edit.py "$out" control.mp4 s75.mp4 \
+  --orange-object Pier_tower --anchor-reference data/real-edited/frame001.png
+```
+
+- `object-anchor.npz` 的 visible 是按视频顺序排列的 uint8 掩码，1 表示深度测试和稀疏点过滤后仍可见的目标点。manifest 中 object_anchor.boxes_xywh 记录左上角和宽高，以像素为单位，不可见帧为 null。掩码与原先的 124 帧可见像素计数逐帧吻合。开启导出前后 guide.mp4 的 SHA-256 相同。
+- 对 37 个采样时刻，coverage 计算每个 32×32 区块中物体的可见面积占比 c。以 `w + (1 - w) * c * strength` 更新几何权重，保持其他区块不变。strength 取 0 到 1，默认 0。区块内的邻近背景也可能受影响。实测复用已编码的 guide 张量，只更新 weights，改变了 8880 个区块中的 214 个。
+- `--anchor-reference` 使用共享的 640×384 首帧，取三维首帧可见框内的图像作模板。按各帧可见框大小缩放，在预期位置水平及垂直各 ±42 px 内找归一化互相关最高的位置。报告 122 个内部帧的位移和相关系数。低相关时也会返回最佳匹配，遮挡、转面和重复窗格都可能产生误差。此指标适合本次平移拉远测试，无法验证建筑身份或窗格数。另保留橙色连通域统计，沙滩可能与楼体连通，产生过大的检测框。
+
+固定上节写实首尾帧、种子 3103，五档共同有效时刻为 22/35。控制组复现了上节加几何引导视频的文件哈希。
+
+|局部强度|共同点误差 px|模板偏差中位数 px|模板偏差 P90 px|相关系数中位数|
+|---:|---:|---:|---:|---:|
+|0|4.68|5.83|11.18|0.428|
+|0.25|4.95|5.00|11.40|0.405|
+|0.50|4.57|4.47|10.96|0.430|
+|0.75|4.35|3.92|10.20|0.407|
+|1|4.73|4.47|10.20|0.387|
+
+另一次对照固定首帧，把它和原写实尾帧一起交给图像模型，要求按末帧投影框重绘同一栋塔楼。只通过提示词传入框坐标，未对背景做像素锁定。以下四版同测有 23/35 个共同有效时刻。
+
+|尾帧方案|局部强度|共同点误差 px|模板偏差中位数 px|相关系数中位数|
+|---|---:|---:|---:|---:|
+|原写实尾帧|0|4.72|5.83|0.428|
+|原写实尾帧|0.75|4.37|3.92|0.407|
+|共享首帧参考|0|4.95|5.00|0.330|
+|共享首帧参考|0.75|4.72|5.00|0.318|
+
+本镜头保留原写实尾帧和 0.75 局部强度作为位置控制候选。其橙色检测框中心偏差中位数从 10.31 变成 10.51 px，和模板跟踪趋势不同。共享参考未稳定窗格行数，也未提高相关系数。上述强度在同一种子上选择并评估，尚无跨场景结论，默认不加权。

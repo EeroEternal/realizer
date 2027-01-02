@@ -62,12 +62,76 @@ def frames(path, indices):
         cap.release()
 
 
-def evaluate(folder, videos, orange_object=None):
+def appearance_offset(image, mask, template, radius=42):
+    """Translation of the best RGB match at the expected projected scale."""
+    x, y, w, h = cv2.boundingRect(mask)
+    if not w or not h:
+        return None
+    left, top = max(x - radius, 0), max(y - radius, 0)
+    area = image[top : y + h + radius, left : x + w + radius]
+    target = cv2.resize(template, (w, h), interpolation=cv2.INTER_AREA)
+    if not target.std(axis=(0, 1)).any():
+        return None
+    corr = cv2.matchTemplate(area, target, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (u, v) = cv2.minMaxLoc(corr)
+    return float(np.hypot(left + u - x, top + v - y)), score
+
+
+def full_anchor_scores(images, masks, template=None):
+    """Measure all interior frames; invisible and missed detections have no center."""
+    centers = []
+    matches = []
+    boxes = []
+    for image, mask in zip(images, masks, strict=True):
+        score = orange_scores(image, mask.astype(bool))
+        if score is None:
+            continue
+        boxes.append(score[1])
+        if template is not None:
+            match = appearance_offset(image, mask, template)
+            if match is not None:
+                matches.append(match)
+        if score[2] is not None:
+            centers.append(score[2])
+    result = {
+        "visible_frames": len(boxes),
+        "detected_frames": len(centers),
+        "box_iou": float(np.mean(boxes)) if boxes else None,
+        "center_median_px": float(np.median(centers)) if centers else None,
+        "center_p90_px": float(np.percentile(centers, 90)) if centers else None,
+    }
+
+    if matches:
+        offsets, correlations = np.array(matches).T
+        result.update(
+            template_frames=len(matches),
+            template_median_px=float(np.median(offsets)),
+            template_p90_px=float(np.percentile(offsets, 90)),
+            template_median_ncc=float(np.median(correlations)),
+        )
+    return result
+
+
+def evaluate(folder, videos, orange_object=None, anchor_reference=None):
     row = json.loads((folder / "manifest.json").read_text())[0]
     if len(videos) < 2 or len(set(videos)) != len(videos):
         raise ValueError("expected distinct videos for paired evaluation")
     indices = row["sample_indices"][1:-1]
     background, targets = [], []
+    masks = template = None
+    if orange_object and row.get("object_anchor", {}).get("name") == orange_object:
+        with np.load(folder / "object-anchor.npz") as archive:
+            masks = archive["visible"]
+        if masks.shape != (FRAMES, HEIGHT, WIDTH):
+            raise ValueError("unexpected object anchor shape")
+    if anchor_reference is not None:
+        if masks is None or not masks[0].any():
+            raise ValueError("expected a matching visible orange object anchor at frame zero")
+        ref = cv2.imread(str(anchor_reference))
+        if ref is None or ref.shape[:2] != (HEIGHT, WIDTH):
+            raise ValueError("expected a 640x384 first-frame reference")
+        x, y, w, h = cv2.boundingRect(masks[0])
+        template = ref[y : y + h, x : x + w]
     if orange_object:
         ids = {name: int(k) for k, name in row["object_ids"].items()}
         object_id = ids[orange_object]
@@ -114,6 +178,10 @@ def evaluate(folder, videos, orange_object=None):
                 orange_iou=float(np.mean(ious)) if ious else None,
                 orange_iou_at_least_half=sum(i >= 0.5 for i in ious),
             )
+        if masks is not None:
+            result["anchor_interior"] = full_anchor_scores(
+                frames(video, range(1, FRAMES - 1)), masks[1:-1], template
+            )
         report[str(video)] = result
     support, means = shared_errors(tracks)
     for result, mean in zip(report.values(), means, strict=True):
@@ -128,5 +196,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--orange-object", help="optional named orange building in the edited scene"
     )
+    parser.add_argument(
+        "--anchor-reference", type=Path, help="shared first frame for local appearance tracking"
+    )
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.guide, args.videos, args.orange_object), indent=2))
+    print(
+        json.dumps(
+            evaluate(args.guide, args.videos, args.orange_object, args.anchor_reference), indent=2
+        )
+    )

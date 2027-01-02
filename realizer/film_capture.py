@@ -196,12 +196,19 @@ def reference(world: Path, source: Path, out: Path, start=None, segments=1):
     return video
 
 
+def object_anchor(index, owners, object_id):
+    """Visible pixels only, after depth testing and sparse point rejection."""
+    mask = ((index >= 0) & (owners[index] == object_id)).astype(np.uint8)
+    return mask, list(cv2.boundingRect(mask)) if mask.any() else None
+
+
 def render(
     world: Path,
     out: Path,
     start: float | None = None,
     edit: Edit | None = None,
     background: Path | None = None,
+    anchor_object: str | None = None,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -223,6 +230,12 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         camera = camera_path(camera, edit.camera, objects)
     xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
+    if anchor_object is not None:
+        if not edit or anchor_object not in changes:
+            raise ValueError("anchor object must be a moved or added object")
+        anchor_id = list(changes).index(anchor_object) + 1
+        masks = np.empty((FRAMES, HEIGHT, WIDTH), dtype=np.uint8)
+        boxes = []
     out.mkdir(parents=True, exist_ok=False)
     if edit:
         if objects:
@@ -248,6 +261,9 @@ def render(
                 rejected = int(drop.sum())
                 index[drop] = -1
                 depth[drop] = 0
+            if anchor_object is not None:
+                masks[i], box = object_anchor(index, cloud["object_id"], anchor_id)
+                boxes.append(box)
             rgb, quality = paint(index, cloud)
             coverage.append(float((index >= 0).mean()))
             mask = plate.fill(i, rt, rgb, index) if plate else None
@@ -307,6 +323,16 @@ def render(
         row["changed_points"] = changes
         if edit.plate_box:
             row["plate_points"] = int(cloud["plate_region"].sum())
+    if anchor_object is not None:
+        np.savez_compressed(out / "object-anchor.npz", visible=masks)
+        cells = masks[samples].reshape(len(samples), HEIGHT // 32, 32, WIDTH // 32, 32)
+        row["object_anchor"] = {
+            "name": anchor_object,
+            "object_id": anchor_id,
+            "masks": "object-anchor.npz",
+            "boxes_xywh": boxes,
+            "coverage": cells.mean(axis=(2, 4)).tolist(),
+        }
     geometry = {
         "K": camera["K"],
         "world_to_camera": camera["world_to_camera"],
@@ -347,6 +373,9 @@ def main():
     guide.add_argument(
         "--background", type=Path, help="matched reference folder for unmeasured regions"
     )
+    guide.add_argument(
+        "--anchor-object", help="export per-frame visible masks for a moved or added object"
+    )
     args = parser.parse_args()
     if args.command == "import":
         print(import_world(args.source, args.out, args.dense))
@@ -356,7 +385,7 @@ def main():
         print(export_layout(args.world, args.out))
     else:
         edit = Edit.model_validate_json(args.edit.read_bytes()) if args.edit else None
-        print(render(args.world, args.out, args.start, edit, args.background))
+        print(render(args.world, args.out, args.start, edit, args.background, args.anchor_object))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import pytest
 np = pytest.importorskip("numpy")
 pytest.importorskip("cv2")
 
-from examples.eval_capture_edit import orange_scores, shared_errors
+from examples.eval_capture_edit import full_anchor_scores, orange_scores, shared_errors
 
 
 def test_only_common_landmarks_and_sufficient_support():
@@ -59,3 +59,32 @@ def test_matched_run_preserves_inputs_and_never_overwrites(tmp_path, monkeypatch
     with pytest.raises(FileExistsError):
         render_capture_pair.run(tmp_path, "edited", "http://localhost", 3103)
     assert calls == ["on", "off"]
+
+
+def test_anchor_counts_misses_and_excludes_invisible_frames():
+    mask = np.zeros((6, 6), np.uint8)
+    mask[1:4, 1:4] = 1
+    blank = np.zeros((6, 6, 3), np.uint8)
+    seen = blank.copy()
+    seen[mask.astype(bool)] = (50, 96, 215)
+    scores = full_anchor_scores([seen, blank, seen], [mask, mask, mask * 0])
+    assert scores == {
+        "visible_frames": 2,
+        "detected_frames": 1,
+        "box_iou": 0.5,
+        "center_median_px": 0,
+        "center_p90_px": 0,
+    }
+
+
+def test_appearance_offset_handles_image_edges_and_missing_targets():
+    from examples.eval_capture_edit import appearance_offset
+
+    mask = np.zeros((20, 20), np.uint8)
+    mask[:6, :6] = 1
+    image = np.zeros((20, 20, 3), np.uint8)
+    template = np.random.default_rng(12).integers(0, 256, (6, 6, 3), dtype=np.uint8)
+    image[3:9, 4:10] = template
+    assert appearance_offset(image, mask, template) == pytest.approx((5, 1), abs=1e-5)
+    assert appearance_offset(image, mask * 0, template) is None
+    assert appearance_offset(image, mask, template * 0) is None

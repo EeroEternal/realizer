@@ -1,7 +1,7 @@
 import pytest
 
 torch = pytest.importorskip("torch")
-from engine.h3_geometry_guide import geometry_weights, manifest_weights
+from engine.h3_geometry_guide import anchor_weights, geometry_weights, manifest_weights
 
 
 def test_optional_survey_confidence_only_attenuates_geometry_weights():
@@ -18,3 +18,16 @@ def test_optional_survey_confidence_only_attenuates_geometry_weights():
     for bad in ([], [[[1, 0]], [[1, 2]]], [[[1, 1]], [[0, float("nan")]]]):
         with pytest.raises(ValueError, match="confidence"):
             manifest_weights(dict(row, geometry_confidence=bad), shape)
+
+
+def test_anchor_boost_is_local_and_opt_in():
+    weights = torch.tensor([[0.0], [0.5], [0.25]])
+    shape = (1, 1, 3)
+    assert anchor_weights(weights, {}, shape, 0) is weights
+    row = {"object_anchor": {"coverage": [[[0, 0.5, 1]]]}}
+    assert anchor_weights(weights, row, shape, 1).flatten().tolist() == [0, 0.75, 1]
+    for bad in ([], [[[0, -1, 2]]], [[[0, float("nan"), 0]]]):
+        with pytest.raises(ValueError, match="coverage"):
+            anchor_weights(weights, {"object_anchor": {"coverage": bad}}, shape, 1)
+    with pytest.raises(ValueError, match="strength"):
+        anchor_weights(weights, row, shape, 2)

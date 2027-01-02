@@ -99,6 +99,23 @@ def manifest_weights(row, shape, *, uniform=False):
     return weighted
 
 
+def anchor_weights(weights, row, shape, strength):
+    """Increase only patches covered by visible object pixels, up to unit weight."""
+    if not 0 <= strength <= 1:
+        raise ValueError("invalid anchor strength")
+    if not strength:
+        return weights
+    coverage = torch.as_tensor(row.get("object_anchor", {}).get("coverage", []), dtype=torch.float32)
+    if (
+        coverage.shape != shape
+        or not coverage.isfinite().all()
+        or (coverage < 0).any()
+        or (coverage > 1).any()
+    ):
+        raise ValueError("expected object anchor coverage matching the guide grid")
+    return torch.lerp(weights, torch.ones_like(weights), coverage.reshape(-1, 1) * strength)
+
+
 def structure_delta(delta, weights, patch_grid):
     """Smooth on the actual latent grid, without mixing frames or unsupported pixels."""
     from torch.nn.functional import pad
@@ -360,6 +377,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--root", default="/models/MiniMax-H3")
     parser.add_argument("--row", type=int, default=-1)
+    parser.add_argument(
+        "--anchor-strength", type=float, default=0, help="visible object weight boost, 0 to 1"
+    )
     confidence = parser.add_mutually_exclusive_group()
     confidence.add_argument("--ignore-confidence", action="store_true", help="use baseline weights")
     confidence.add_argument(
@@ -393,7 +413,7 @@ def main():
             parser.error("expected H3-sized Blender video with 17*n+5 frames")
         shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
         weights = manifest_weights(row, shape, uniform=args.uniform_confidence)
-        tensors = {"weights": weights}
+        tensors = {"weights": anchor_weights(weights, row, shape, args.anchor_strength)}
         if args.with_transport:
             tensors["transport"] = transport_indices(row["trajectory_tracks"], shape)
         if "plate_coverage" in row:

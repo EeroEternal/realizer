@@ -5,7 +5,7 @@ import pytest
 np = pytest.importorskip("numpy")
 cv2 = pytest.importorskip("cv2")
 
-from realizer.film_capture import render
+from realizer.film_capture import object_anchor, render
 from realizer.film_capture_camera import Survey
 from realizer.film_capture_edit import (
     Building,
@@ -124,7 +124,19 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         },
     )
     out = tmp_path / "out"
-    row = json.loads(render(world, out, edit=edit, background=ref).read_text())[0]
+    with pytest.raises(ValueError, match="anchor object"):
+        render(world, out, edit=edit, background=ref, anchor_object="missing")
+    path = render(world, out, edit=edit, background=ref, anchor_object="tower")
+    row = json.loads(path.read_text())[0]
+    anchor = row["object_anchor"]
+    with np.load(out / anchor["masks"]) as data:
+        visible = data["visible"]
+    assert visible.shape == (124, 384, 640)
+    assert visible.sum((1, 2)).tolist() == [v["objects"]["tower"] for v in row["visibility"]]
+    assert np.array_equal(
+        np.array(anchor["coverage"]).sum((1, 2)) * 1024,
+        visible[row["sample_indices"]].sum((1, 2)),
+    )
     assert row["visibility"][0]["objects"]["tower"] > 0
     assert row["object_ids"] == {"1": "tower"}
     with np.load(out / "sample-000.npz") as sample, np.load(out / "provenance.npz") as src:
@@ -170,3 +182,12 @@ def test_facade_alters_colors_only_and_keeps_stable_sample_ids():
     assert np.array_equal(points, same)
     assert not np.array_equal(flat, detailed)
     assert np.any(detailed[:, 2] > detailed[:, 0])
+
+
+def test_object_anchor_respects_occlusion_and_missing_pixels():
+    owners = np.array([0, 1, 2])
+    index = np.array([[-1, 2, 0], [1, 2, -1]])
+    mask, box = object_anchor(index, owners, 2)
+    assert mask.tolist() == [[0, 1, 0], [0, 1, 0]]
+    assert box == [1, 0, 1, 2]
+    assert object_anchor(np.full_like(index, -1), owners, 2)[1] is None
