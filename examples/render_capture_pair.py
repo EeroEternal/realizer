@@ -1,11 +1,14 @@
 """Run a matched FL2VA pair against an explicitly selected local FastH3 service."""
 
 import argparse
+import hashlib
 import json
 import time
+from io import BytesIO
 from pathlib import Path
 
 import httpx
+from PIL import Image
 
 PROMPTS = {
     "lower": "Fly backward steadily above Stanley waterfront, over a green bay with small moored boats, a sandy beach and forested hills.",
@@ -15,20 +18,31 @@ PROMPTS = {
 }
 
 
-def run(folder, name, url, seed):
+def run(folder, name, url, seed, *, anchors=None, out=None):
+    if anchors is not None and out is None:
+        raise ValueError("provide --out for a separate style comparison")
+    out = out or folder
+    paths = anchors if anchors is not None else (folder / "frame001.png", folder / "frame124.png")
     prompt = (
         "Photorealistic single continuous aerial drone shot in Stanley, Hong Kong. "
         + PROMPTS[name]
         + " Stable buildings, realistic water, no cuts. Silent, no music."
     )
-    files = {
-        key: (file, (folder / file).read_bytes(), "image/png")
-        for key, file in (("input_reference", "frame001.png"), ("last_reference", "frame124.png"))
-    }
+    files = {}
+    hashes = {}
+    for key, path in zip(("input_reference", "last_reference"), paths, strict=True):
+        content = path.read_bytes()
+        with Image.open(BytesIO(content)) as image:
+            if image.format != "PNG" or image.size != (640, 384) or image.is_animated:
+                raise ValueError(f"expected a single 640x384 PNG at {path}")
+            image.load()
+        files[key] = (path.name, content, "image/png")
+        hashes[key] = hashlib.sha256(content).hexdigest()
+    out.mkdir(parents=True, exist_ok=True)
     variants = ("generated", "baseline")
     for variant in variants:
         for suffix in (".mp4", ".json"):
-            target = folder / (variant + suffix)
+            target = out / (variant + suffix)
             if target.exists():
                 raise FileExistsError(target)
     with httpx.Client(base_url=url, timeout=240, trust_env=False) as client:
@@ -54,10 +68,15 @@ def run(folder, name, url, seed):
             guide = response.headers.get("X-H3-Geometry-Guide")
             if guide != ("on" if variant == "generated" else "off"):
                 raise ValueError("unexpected geometry guide state")
-            record = {"data": data, "seconds": time.monotonic() - start, "guide": guide}
-            with (folder / f"{variant}.mp4").open("xb") as file:
+            record = {
+                "data": data,
+                "seconds": time.monotonic() - start,
+                "guide": guide,
+                "anchor_sha256": hashes,
+            }
+            with (out / f"{variant}.mp4").open("xb") as file:
                 file.write(response.content)
-            with (folder / f"{variant}.json").open("x") as file:
+            with (out / f"{variant}.json").open("x") as file:
                 json.dump(record, file, indent=2)
 
 
@@ -67,5 +86,15 @@ if __name__ == "__main__":
     parser.add_argument("shot", choices=PROMPTS)
     parser.add_argument("--url", required=True)
     parser.add_argument("--seed", type=int, default=3103)
+    parser.add_argument(
+        "--anchors",
+        nargs=2,
+        type=Path,
+        metavar=("FIRST", "LAST"),
+        help="ordered 640x384 style anchor PNGs",
+    )
+    parser.add_argument(
+        "--out", type=Path, help="separate pair output directory (required with --anchors)"
+    )
     args = parser.parse_args()
-    run(args.folder, args.shot, args.url, args.seed)
+    run(args.folder, args.shot, args.url, args.seed, anchors=args.anchors, out=args.out)

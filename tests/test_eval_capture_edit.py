@@ -31,11 +31,12 @@ def test_orange_overlap_ignores_separate_distractors_but_counts_excess():
 
 def test_matched_run_preserves_inputs_and_never_overwrites(tmp_path, monkeypatch):
     import httpx
+    from PIL import Image
 
     from examples import render_capture_pair
 
     for file in ("frame001.png", "frame124.png"):
-        (tmp_path / file).write_bytes(file.encode())
+        Image.new("RGB", (640, 384)).save(tmp_path / file)
     calls = []
 
     def handler(request):
