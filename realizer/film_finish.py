@@ -10,6 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .film_finish_water import WaterPass
+
 GENERAL_X4 = "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
 
 
@@ -204,13 +206,16 @@ class DetailTrack:
 def finish(
     source,
     out,
-    weights,
+    weights=None,
     height=1080,
     strength=0.55,
     device="cuda",
     tracks=None,
     radius=112,
     stability=0,
+    water=None,
+    water_reflection=1.0,
+    water_foam=1.0,
 ):
     if out.exists():
         raise FileExistsError(out)
@@ -221,7 +226,11 @@ def finish(
     if not source.is_file():
         raise FileNotFoundError(source)
     cv2.setNumThreads(3)
-    model = load_network(weights, device)
+    if weights is None and (water is None or tracks is not None):
+        raise ValueError("weights are required for neural or tracked finishing")
+    if water is None and (water_reflection != 1 or water_foam != 1):
+        raise ValueError("water controls require --water")
+    model = load_network(weights, device) if weights is not None else None
     cap = cv2.VideoCapture(str(source))
     fps = cap.get(cv2.CAP_PROP_FPS)
     count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -229,10 +238,18 @@ def finish(
         cap.release()
         raise ValueError("unreadable source")
     width = round(height * cap.get(3) / cap.get(4) / 2) * 2
+    native = (int(cap.get(3)), int(cap.get(4)))
+    if weights is None:
+        width, height = native
     size = (width, height)
     temporal = TemporalDetail()
     out.parent.mkdir(exist_ok=True, parents=True)
     try:
+        water_pass = (
+            WaterPass(water, native, count, fps, water_reflection, water_foam)
+            if water is not None
+            else None
+        )
         if tracks is not None:
             if not tracks or radius < 16 or size != (int(cap.get(3)), int(cap.get(4))):
                 raise ValueError(
@@ -286,6 +303,11 @@ def finish(
                         ok, frame = cap.read()
                         if not ok:
                             raise ValueError("truncated source")
+                        if water_pass is not None:
+                            water_pass.apply(index, frame)
+                        if weights is None:
+                            proc.stdin.write(frame.tobytes())
+                            continue
                         if tracks is not None:
                             result = frame.copy()
                             coverage = np.zeros(frame.shape[:2], np.float32)
@@ -331,9 +353,14 @@ def finish(
         "cuts": temporal.cuts
         if tracks is None
         else sum(t.temporal.cuts for t in regions),
-        "strength": strength,
+        "strength": strength if weights is not None else None,
         "stability": stability,
-        "model": "realesr-general-x4v3",
+        "model": "realesr-general-x4v3" if weights is not None else None,
+        **(
+            {"water": {"reflection": water_reflection, "foam": water_foam}}
+            if water is not None
+            else {}
+        ),
     }
 
 
@@ -341,8 +368,22 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("source", type=Path)
     cli.add_argument("--out", required=True, type=Path)
-    cli.add_argument("--weights", type=Path, required=True)
-    cli.add_argument("--height", type=int, choices=[1080, 1440], default=1080)
+    cli.add_argument(
+        "--weights",
+        type=Path,
+        help="optional only for native-resolution water finishing",
+    )
+    cli.add_argument(
+        "--water", type=Path, help="matching capture guide directory with water.npz"
+    )
+    cli.add_argument("--water-reflection", type=float, default=1.0)
+    cli.add_argument("--water-foam", type=float, default=1.0)
+    cli.add_argument(
+        "--height",
+        type=int,
+        choices=[1080, 1440],
+        help="neural output height (default 1080)",
+    )
     cli.add_argument("--strength", type=float, default=0.55)
     cli.add_argument("--device", default="cuda")
     cli.add_argument(
@@ -358,6 +399,15 @@ def main():
         help="motion-compensated luma blend for tracked crops (0..0.6)",
     )
     args = cli.parse_args()
+    if args.weights is None:
+        if args.water is None or args.tracks is not None:
+            cli.error("--weights is required unless using --water alone")
+        if args.height is not None:
+            cli.error(
+                "native water finishing preserves resolution; --height requires --weights"
+            )
+    if args.height is None:
+        args.height = 1080
     if args.tracks is not None:
         args.tracks = json.loads(args.tracks.read_text())
         if not isinstance(args.tracks, list):

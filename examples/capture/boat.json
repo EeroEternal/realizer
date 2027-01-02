@@ -1,0 +1,22 @@
+{
+  "camera": {"fixed_source": true},
+  "water_z": 0,
+  "min_density": 0.25,
+  "plate_box": [[-50, -100, -10], [75, 55, 3.5]],
+  "add": {
+    "Pier_tower": {
+      "corner": [21, 14, 0],
+      "size": [16, 12, 36],
+      "color": [215, 96, 50],
+      "spacing": 0.16,
+      "floors": 10
+    }
+  },
+  "boats": {
+    "Launch": {
+      "route": [[-3, 33], [29, 41], [61, 33]],
+      "size": [14, 4.5, 3.5],
+      "color": [0, 218, 241]
+    }
+  }
+}

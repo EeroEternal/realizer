@@ -29,6 +29,7 @@ performance = ["pocketsphinx==5.0.4", "numpy>=1.24", "mediapipe==0.10.32", "open
 [project.scripts]
 realizer = "realizer.cli:main"
 realizer-film = "realizer.film:main"
+realizer-capture = "realizer.film_capture:main"
 realizer-long-take = "realizer.film_long_take:main"
 realizer-long-take-qa = "realizer.film_long_take_qa:main"
 realizer-identity = "realizer.film_identity:main"

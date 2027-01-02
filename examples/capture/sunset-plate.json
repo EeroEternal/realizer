@@ -1,0 +1,28 @@
+{
+  "gain": [
+    1.22,
+    0.89,
+    0.68
+  ],
+  "sun": {
+    "azimuth_deg": 205,
+    "altitude_deg": 12,
+    "cell": 1.1,
+    "bias": 1.5,
+    "shadow": 0.58
+  },
+  "water_z": 0,
+  "min_density": 0.25,
+  "plate_box": [
+    [
+      -50,
+      -100,
+      -10
+    ],
+    [
+      75,
+      55,
+      3.5
+    ]
+  ]
+}
