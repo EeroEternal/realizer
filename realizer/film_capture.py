@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from .film_capture_background import Background, sparse_pixels
+from .film_capture_boat import attach_boats, position_boats
 from .film_capture_camera import (
     FPS,
     FRAMES,
@@ -43,6 +44,15 @@ def rasterize(xyz, projection, width=WIDTH, height=HEIGHT):
     index[pixel[front]] = ids[front]
     depth[index < 0] = 0
     return depth.reshape(height, width), index.reshape(height, width)
+
+
+def merge_boats(depth, pixels, moving_depth, moving, static_count):
+    """Update depth in place, keeping static IDs available for background projection."""
+    front = (moving >= 0) & ((pixels < 0) | (moving_depth < depth))
+    merged = pixels.copy()
+    merged[front] = moving[front] + static_count
+    depth[front] = moving_depth[front]
+    return merged
 
 
 def visible_pairs(first, current, first_depth, score):
@@ -233,6 +243,9 @@ def render(
         if edit.plate_box:
             source_xyz = source_xyz[~cloud["plate_region"]]
         camera = camera_path(camera, edit.camera, objects)
+    static_count = len(cloud["xyz"])
+    motions = attach_boats(edit, cloud, changes) if edit and edit.boats else {}
+    motion_poses = []
     xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
     if (texture_views or texture_filter) and texture is None:
         raise ValueError("extra views and filtering require a texture")
@@ -262,24 +275,33 @@ def render(
         else nullcontext()
     )
 
+    def project(frame, matrix):
+        depth, pixels = rasterize(xyz[:static_count], matrix)
+        rejected = 0
+        if edit and edit.min_density:
+            drop = sparse_pixels(pixels, edit.min_density, cloud["object_id"])
+            rejected = int(drop.sum())
+            pixels[drop] = -1
+            depth[drop] = 0
+        if not motions:
+            return depth, pixels, pixels, rejected, None
+        poses = position_boats(xyz, motions, edit, frame / (FRAMES - 1))
+        moving_depth, moving = rasterize(xyz[static_count:], matrix)
+        merged = merge_boats(depth, pixels, moving_depth, moving, static_count)
+        return depth, merged, pixels, rejected, poses
+
     def additional_views():
         for frame, path in texture_views:
             matrix = (survey.K @ camera["world_to_camera"][frame]).astype(np.float32)
-            _, pixels = rasterize(xyz, matrix)
-            if edit.min_density:
-                pixels[sparse_pixels(pixels, edit.min_density, cloud["object_id"])] = -1
+            _, pixels, _, _, _ = project(frame, matrix)
             yield pixels, matrix, path
 
     with context as plate, encode(video) as stream:
         for i, rt in enumerate(camera["world_to_camera"]):
             projection = (survey.K @ rt).astype(np.float32)
-            depth, index = rasterize(xyz, projection)
-            rejected = 0
-            if edit and edit.min_density:
-                drop = sparse_pixels(index, edit.min_density, cloud["object_id"])
-                rejected = int(drop.sum())
-                index[drop] = -1
-                depth[drop] = 0
+            depth, index, static, rejected, poses = project(i, projection)
+            if motions:
+                motion_poses.append(poses)
             if anchor_object is not None:
                 masks[i], box = object_anchor(index, cloud["object_id"], anchor_id)
                 boxes.append(box)
@@ -299,7 +321,7 @@ def render(
                 texture_counts = []
             if texture is not None:
                 texture_counts.append(int(bound[index[masks[i].astype(bool)]].sum()))
-            rgb, quality = paint(index, cloud)
+            rgb, quality = paint(static, cloud)
             if texture_filter:
                 filter_texture(
                     rgb,
@@ -313,7 +335,13 @@ def render(
                     bound,
                 )
             coverage.append(float((index >= 0).mean()))
-            mask = plate.fill(i, rt, rgb, index) if plate else None
+            mask = plate.fill(i, rt, rgb, static) if plate else None
+            if motions:
+                moving = index >= static_count
+                rgb[moving] = cloud["rgb"][index[moving]]
+                quality[moving] = cloud["confidence"][index[moving]]
+                if mask is not None:
+                    mask[moving] = False
             if edit:
                 seen = index[index >= 0]
                 counts = np.bincount(cloud["object_id"][seen], minlength=len(changes) + 1)
@@ -364,6 +392,8 @@ def render(
         "prompt": "",
     }
     if edit:
+        if motions:
+            row["boat_poses_xyz_yaw_rad"] = motion_poses
         row["edit"] = edit.model_dump()
         row["visibility"] = stats
         row["object_ids"] = {i: name for i, name in enumerate(changes, 1)}

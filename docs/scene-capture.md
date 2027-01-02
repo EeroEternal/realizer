@@ -299,3 +299,43 @@ PYTHONPATH=. python examples/eval_capture_texture.py data/mv-filtered \
 |双视角加抗锯齿|1.76|41.93|6.95|45.68|2.87|
 
 双视角加抗锯齿对预演的改善较大，成片中的变化较小。与单视角相比，橙色框中心偏差中位数从 5.32 降至 5.05 px，P90 从 7.16 升至 13.00 px，颜色检测仍会受沙滩等邻近区域影响。只测了一个镜头和种子，未验证所有建筑或光照条件。
+
+### 动态船只与建筑遮挡
+
+编辑文件的 `boats` 可以配置多艘船，每艘船取独立名称。必须设置 `water_z`。每条 route 依次指定世界 XY 平面上的起点、控制点和终点。全片用均匀时间参数采样二次贝塞尔曲线，船头沿切线旋转。控制点在起终点连线上的投影必须严格位于两端之间。size 表示全长、宽度和水面以上高度，color 控制顶棚 RGB。船体按刚体运动，未模拟流体、尾流、碰撞、动态阴影或浮力。示例将塔楼移到近海，给船只留出航道，使用固定相机和预演首尾图。
+
+每艘船用独立的三维点集表示。每帧从原始局部坐标计算世界坐标，保留跨帧点 ID。静态物体和船只分别做深度测试，然后保留较近的表面，等深时优先静态物体。先完成静态背景补洞，再覆盖可见船体，防止船体颜色扩散到水面。采样文件中的可见船体有深度和点编号，背景标记为假。manifest 的 boat_poses_xyz_yaw_rad 按帧记录中心坐标和航向弧度。OBJ 只含静态建筑。
+
+```bash
+out=data/boat1
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat.json --background data/ref --anchor-object Launch
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/visible.safetensors" --anchor-strength 1
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" \
+  --anchor-strength 1 --anchor-sweep
+```
+
+默认只在可见区域按覆盖比例加权。`--anchor-sweep` 把所有采样时刻中船体出现过的区块取并集，在全部时刻对这片区域施加同样的局部强度。这样也会引导船离开后的水面和遮挡物，不能保证模型严格遵守遮挡。本例共选中 6 个 32×32 区块。分别加载 visible 和 sweep 文件后运行相应命令，第三次仍使用 sweep。
+
+```bash
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 --out data/boat-visible
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 --out data/boat-sweep
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 --out data/boat-strong \
+  --strength 0.95 --release 0.88
+PYTHONPATH=. python examples/eval_capture_boat.py "$out" "$out/guide.mp4" \
+  data/boat-visible/{baseline,generated}.mp4 data/boat-{sweep,strong}/generated.mp4
+```
+
+实测为单种子 3103，640×384、24 fps、124 帧、8 步。首尾帧和提示词一致。常规引导为 strength 0.55、release 0.58，强引导为 0.95、0.88。三维点 ID 表明，0 起算的第 53–62 帧船体完全不可见，排除首尾后仍有 112 帧可见部分船体。
+
+评测在全片船体包围框外扩 15 像素的固定区域内检测亮青色顶棚。初始检测误把两艘停泊的蓝船当作目标。检查样片后对所有版本统一采用 OpenCV HSV 色相 80–98、饱和度至少 100、亮度至少 180，取至少 6 像素的最大连通域。其中心距当帧可见船体像素重心不超过 8 像素算匹配。颜色检测只覆盖顶棚，船头刚露出时仍可能无法匹配。中位数只统计有检测结果且船体可见的时刻。
+
+|版本|匹配帧数 / 112|检测偏差中位数 px|完全遮挡时检出顶棚 / 10|遮挡后首次匹配帧号|
+|---|---:|---:|---:|---:|
+|三维预演|95|4.28|0|73|
+|仅首尾帧|89|3.30|0|74|
+|可见面积加权|89|3.44|0|76|
+|航线加权|91|3.60|0|74|
+|航线加权并增强和延长引导|89|3.87|0|76|
+
+航线加权多匹配两帧，检测偏差中位数略增。仅首尾帧也实现了遮挡，本例无法证明航线加权普遍改善运动。示例使用的点云预演仍有背景缺测和简化材质。

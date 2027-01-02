@@ -65,8 +65,23 @@ def sunlight(xyz, sun):
     return np.where(front[ids] - z > sun.bias, sun.shadow, 1.0)
 
 
+class Boat(Spec):
+    route: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+    size: tuple[Positive, Positive, Positive] = (14, 4, 3)
+    color: tuple[Channel, Channel, Channel] = (0, 218, 241)
+    confidence: float = Field(default=1, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def forward(self):
+        a, b, c = np.asarray(self.route)
+        if min((b - a) @ (c - a), (c - b) @ (c - a)) <= 0:
+            raise ValueError("boat route must progress toward the endpoint")
+        return self
+
+
 class Edit(Spec):
     camera: CameraMove = Field(default_factory=CameraMove)
+    boats: dict[str, Boat] = Field(default_factory=dict)
     remove: list[str] = Field(default_factory=list)
     move: dict[str, Vec] = Field(default_factory=dict)
     add: dict[str, Building] = Field(default_factory=dict)
@@ -81,7 +96,9 @@ class Edit(Spec):
     def check_ids(self):
         if self.plate_box and np.any(np.array(self.plate_box[0]) >= self.plate_box[1]):
             raise ValueError("plate_box needs ascending lower and upper bounds")
-        names = [*self.remove, *self.move, *self.add]
+        if self.boats and self.water_z is None:
+            raise ValueError("boat routes require water_z")
+        names = [*self.remove, *self.move, *self.add, *self.boats]
         if len(set(names)) != len(names) or any(
             not n.strip() or not n.isprintable() for n in names
         ):
@@ -154,7 +171,7 @@ def shell(b):
 def edit_scene(meta, cloud, edit):
     objects = dict(meta.get("objects", {}))
     unknown = (set(edit.remove) | edit.move.keys()) - objects.keys()
-    collisions = edit.add.keys() & objects.keys()
+    collisions = (edit.add.keys() | edit.boats.keys()) & objects.keys()
     if unknown or collisions:
         raise ValueError(f"unknown or duplicate building IDs: {sorted(unknown | collisions)}")
     xyz = cloud["xyz"].astype(np.float32, copy=True)

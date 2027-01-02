@@ -99,7 +99,7 @@ def manifest_weights(row, shape, *, uniform=False):
     return weighted
 
 
-def anchor_weights(weights, row, shape, strength):
+def anchor_weights(weights, row, shape, strength, *, sweep=False):
     """Increase only patches covered by visible object pixels, up to unit weight."""
     if not 0 <= strength <= 1:
         raise ValueError("invalid anchor strength")
@@ -113,6 +113,9 @@ def anchor_weights(weights, row, shape, strength):
         or (coverage > 1).any()
     ):
         raise ValueError("expected object anchor coverage matching the guide grid")
+    if sweep:
+        # Keep guiding the vacated water and occluder, including fully hidden frames.
+        coverage = (coverage.amax(dim=0) > 0).float().expand_as(coverage)
     return torch.lerp(weights, torch.ones_like(weights), coverage.reshape(-1, 1) * strength)
 
 
@@ -380,6 +383,10 @@ def main():
     parser.add_argument(
         "--anchor-strength", type=float, default=0, help="visible object weight boost, 0 to 1"
     )
+    parser.add_argument(
+        "--anchor-sweep", action="store_true",
+        help="apply anchor strength to all cells crossed by the object at any guide sample",
+    )
     confidence = parser.add_mutually_exclusive_group()
     confidence.add_argument("--ignore-confidence", action="store_true", help="use baseline weights")
     confidence.add_argument(
@@ -391,6 +398,8 @@ def main():
         help="include the visible first-frame feature map",
     )
     args = parser.parse_args()
+    if args.anchor_sweep and not args.anchor_strength:
+        parser.error("--anchor-sweep requires nonzero --anchor-strength")
     if args.output.exists():
         parser.error("choose a new output")
     row = json.loads(args.manifest.read_text())[args.row]
@@ -413,7 +422,11 @@ def main():
             parser.error("expected H3-sized Blender video with 17*n+5 frames")
         shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
         weights = manifest_weights(row, shape, uniform=args.uniform_confidence)
-        tensors = {"weights": anchor_weights(weights, row, shape, args.anchor_strength)}
+        tensors = {
+            "weights": anchor_weights(
+                weights, row, shape, args.anchor_strength, sweep=args.anchor_sweep
+            )
+        }
         if args.with_transport:
             tensors["transport"] = transport_indices(row["trajectory_tracks"], shape)
         if "plate_coverage" in row:

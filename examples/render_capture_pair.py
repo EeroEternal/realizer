@@ -11,6 +11,7 @@ import httpx
 from PIL import Image
 
 PROMPTS = {
+    "boat": "The camera hovers still. A small white motorboat with a bright cyan roof travels left to right across the foreground water. It passes behind the orange tower, disappears briefly and emerges on the right. Keep the tower stationary.",
     "lower": "Fly backward steadily above Stanley waterfront, over a green bay with small moored boats, a sandy beach and forested hills.",
     "orbit": "Orbit slowly around the waterfront sailing club. Keep the shore architecture fixed in the world as the background shifts with parallax.",
     "sunset": "Warm sunset light and long shadows, the drone pulls back smoothly from the waterfront above the bay.",
@@ -18,7 +19,9 @@ PROMPTS = {
 }
 
 
-def run(folder, name, url, seed, *, anchors=None, out=None):
+def run(folder, name, url, seed, *, anchors=None, out=None, strength=0.55, release=0.58):
+    if not (0 < strength <= 1 and 0 < release <= 1):
+        raise ValueError("expected positive guide strength and release at most one")
     if anchors is not None and out is None:
         raise ValueError("provide --out for a separate style comparison")
     out = out or folder
@@ -52,7 +55,7 @@ def run(folder, name, url, seed, *, anchors=None, out=None):
         for variant in variants:
             extra = {"duration": 5}
             if variant == "generated":
-                extra["geometry_guide"] = {"strength": 0.55, "release": 0.58}
+                extra["geometry_guide"] = {"strength": strength, "release": release}
             data = {
                 "prompt": prompt,
                 "width": 640,
@@ -96,5 +99,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--out", type=Path, help="separate pair output directory (required with --anchors)"
     )
+    parser.add_argument("--strength", type=float, default=0.55)
+    parser.add_argument("--release", type=float, default=0.58)
     args = parser.parse_args()
-    run(args.folder, args.shot, args.url, args.seed, anchors=args.anchors, out=args.out)
+    run(
+        args.folder,
+        args.shot,
+        args.url,
+        args.seed,
+        anchors=args.anchors,
+        out=args.out,
+        strength=args.strength,
+        release=args.release,
+    )

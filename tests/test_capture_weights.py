@@ -31,3 +31,11 @@ def test_anchor_boost_is_local_and_opt_in():
             anchor_weights(weights, {"object_anchor": {"coverage": bad}}, shape, 1)
     with pytest.raises(ValueError, match="strength"):
         anchor_weights(weights, row, shape, 2)
+
+
+def test_anchor_sweep_keeps_vacated_cells_and_ignores_other_regions():
+    weights = torch.full((6, 1), 0.25)
+    row = {"object_anchor": {"coverage": [[[0.1, 0]], [[0, 0]], [[0.6, 0]]]}}
+    result = anchor_weights(weights, row, (3, 1, 2), 1, sweep=True)
+    assert result.flatten().tolist() == [1, 0.25] * 3
+    assert torch.all(weights == 0.25)
