@@ -691,3 +691,43 @@ realizer-capture join "$out/sequence.json" data/take-continued.mp4 --clip carry-
 | 0.65 | 0.35 | 9.16 |
 
 对带水面后期、重新编码的成片单独测量，65% 末帧参考使直接拼接的接缝变化从 9.59 降至 8.84，叠加相同的 `--blend 8` 后从 2.93 降至 2.62。附近帧的变化中位数约为 1.83，接缝仍有残余跳变。该结果只覆盖一个机位的一处交会，不能据此推断其他镜头的最佳比例。
+
+### 在接缝两侧生成重叠片段
+
+给上文的 `guide --segments 2` 加上 `--bridges`，在新目录中生成引导。原分段帧号、总时长和相机轨迹保持不变。每处接缝多生成一段 124 帧的引导，写到 `bridge-NNN`。例如前两段覆盖全局帧 0–123、123–246，重叠片段覆盖 62–185。三个窗口共用同一条时间线，逐帧复核和船只历史只在走到新帧时更新。
+
+先按上节生成各段的 `continued.mp4` 和 `carry-finished.mp4`。以下以两段为例，从未经水面后期的前后两段各取局部第 63 帧，作为重叠片段的首尾参考。每个 `anchors` 目录只创建一次。
+
+```bash
+out=data/take
+part="$out/bridge-001"
+realizer-capture bridge-anchors "$out/sequence.json" --clip continued.mp4
+python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+  --anchor-strength 1 --anchor-sweep
+unset H3_GEOMETRY_SEQUENCE
+export H3_GEOMETRY_GUIDE="$PWD/$part/sweep.safetensors"
+```
+
+在该环境中重新启动单引导 FastH3 FL2VA 服务。配对示例还会生成一份关闭几何引导的基线。只需使用其中的 `generated.mp4`。多处接缝时依次加载对应的 `sweep.safetensors`，分别完成生成和水面后期，最后统一拼接。
+
+```bash
+python examples/render_capture_pair.py "$part" chase --url http://127.0.0.1:8003 \
+  --strength 0.95 --release 0.88 --out "$part/render" \
+  --anchors "$part/anchors/frame001.png" "$part/anchors/frame124.png"
+python -m realizer.film_finish "$part/render/generated.mp4" --water "$part" \
+  --water-reflection 1 --water-foam 0.85 --out "$part/finished.mp4"
+realizer-capture join "$out/sequence.json" data/take-overlap.mp4 \
+  --clip carry-finished.mp4 --bridge-clip finished.mp4 --fade 24
+```
+
+`--bridge-clip` 启用重叠拼接，与非零 `--blend` 互斥。每侧 `--fade` 为 1–61 帧，默认 24。两端按相同全局帧号用 smoothstep 渐变，中间完全采用重叠片段。实际使用需要每个接缝额外生成一个窗口，没有跨请求共享注意力缓存。外观差异较大时，渐变区域可能出现重影或细节变软。
+
+赤柱双船样例沿用 65% 末帧参考的两个原段，所有成片都带相同水面后期。比较第 124 到 125 帧的 RGB 平均绝对差，并统计重叠窗口内部 122 帧里两艘船的彩色船顶同时落在投影中心 8 像素以内的帧数。
+
+| 方案 | 接缝变化 | 双船命中帧数 |
+| --- | ---: | ---: |
+| 原分段，光流过渡 8 帧 | 2.62 | 108 |
+| 重叠片段，三维引导图首尾参考，渐变 24 帧 | 1.65 | 111 |
+| 重叠片段，原段生成画面首尾参考，渐变 24 帧 | 1.48 | 109 |
+
+最后一组在重叠窗口内的相邻帧变化峰值从 4.49 降到 4.02，两端各 24 帧的灰度拉普拉斯方差均值从 1285 降到 1068。该清晰度指标也受噪声影响。结果仅覆盖这一个交会镜头。

@@ -5,12 +5,13 @@ import pytest
 np = pytest.importorskip("numpy")
 cv2 = pytest.importorskip("cv2")
 
-from realizer.film_capture import encode, join, rasterize, render
+from realizer.film_capture import bridge_anchors, encode, join, rasterize, render
 from realizer.film_capture_edit import Edit
 from realizer.film_capture_plan import motion_peaks
 
 
-def test_sequence_keeps_boats_camera_plate_and_water_in_sync(tmp_path):
+@pytest.mark.parametrize("bridges", [False, True])
+def test_sequence_keeps_boats_camera_plate_and_water_in_sync(tmp_path, bridges):
     pose = {"C": [0, 0, 6], "R": [[1, 0, 0], [0, 0, -1], [0, 1, 0]], "f": 320, "cx": 320, "cy": 192}
     meta = {
         "schema": "realizer.capture.v1",
@@ -40,7 +41,15 @@ def test_sequence_keeps_boats_camera_plate_and_water_in_sync(tmp_path):
         water={"bounds": [[-6, 18], [6, 23]]},
     )
     out = tmp_path / "guides"
-    path = render(tmp_path, out, edit=edit, background=tmp_path, anchor_object="launch", segments=2)
+    path = render(
+        tmp_path,
+        out,
+        edit=edit,
+        background=tmp_path,
+        anchor_object="launch",
+        segments=2,
+        bridges=bridges,
+    )
     info = json.loads(path.read_text())
     assert info["frames"] == 247
     assert [(s["start"], s["end"]) for s in info["segments"]] == [(0, 123), (123, 246)]
@@ -61,7 +70,30 @@ def test_sequence_keeps_boats_camera_plate_and_water_in_sync(tmp_path):
     with np.load(a / "sample-123.npz") as prev, np.load(b / "sample-000.npz") as nxt:
         for key in prev.files:
             assert np.array_equal(prev[key], nxt[key])
-    movie = join(path, tmp_path / "joined.mp4")
+    if bridges:
+        assert info["bridges"] == [
+            {"manifest": "bridge-001/manifest.json", "start": 62, "end": 185}
+        ]
+        folder = out / "bridge-001"
+        bridge = json.loads((folder / "manifest.json").read_text())[0]
+        assert bridge["camera"]["source_frames"] == list(range(62, 186))
+        for key in ("boat_poses_xyz_yaw_rad", "visibility"):
+            assert bridge[key] == left[key][62:] + right[key][1:63]
+        with (
+            np.load(folder / "water.npz") as middle,
+            np.load(a / "water.npz") as prev,
+            np.load(b / "water.npz") as nxt,
+        ):
+            assert np.array_equal(
+                middle["alpha"], np.concatenate([prev["alpha"][62:], nxt["alpha"][1:63]])
+            )
+        bridge_anchors(path, "guide.mp4")
+        for part, f in [(a, "frame001.png"), (b, "frame124.png")]:
+            reader = cv2.VideoCapture(str(part / "guide.mp4"))
+            reader.set(cv2.CAP_PROP_POS_FRAMES, 62)
+            assert np.array_equal(reader.read()[1], cv2.imread(str(folder / "anchors" / f)))
+            reader.release()
+    movie = join(path, tmp_path / "joined.mp4", bridge_clip="guide.mp4" if bridges else None)
     cap = cv2.VideoCapture(str(movie))
     assert cap.get(cv2.CAP_PROP_FRAME_COUNT) == 247
     cap.release()
@@ -147,3 +179,58 @@ def test_blend_keeps_shared_time_and_unmodified_outer_frames(tmp_path):
     assert values[123] == pytest.approx(100, abs=6)
     assert values[127] == pytest.approx(160, abs=6)
     assert np.all(np.diff(values[119:128]) > 0)
+
+
+def test_bridge_fades_are_aligned_across_three_segments(tmp_path, monkeypatch):
+    from realizer import film_capture
+
+    info = {"fps": 24, "frames": 370, "segments": [], "bridges": []}
+    for i in range(3):
+        start = 123 * i
+        info["segments"].append(
+            {"start": start, "end": start + 123, "manifest": f"segment-{i + 1:03}/manifest.json"}
+        )
+        if i < 2:
+            info["bridges"].append(
+                {
+                    "start": start + 62,
+                    "end": start + 185,
+                    "manifest": f"bridge-{i + 1:03}/manifest.json",
+                }
+            )
+
+    def fake_frames(path):
+        value = {"bridge-001": 120, "bridge-002": 200}.get(path.parent.name, 40)
+        frame = np.full((384, 640, 3), value, np.uint8)
+        for _ in range(124):
+            yield frame
+
+    monkeypatch.setattr(film_capture, "read_segment", fake_frames)
+    seq = tmp_path / "sequence.json"
+    seq.write_text(json.dumps(info))
+    target = tmp_path / "joined.mp4"
+    for opts in ({"fade": 0}, {"fade": 62}, {"blend": 1}):
+        with pytest.raises(ValueError, match="fade"):
+            join(seq, target, bridge_clip="bridge.mp4", **opts)
+    join(seq, target, bridge_clip="bridge.mp4", fade=48)
+    cap = cv2.VideoCapture(str(target))
+    levels = [cap.read()[1].mean() for _ in range(370)]
+    assert not cap.grab()
+    cap.release()
+    for index, value in [
+        (62, 40),
+        (86, 80),
+        (123, 120),
+        (124, 120),
+        (161, 80),
+        (185, 40),
+        (209, 120),
+        (246, 200),
+        (308, 40),
+    ]:
+        assert levels[index] == pytest.approx(value, abs=6)
+    info["bridges"][1]["start"] += 1
+    seq.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="bridge order"):
+        join(seq, tmp_path / "bad.mp4", bridge_clip="bridge.mp4")
+    assert not (tmp_path / "bad.mp4").exists()

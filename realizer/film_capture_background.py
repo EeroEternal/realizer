@@ -61,6 +61,12 @@ class Background:
         source = np.array(self.original["world_to_camera"][0 if fixed else i])
         # Adjacent guide segments request their shared boundary twice.
         if self.frame is None or (not fixed and i != self.frame_index):
+            if (
+                self.frame_index is not None
+                and i != self.frame_index + 1
+                and not self.cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ):
+                raise ValueError("cannot seek to overlapping reference frame")
             self.frame_index = i
             ok, frame = self.cap.read()
             if not ok or frame.shape[:2] != (HEIGHT, WIDTH):

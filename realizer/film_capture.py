@@ -232,12 +232,15 @@ def render(
     texture_filter: bool = False,
     extra_anchors: tuple[str, ...] = (),
     segments: int = 1,
+    bridges: bool = False,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
         raise ValueError("guide requires an imported world with dense MVS measurements")
     survey = Survey(meta["poses"], meta["width"], meta["height"], meta["fps"])
     camera = survey.path(survey.times[0] if start is None else start, segments)
+    if bridges and segments < 2:
+        raise ValueError("bridges require at least two segments")
     intervals = len(camera["poses"]) - 1
     cloud = load_cloud(world / "mvs_cloud.npz", True)
     if len(cloud["xyz"]) != meta["dense_points"]:
@@ -340,9 +343,10 @@ def render(
             yield pixels, matrix, path
 
     binding = bound = None
+    last_frame = -1
 
     def write_segment(out, camera, offset, plate):
-        nonlocal binding, bound
+        nonlocal binding, bound, last_frame
         water_passes = []
         boxes = []
         additional = {name: (list(changes).index(name) + 1, [], []) for name in extra_anchors}
@@ -363,7 +367,9 @@ def render(
                 projection = (survey.K @ rt).astype(np.float32)
                 frame = offset + i
                 depth, index, static, rejected, poses = project(frame, projection)
-                new_frame = not offset or i != 0
+                new_frame = frame > last_frame
+                if new_frame:
+                    last_frame = frame
                 if motions and new_frame:
                     motion_poses.append(poses)
                 if plan and new_frame:
@@ -430,7 +436,7 @@ def render(
                         mask,
                         projection,
                         edit,
-                        motion_poses,
+                        motion_poses if new_frame else motion_poses[: frame + 1],
                         xyz[static_count:],
                         cloud["rgb"][static_count:],
                         rasterize,
@@ -565,12 +571,16 @@ def render(
         return path
 
     parts = []
+    windows = []
     previous = None
     with context as plate:
         if segments > 1:
             out.mkdir(parents=True, exist_ok=False)
-        for part in range(segments):
-            offset = part * (FRAMES - 1)
+        offsets = [n * (FRAMES - 1) for n in range(segments)]
+        if bridges:
+            offsets += [start + FRAMES // 2 for start in offsets[:-1]]
+        for offset in sorted(offsets):
+            part, shift = divmod(offset, FRAMES - 1)
             window = slice(offset, offset + FRAMES)
             local = {
                 **camera,
@@ -578,7 +588,18 @@ def render(
             }
             local["poses"] = [[i + 1, *pose[1:]] for i, pose in enumerate(local["poses"])]
             folder = out if segments == 1 else out / f"segment-{part + 1:03}"
+            if shift:
+                folder = out / f"bridge-{part + 1:03}"
             path = write_segment(folder, local, offset, plate)
+            if shift:
+                windows.append(
+                    {
+                        "manifest": str(path.relative_to(out)),
+                        "start": offset,
+                        "end": offset + FRAMES - 1,
+                    }
+                )
+                continue
             if segments == 1:
                 return path
             if (
@@ -602,6 +623,8 @@ def render(
         "camera_motion": motion_peaks(camera),
         "credit": meta.get("credit", ""),
     }
+    if bridges:
+        sequence["bridges"] = windows
     if plan:
         sequence["camera_plan"] = plan
     if edit:
@@ -631,7 +654,69 @@ def blend_boundary(frame, anchor, opposite, distance, radius):
     return np.rint(frame + weight[:, :, None] * (other.astype(np.float32) - frame)).astype(np.uint8)
 
 
-def join(sequence: Path, out: Path, clip="guide.mp4", blend=0):
+def read_segment(source):
+    """Decode and validate one fixed-size segment, including any excess frames."""
+    cap = cv2.VideoCapture(str(source))
+    try:
+        if not cap.isOpened() or not np.isclose(cap.get(cv2.CAP_PROP_FPS), FPS):
+            raise ValueError(f"missing clip or wrong fps: {source}")
+        for i in range(FRAMES):
+            ok, img = cap.read()
+            if not ok or img.shape[:2] != (HEIGHT, WIDTH):
+                raise ValueError(f"invalid frame {i} in {source}")
+            yield img
+        if cap.grab():
+            raise ValueError(f"too many frames in {source}")
+    finally:
+        cap.release()
+
+
+def bridge_windows(root, info):
+    """Validate the centered time range of each bridge."""
+    windows = info.get("bridges", [])
+    if not windows or len(windows) != len(info["segments"]) - 1:
+        raise ValueError("expected one bridge per seam")
+    for n, window in enumerate(windows):
+        folder = root / f"bridge-{n + 1:03}"
+        start = n * (FRAMES - 1) + FRAMES // 2
+        if (
+            window["start"] != start
+            or window["end"] != start + FRAMES - 1
+            or window["manifest"] != f"{folder.name}/manifest.json"
+        ):
+            raise ValueError("unexpected bridge order or offset")
+        yield folder, start
+
+
+def bridge_anchors(sequence, clip):
+    """Extract the two generated frames at each bridge's exact endpoints."""
+    if Path(clip).name != clip or not clip.endswith(".mp4"):
+        raise ValueError("expected a segment MP4 filename")
+    info = json.loads(sequence.read_text())
+    for n, (folder, _) in enumerate(bridge_windows(sequence.parent, info), 1):
+        out = folder / "anchors"
+        images = []
+        for number in (n, n + 1):
+            source = sequence.parent / f"segment-{number:03}" / clip
+            images.extend(img for i, img in enumerate(read_segment(source)) if i == FRAMES // 2)
+        out.mkdir()
+        save_boundary(out, 0, images[0])
+        save_boundary(out, FRAMES - 1, images[1])
+    return sequence.parent
+
+
+def bridge_frames(root, info, clip, fade):
+    """Yield each replacement at its global frame, skipping zero-weight endpoints."""
+    for folder, start in bridge_windows(root, info):
+        with closing(read_segment(folder / clip)) as frames:
+            for i, frame in enumerate(frames):
+                distance = min(i, FRAMES - 1 - i)
+                if distance:
+                    u = min(1.0, distance / fade)
+                    yield start + i, frame, u * u * (3 - 2 * u)
+
+
+def join(sequence: Path, out: Path, clip="guide.mp4", blend=0, *, bridge_clip=None, fade=24):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
     if not 0 <= blend <= FRAMES // 2:
         raise ValueError("blend radius must be between 0 and 62 frames")
@@ -641,14 +726,28 @@ def join(sequence: Path, out: Path, clip="guide.mp4", blend=0):
         raise ValueError("invalid sequence timing")
     if Path(clip).name != clip or not clip.endswith(".mp4"):
         raise ValueError("expected a segment MP4 filename")
+    if bridge_clip is not None:
+        if blend or not 1 <= fade < FRAMES // 2:
+            raise ValueError("bridges require fade 1–61 without blend")
+        if Path(bridge_clip).name != bridge_clip or not bridge_clip.endswith(".mp4"):
+            raise ValueError("expected a bridge MP4 filename")
     if out.exists():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=out.parent) as tmp:
+    overlays = bridge_frames(sequence.parent, info, bridge_clip, fade)
+    with TemporaryDirectory(dir=out.parent) as tmp, closing(overlays):
         video = Path(tmp) / "joined.mp4"
         with encode(video, info.get("credit", "")) as stream:
+            overlay = next(overlays) if bridge_clip is not None else None
+            index = 0
 
             def emit(frame):
+                nonlocal index, overlay
+                if overlay is not None and overlay[0] == index:
+                    _, other, weight = overlay
+                    frame = cv2.addWeighted(frame, 1 - weight, other, weight, 0)
+                    overlay = next(overlays, None)
+                index += 1
                 stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
 
             tail = []
@@ -660,15 +759,8 @@ def join(sequence: Path, out: Path, clip="guide.mp4", blend=0):
                     or part["manifest"] != f"{folder.name}/manifest.json"
                 ):
                     raise ValueError("unexpected segment order or offset")
-                source = folder / clip
-                cap = cv2.VideoCapture(str(source))
-                try:
-                    if not cap.isOpened() or not np.isclose(cap.get(cv2.CAP_PROP_FPS), FPS):
-                        raise ValueError(f"missing clip or wrong fps: {source}")
-                    for i in range(FRAMES):
-                        ok, img = cap.read()
-                        if not ok or img.shape[:2] != (HEIGHT, WIDTH):
-                            raise ValueError(f"invalid frame {i} in {source}")
+                with closing(read_segment(folder / clip)) as frames:
+                    for i, img in enumerate(frames):
                         if n and i == 0:
                             if blend:
                                 before, after = tail[-1], img
@@ -686,10 +778,6 @@ def join(sequence: Path, out: Path, clip="guide.mp4", blend=0):
                             tail.append(img)
                         else:
                             emit(img)
-                    if cap.grab():
-                        raise ValueError(f"too many frames in {source}")
-                finally:
-                    cap.release()
         out.hardlink_to(video)
     return out
 
@@ -710,18 +798,26 @@ def main():
     ref.add_argument("out", type=Path)
     ref.add_argument("--segments", type=int, default=1, help="number of contiguous 124-frame shots")
     ref.add_argument("--start", type=float, help="zero-based source frame number")
+    anchors = commands.add_parser("bridge-anchors")
+    anchors.add_argument("sequence", type=Path)
+    anchors.add_argument("--clip", default="continued.mp4")
     assemble = commands.add_parser("join")
     assemble.add_argument("sequence", type=Path, help="sequence.json from guide --segments")
     assemble.add_argument("out", type=Path)
     assemble.add_argument(
         "--blend", type=int, default=0, help="motion-compensated seam radius in frames"
     )
+    assemble.add_argument("--bridge-clip", help="MP4 filename inside each bridge directory")
+    assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
     guide = commands.add_parser("guide")
     guide.add_argument("world", type=Path)
     guide.add_argument("out", type=Path)
     guide.add_argument(
         "--segments", type=int, default=1, help="contiguous guides sharing one boundary frame"
+    )
+    guide.add_argument(
+        "--bridges", action="store_true", help="also render a guide centered on each seam"
     )
     guide.add_argument("--start", type=float, help="zero-based source frame number")
     guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
@@ -755,8 +851,19 @@ def main():
         print(import_world(args.source, args.out, args.dense))
     elif args.command == "reference":
         print(reference(args.world, args.source, args.out, args.start, args.segments))
+    elif args.command == "bridge-anchors":
+        print(bridge_anchors(args.sequence, args.clip))
     elif args.command == "join":
-        print(join(args.sequence, args.out, args.clip, args.blend))
+        print(
+            join(
+                args.sequence,
+                args.out,
+                args.clip,
+                args.blend,
+                bridge_clip=args.bridge_clip,
+                fade=args.fade,
+            )
+        )
     elif args.command == "layout":
         print(export_layout(args.world, args.out))
     else:
@@ -774,6 +881,7 @@ def main():
                 args.texture_filter,
                 tuple(args.anchor_object[1:]),
                 segments=args.segments,
+                bridges=args.bridges,
             )
         )
 
