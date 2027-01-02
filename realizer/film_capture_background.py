@@ -9,6 +9,16 @@ import numpy as np
 from .film_capture_camera import HEIGHT, WIDTH
 
 
+def sparse_pixels(index, threshold, owners=None):
+    """Reject isolated samples before they spread into the RGB guide. Preserve edits."""
+    visible = index >= 0
+    density = cv2.blur(visible.astype(np.float32), (13, 13))
+    drop = visible & (density < threshold)
+    if owners is not None:
+        drop[drop] = owners[index[drop]] == 0
+    return drop
+
+
 class Background:
     def __init__(self, folder: Path, original, source_xyz, edit, rasterize):
         info = json.loads((folder / "reference.json").read_text())
@@ -37,6 +47,8 @@ class Background:
                 raise ValueError("invalid reference frame")
             self.frame = np.clip(frame[:, :, ::-1] * self.edit.gain, 0, 255).astype(np.uint8)
             _, original = self.rasterize(self.source_xyz, (self.k @ source).astype(np.float32))
+            if self.edit.min_density:
+                original[sparse_pixels(original, self.edit.min_density)] = -1
             # Exclude old silhouettes including edited and removed buildings.
             self.open = cv2.dilate((original >= 0).astype(np.uint8), np.ones((7, 7), np.uint8)) == 0
         rt = np.array(target)

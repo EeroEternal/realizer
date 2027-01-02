@@ -36,6 +36,7 @@ class Building(Spec):
     yaw_rad: float = 0
     color: tuple[Channel, Channel, Channel]
     spacing: Positive = 0.2
+    floors: int = Field(default=0, ge=0, le=200)
     confidence: float = Field(default=0.5, ge=0, le=1)
 
 
@@ -70,12 +71,16 @@ class Edit(Spec):
     move: dict[str, Vec] = Field(default_factory=dict)
     add: dict[str, Building] = Field(default_factory=dict)
     margin: float = Field(default=0, ge=0)
+    plate_box: tuple[Vec, Vec] | None = None
+    min_density: float = Field(default=0, ge=0, le=1)
     water_z: float | None = None
     sun: Sun | None = None
     gain: tuple[Positive, Positive, Positive] = (1, 1, 1)
 
     @model_validator(mode="after")
     def check_ids(self):
+        if self.plate_box and np.any(np.array(self.plate_box[0]) >= self.plate_box[1]):
+            raise ValueError("plate_box needs ascending lower and upper bounds")
         names = [*self.remove, *self.move, *self.add]
         if len(set(names)) != len(names) or any(
             not n.strip() or not n.isprintable() for n in names
@@ -127,7 +132,22 @@ def shell(b):
         grid = [(np.arange(n) + 0.5) / n if j != axis else [side] for j, n in enumerate(counts)]
         local = np.stack(np.meshgrid(*grid, indexing="ij"), axis=-1).reshape(-1, 3) * size
         points.append(local @ yaw(b.yaw_rad).T + b.corner)
-        colors.append(np.broadcast_to(np.array(b.color) * shade, local.shape))
+        face = np.broadcast_to(np.array(b.color) * shade, local.shape).copy()
+        if b.floors:
+            # Use object coordinates so the facade never slides under camera motion.
+            if axis == 2:
+                edge = np.minimum(local[:, :2], size[:2] - local[:, :2]).min(axis=1)
+                face[edge > 0.6] = [144, 145, 136]
+                face[edge <= 0.6] = [226, 205, 169]
+            else:
+                span = size[1 - axis]
+                bays = max(1, round(span * b.floors / size[2]))
+                u = local[:, 1 - axis] * bays / span % 1
+                v = local[:, 2] * b.floors / size[2] % 1
+                window = (abs(u - 0.5) < 0.28) & (v > 0.25) & (v < 0.83)
+                face[window] = np.array([52, 82, 99]) * shade
+                face[v < 0.1] = np.array([224, 203, 170]) * shade
+        colors.append(face)
     return np.concatenate(points).astype(np.float32), np.concatenate(colors).astype(np.uint8)
 
 
@@ -158,6 +178,12 @@ def edit_scene(meta, cloud, edit):
             del objects[name]
             keep[inside] = False
         changes[name] = int(inside.sum())
+    if edit.plate_box:
+        lo, hi = edit.plate_box
+        region = ((xyz >= lo) & (xyz <= hi)).all(axis=1) & (owner == 0)
+        keep[region] = False
+    else:
+        region = None
     result = {k: cloud[k][keep] for k in ("rgb", "confidence")}
     result["xyz"] = xyz[keep]
     result["source_id"] = np.flatnonzero(keep).astype(np.int32)
@@ -180,4 +206,6 @@ def edit_scene(meta, cloud, edit):
     if edit.sun:
         color *= sunlight(result["xyz"], edit.sun)[:, None]
     result["rgb"] = np.clip(color, 0, 255).astype(np.uint8)
+    if region is not None:
+        result["plate_region"] = region
     return objects, result, changes

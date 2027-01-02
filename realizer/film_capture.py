@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .film_capture_background import Background
+from .film_capture_background import Background, sparse_pixels
 from .film_capture_camera import (
     FPS,
     FRAMES,
@@ -216,7 +216,11 @@ def render(
     original_camera = camera
     source_xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
     if edit:
+        if edit.plate_box and not background:
+            raise ValueError("plate_box requires a matching background reference")
         objects, cloud, changes = edit_scene(meta, cloud, edit)
+        if edit.plate_box:
+            source_xyz = source_xyz[~cloud["plate_region"]]
         camera = camera_path(camera, edit.camera, objects)
     xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
     out.mkdir(parents=True, exist_ok=False)
@@ -238,6 +242,12 @@ def render(
         for i, rt in enumerate(camera["world_to_camera"]):
             projection = (survey.K @ rt).astype(np.float32)
             depth, index = rasterize(xyz, projection)
+            rejected = 0
+            if edit and edit.min_density:
+                drop = sparse_pixels(index, edit.min_density, cloud["object_id"])
+                rejected = int(drop.sum())
+                index[drop] = -1
+                depth[drop] = 0
             rgb, quality = paint(index, cloud)
             coverage.append(float((index >= 0).mean()))
             mask = plate.fill(i, rt, rgb, index) if plate else None
@@ -247,6 +257,7 @@ def render(
                 stats.append(
                     {
                         "unchanged": int(counts[0]),
+                        "rejected_sparse": rejected,
                         "objects": {
                             name: int(n) for name, n in zip(changes, counts[1:], strict=True)
                         },
@@ -294,6 +305,8 @@ def render(
         row["visibility"] = stats
         row["object_ids"] = {i: name for i, name in enumerate(changes, 1)}
         row["changed_points"] = changes
+        if edit.plate_box:
+            row["plate_points"] = int(cloud["plate_region"].sum())
     geometry = {
         "K": camera["K"],
         "world_to_camera": camera["world_to_camera"],

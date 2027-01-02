@@ -133,3 +133,40 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         assert (sample["point_id"][mask] == -1).all()
         assert (src["source_id"][sample["point_id"][sample["point_id"] >= 0]] == -1).any()
     assert "o tower" in (out / "buildings.obj").read_text()
+
+
+def test_density_filter_keeps_user_edits_and_dense_regions():
+    from realizer.film_capture_background import sparse_pixels
+
+    index = np.full((40, 40), -1, np.int32)
+    index[3, 3] = 0
+    index[5, 5] = 1
+    index[15:35, 15:35] = 2
+    drop = sparse_pixels(index, 0.25, np.array([0, 1, 0]))
+    assert drop[3, 3] and not drop[5, 5] and not drop[20, 20]
+    assert not drop[index < 0].any()
+    assert not sparse_pixels(index, 0).any()
+
+
+def test_plate_volume_drops_only_unedited_measurements():
+    obj = {"corner": [0, 0, 0], "size": [1, 1, 1], "yaw_rad": 0}
+    cloud = {
+        "xyz": np.array([[0.5, 0.5, 0.5], [2.0, 1.0, 1.0], [8.0, 8.0, 8.0]]),
+        "rgb": np.zeros((3, 3), np.uint8),
+        "confidence": np.ones(3),
+    }
+    edit = Edit(move={"house": [1, 0, 0]}, plate_box=([0, 0, 0], [3, 3, 3]))
+    _, c, _ = edit_scene({"objects": {"house": obj}}, cloud, edit)
+    assert c["source_id"].tolist() == [0, 2]
+    assert c["plate_region"].tolist() == [False, True, False]
+    with pytest.raises(ValueError, match="plate_box"):
+        Edit(plate_box=([1, 0, 0], [1, 1, 1]))
+
+
+def test_facade_alters_colors_only_and_keeps_stable_sample_ids():
+    box = Building(corner=[0, 0, 0], size=[5, 6, 8], color=[210, 95, 55], spacing=0.15)
+    points, flat = shell(box)
+    same, detailed = shell(box.model_copy(update={"floors": 3}))
+    assert np.array_equal(points, same)
+    assert not np.array_equal(flat, detailed)
+    assert np.any(detailed[:, 2] > detailed[:, 0])
