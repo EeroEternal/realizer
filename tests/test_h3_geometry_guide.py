@@ -264,7 +264,7 @@ def test_late_guidance_is_local_and_request_scoped(tmp_path):
     anchors[1, 2] = 1
     save_file(
         {"guide": z, "weights": z[:, :1].contiguous(), "late_anchors": anchors},
-        path,
+        str(path),
         metadata={
             "format_version": "realizer-geometry-1",
             "frames": "124",
@@ -282,3 +282,310 @@ def test_late_guidance_is_local_and_request_scoped(tmp_path):
         LatentGuide(z, z[:, :1], late_strength=1)
     with pytest.raises(ValueError, match="late anchor map"):
         LatentGuide(z, z[:, :1], late_anchors=anchors * 2)
+
+
+def test_region_scales_mix_by_area_without_changing_base():
+    guide = torch.zeros(4, 96)
+    weights = torch.tensor([[1.0], [0.8], [0.4], [0.0]])
+    regions = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.25, 0.5], [0.0, 0.0]])
+    base = LatentGuide(guide, weights, regions=regions)
+
+    def configure(**request):
+        return configure_guide(
+            ((124, 32, 32), base), request, frames=120, height=32, width=32
+        )
+
+    mixed = configure(actor_scale=0.5, prop_scale=1.0, background_scale=0.0)
+    torch.testing.assert_close(
+        mixed.weights, torch.tensor([[0.5], [0.8], [0.25], [0.0]])
+    )
+    torch.testing.assert_close(configure().weights, weights)
+    for scale in [-0.1, 1.1, float("nan"), True]:
+        with pytest.raises(ValueError):
+            configure(background_scale=scale)
+    with pytest.raises(ValueError, match="require"):
+        LatentGuide(guide, weights, actor_scale=0)
+    for bad in (
+        regions[:2],
+        regions.long(),
+        regions * 2,
+        -regions,
+        regions + float("nan"),
+        regions + 0.01,
+    ):
+        with pytest.raises(ValueError, match="coverage"):
+            LatentGuide(guide, weights, regions=bad)
+
+
+def test_bob_region_attachment(tmp_path):
+    import json
+
+    import numpy as np
+
+    from realizer.film_bob_regions import attach
+
+    folder = tmp_path / "layers"
+    folder.mkdir()
+    meta = {
+        "objects": {"1": "cast_0_lin_boot", "2": "prop_0", "3": "floor", "4": "prop_1"},
+        "props": ["case", "cart"],
+        "frames": 124,
+        "height": 32,
+        "width": 64,
+    }
+    (tmp_path / "geometry.json").write_text(json.dumps(meta))
+    ids = np.full((32, 64), 3, dtype=np.uint16)
+    ids[:16, :32] = 1
+    ids[16:, :32] = 2
+    ids[:, 32:] = 4
+    for frame in np.rint(np.linspace(1, 124, 37)).astype(int):
+        np.savez(
+            folder / f"frame{frame:03}.npz",
+            object_id=ids if frame < 124 else ids[:, ::-1],
+        )
+    source = tmp_path / "raw.safetensors"
+    output = tmp_path / "zoned.safetensors"
+    save_file(
+        {"guide": torch.zeros(74, 96), "weights": torch.ones(74, 1)},
+        str(source),
+        metadata={
+            "format_version": "realizer-geometry-1",
+            "height": "32",
+            "width": "64",
+            "frames": "124",
+        },
+    )
+    with pytest.raises(ValueError, match="unknown"):
+        attach(tmp_path, source, output, ["absent"])
+    attach(tmp_path, source, output, ["case"])
+    artifact = load_guide(output)
+    mixed = configure_guide(
+        artifact,
+        {"actor_scale": 0, "background_scale": 0},
+        frames=120,
+        height=32,
+        width=64,
+    )
+    assert mixed.weights[:2].tolist() == [[0.5], [0]]
+    assert mixed.weights[-2:].tolist() == [[0], [0.5]]
+    with pytest.raises(FileExistsError):
+        attach(tmp_path, source, output, [])
+    with pytest.raises(ValueError, match="distinct"):
+        attach(tmp_path, source, tmp_path / "bad.safetensors", ["case", "case"])
+    split = tmp_path / "split.safetensors"
+    attach(tmp_path, output, split, ["cart", "case"])
+    named = load_guide(split)
+    assert named[1].prop_names == ("cart", "case")
+    assert named[1].prop_regions[:2].tolist() == [[0, 0.5], [1, 0]]
+    cart_only = configure_guide(
+        named,
+        {
+            "actor_scale": 0,
+            "background_scale": 0,
+            "prop_scale": 0,
+            "prop_scales": {"cart": 1},
+        },
+        frames=120,
+        height=32,
+        width=64,
+    )
+    assert cart_only.weights[:2].tolist() == [[0], [1]]
+    assert cart_only.weights[-2:].tolist() == [[1], [0]]
+    actor_only = tmp_path / "actors.safetensors"
+    attach(tmp_path, split, actor_only, [])
+    assert load_guide(actor_only)[1].prop_regions is None
+
+
+def test_donor_offsets_move_in_space_without_temporal_leaks(tmp_path):
+    rows = 37 * 2
+    values = torch.arange(rows * 96, dtype=torch.float32).reshape(rows, 96)
+    offsets = torch.zeros(37, 2, 4, 2)
+    # Sample across a 2x2 patch boundary, then half a row down.
+    offsets[1, 0, 1, 0] = 1
+    offsets[2, 0, 0, 1] = 0.5
+    path = tmp_path / "donor.safetensors"
+    save_file(
+        {"guide": values, "weights": torch.ones(rows, 1), "motion_offsets": offsets},
+        str(path),
+        metadata={
+            "format_version": "realizer-geometry-1",
+            "frames": "124",
+            "height": "32",
+            "width": "64",
+        },
+    )
+    artifact = load_guide(path)
+
+    def configured(scale):
+        return configure_guide(
+            artifact, {"motion_scale": scale}, frames=120, height=32, width=64
+        ).guide
+
+    expected = values.clone()
+    expected[2, 1::4] = values[3, 0::4]
+    expected[4, 0::4] = (values[4, 0::4] + values[4, 2::4]) / 2
+    torch.testing.assert_close(configured(1), expected)
+    torch.testing.assert_close(configured(0.5), values.lerp(expected, 0.5))
+    assert torch.equal(configured(0), values)
+    assert torch.equal(artifact[1].guide, values)
+    for bad in (-0.1, 1.1, True, float("nan")):
+        with pytest.raises(ValueError):
+            configured(bad)
+
+
+def test_donor_offsets_reject_mismatches_and_invalid_endpoints():
+    fields = torch.zeros(3, 2, 2, 2)
+    guide, weights = torch.zeros(3, 96), torch.ones(3, 1)
+    for bad in (fields[:2], fields.long(), fields + float("nan"), fields + 1):
+        with pytest.raises(ValueError, match="offsets"):
+            LatentGuide(guide, weights, patch_grid=(1, 1), motion_offsets=bad)
+    with pytest.raises(ValueError, match="needs offsets"):
+        LatentGuide(guide, weights, motion_scale=1)
+    with pytest.raises(ValueError, match="excludes"):
+        LatentGuide(
+            guide,
+            weights,
+            patch_grid=(1, 1),
+            motion_offsets=fields,
+            motion_scale=0.5,
+            transport_mix=0.5,
+            transport=torch.arange(4).repeat(3, 1),
+        )
+
+
+def test_courier_field_preserves_near_occluders():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from examples.guide_bob_courier import field
+
+    mask = np.zeros((96, 128), dtype=bool)
+    mask[16:48, 16:48] = True
+    depth = np.full(mask.shape, 5.0)
+    depth[24, 56] = 3
+    result = field(mask, depth, np.array([16.0, -8.0]))
+    assert result.shape == (6, 8, 2)
+    np.testing.assert_allclose(result[1, 1], [1, -0.5])
+    np.testing.assert_allclose(result[1, 3], 0)
+    np.testing.assert_allclose(result[-1, -1], 0)
+    with pytest.raises(ValueError, match="too far"):
+        field(mask, depth, np.array([100.0, 0.0]))
+
+
+def test_background_protection_keeps_sweep_and_excludes_far_rail():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from examples.guide_bob_courier import field
+
+    mask = np.zeros((192, 192), dtype=bool)
+    mask[64:96, 64:96] = True
+    depth = np.where(mask, 5.0, 9.0)
+    shift = np.array([0.0, 48.0])
+    original = field(mask, depth, shift)
+    guarded = field(mask, depth, shift, protect_background=True)
+    assert original[2, 4, 1] > 0 and guarded[2, 4, 1] < 1e-4
+    assert guarded[4, 4, 1] == 3
+    assert guarded[7, 5, 1] > 0.9 * original[7, 5, 1]
+    depth[120, 88] = 3
+    assert field(mask, depth, shift, protect_background=True)[7, 5, 1] == 0
+
+
+def test_named_props_share_cells_without_changing_other_requests():
+    guide = torch.zeros(3, 96)
+    weights = torch.ones(3, 1)
+    regions = torch.tensor([[0.25, 0.75], [0.0, 0.5], [0.0, 0.0]])
+    parts = torch.tensor([[0.5, 0.25], [0.0, 0.5], [0.0, 0.0]])
+    base = LatentGuide(
+        guide, weights, regions=regions, prop_names=["cart", "case"], prop_regions=parts
+    )
+
+    def configure(settings, source=base):
+        return configure_guide(
+            ((124, 32, 32), source), settings, frames=120, height=32, width=32
+        )
+
+    changed = configure(
+        {
+            "actor_scale": 0,
+            "background_scale": 0.25,
+            "prop_scale": 0.5,
+            "prop_scales": {"cart": 1},
+        }
+    )
+    assert changed.weights.flatten().tolist() == [0.625, 0.375, 0.25]
+    assert torch.equal(configure({}).weights, torch.ones_like(weights))
+    assert torch.equal(configure({"prop_scales": {"cart": 1}}).weights, weights)
+    legacy = LatentGuide(guide, weights, regions=regions)
+    assert torch.equal(configure({}, legacy).weights, weights)
+    with pytest.raises(ValueError, match="prop_scales"):
+        configure({"prop_scales": {"cart": 0}}, legacy)
+    for bad in (
+        [],
+        {"unknown": 1},
+        {"case": True},
+        {"case": -1},
+        {"cart": float("nan")},
+        {"cart": 1.1},
+    ):
+        with pytest.raises(ValueError, match="prop_scales"):
+            configure({"prop_scales": bad})
+    for names, data in (
+        (["case", "case"], parts),
+        (["cart"], parts),
+        (["cart", "case"], parts * 0.5),
+    ):
+        with pytest.raises(ValueError, match="named prop coverage"):
+            LatentGuide(
+                guide, weights, regions=regions, prop_names=names, prop_regions=data
+            )
+
+
+def test_crossing_mix_uses_visible_distance_and_falls_back_when_hidden():
+    from engine.h3_geometry_guide import crossing_mix
+
+    # Five time slices. The second prop is 2, 4.5, 6, missing, then 3 cells away.
+    parts = torch.zeros(5, 8, 2)
+    parts[:, 0, 0] = 1
+    parts[0, 2, 1] = 1
+    parts[1, 4:6, 1] = 0.5
+    parts[2, 6, 1] = 1
+    parts[4, 3, 1] = 1
+    schedule = crossing_mix(parts.view(-1, 2), (1, 8), 0.8, 0.2)
+    expected = torch.tensor([0.2, 0.5, 0.8, 0.8, 0.2])
+    torch.testing.assert_close(schedule.view(5, 8), expected[:, None].expand(5, 8))
+    swapped = crossing_mix(parts.flip(-1).view(-1, 2), (1, 8), 0.8, 0.2)
+    torch.testing.assert_close(swapped, schedule)
+
+
+def test_crossing_mix_matches_static_endpoints_and_preserves_base():
+    parts = torch.zeros(2, 8, 2)
+    parts[:, 0, 0] = 1
+    parts[0, 1, 1] = 1
+    parts[1, 7, 1] = 1
+    parts = parts.flatten(0, 1)
+    regions = torch.stack((torch.zeros(16), parts.sum(-1)), dim=1)
+    guide = torch.arange(16 * 96).float().reshape(16, 96) / 100
+    weights = torch.ones(16, 1)
+    base = LatentGuide(
+        guide, weights, regions=regions, prop_names=("case", "cart"), prop_regions=parts
+    )
+
+    def apply(options, src=base):
+        configured = configure_guide(
+            ((124, 32, 256), src), options, frames=120, height=32, width=256
+        )
+        return configured.apply(guide * 0.1, torch.zeros_like(guide), 0.5)
+
+    raw = apply({})
+    coarse = apply({"structure_mix": 1})
+    assert not torch.allclose(raw, coarse)
+    for far, near, expected in [(1, 0, (raw, coarse)), (0, 1, (coarse, raw))]:
+        dynamic = apply({"structure_mix": far, "crossing_structure_mix": near})
+        torch.testing.assert_close(dynamic[:8], expected[0][:8])
+        torch.testing.assert_close(dynamic[8:], expected[1][8:])
+    assert base.mix_rows is None
+    assert torch.equal(raw, apply({}))
+    with pytest.raises(ValueError, match="two named props"):
+        apply({"crossing_structure_mix": 0.1}, LatentGuide(guide, weights))
+    for bad in [-0.1, 1.1, True, float("nan"), None]:
+        with pytest.raises(ValueError):
+            apply({"crossing_structure_mix": bad})

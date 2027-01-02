@@ -47,7 +47,13 @@ class VisualReference(Spec):
     minimum: float | None = Field(default=None, ge=0, le=100)
 
 
+RigKind = Literal["marker", "biped"]
+Gait = Literal["walk", "run"]
+Bounce = Annotated[float, Field(ge=0, le=0.6)]
+
+
 class Actor(Spec):
+    previs_rig: RigKind | None = None
     identity_model: Asset | None = None
     costume_reference: VisualReference | None = None
     appearance: str = Field(min_length=1)
@@ -100,17 +106,30 @@ class Wardrobe(Spec):
 
 
 class Blocking(Spec):
+    gait: Gait = "walk"
+    carry: str | None = Field(default=None, min_length=1)
+    carry_pose: Literal["thigh", "hip"] | None = None
     wardrobe: Wardrobe | None = None
-    start: Point = (0, 0, 0)
+    start: Point | None = None
     end: Point | None = None
     line: str | None = None
     delay_s: float = Field(default=0, ge=0)
     gain_db: Gain = 0
 
+    @model_validator(mode="after")
+    def check_carry_pose(self):
+        if self.carry_pose and not self.carry:
+            raise ValueError("carry_pose requires a carried prop in carry")
+        return self
+
+
+CameraPath = Literal["manual", "locked", "push", "pull", "track", "orbit", "crane"]
+
 
 class Camera(Spec):
-    path: Literal["manual", "locked", "push", "pull", "track", "orbit", "crane"] = "manual"
+    path: CameraPath = "manual"
     travel_m: float = Field(default=1.2, ge=-50, le=50)
+    roll_deg: float = Field(default=0, ge=-180, le=180, description="Bob roll at the last frame, starting level")
     arc_deg: float = Field(default=35, ge=-175, le=175)
     lens_mm: float = Field(default=50, ge=8, le=300)
     start: Point = (0, -6, 1.6)
@@ -179,7 +198,45 @@ AxisSide = Literal["left", "right", "center"]
 GazeDirection = Literal["left", "right", "camera", "down", "up"]
 
 
+Extent = Annotated[float, Field(gt=0, le=1000)]
+Channel = Annotated[float, Field(ge=0, le=1)]
+
+
+class PrevisProp(Spec):
+    handle: bool = False
+    center: Point
+    size: tuple[Extent, Extent, Extent]
+    color: tuple[Channel, Channel, Channel] = (0.6, 0.5, 0.4)
+
+
+class PrevisSet(Spec):
+    layout: Literal["auto", "studio", "pier", "street", "room"] = "auto"
+    props: dict[Text, PrevisProp] = Field(default_factory=dict, max_length=64)
+
+
+class SceneState(Spec):
+    layout: Literal["studio", "pier", "street", "room"]
+    props: dict[Text, PrevisProp] = Field(default_factory=dict, max_length=64)
+    positions: dict[Text, Point] = Field(default_factory=dict)
+    actors: dict[Text, Point] = Field(default_factory=dict)
+
+
+class PrevisWorld(Spec):
+    version: Literal[1]
+    scenes: dict[Text, SceneState] = Field(default_factory=dict)
+    rigs: dict[Text, RigKind] = Field(default_factory=dict)
+    actor_slots: dict[Text, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_slots(self):
+        slots = list(self.actor_slots.values())
+        if len(set(slots)) != len(slots):
+            raise ValueError("duplicate actor slot")
+        return self
+
+
 class Scene(Spec):
+    previs_set: PrevisSet = Field(default_factory=PrevisSet)
     title: Text
     setting: Text
     room_tone: RoomTone = "off"
@@ -259,6 +316,8 @@ class Sound(Spec):
 
 
 class Shot(Spec):
+    prop_drops: dict[Text, Bounce] = Field(default_factory=dict, max_length=64)
+    prop_moves: dict[Text, Point] = Field(default_factory=dict, max_length=64)
     acoustics: SceneAudio = Field(default_factory=SceneAudio)
     native_dialogue: list[NativeLine] = Field(default_factory=list, max_length=8)
     dialogue: list[Speech] = Field(default_factory=list, max_length=8)
@@ -301,6 +360,7 @@ class Shot(Spec):
 
 
 class Project(Spec):
+    previs_initial: PrevisWorld | None = None
     sound: Sound = Field(default_factory=Sound)
     scene_references: dict[Text, VisualReference] = Field(default_factory=dict)
     scenes: dict[Text, Scene] = Field(default_factory=dict)
@@ -470,9 +530,19 @@ class Project(Spec):
             if shot.gaze:
                 spatial.append(f"eyeline directed {shot.gaze}")
             parts.append("Spatial blocking: " + "; ".join(spatial) + ".")
-        for name in shot.cast:
+        for name, role in shot.cast.items():
             actor = self.actors[name]
             parts.append(f"{name}: {actor.appearance}. {actor.costume}")
+            if role.carry_pose:
+                pose = (
+                    "arm down, the load hanging beside the thigh during the carry."
+                    if role.carry_pose == "thigh"
+                    else "elbow slightly bent, the handle at belt level and the load "
+                    "close to the hip during the carry."
+                )
+                parts.append(
+                    f"{name} holds the {role.carry} by its top handle in the right hand, {pose}"
+                )
         for line in shot.native_dialogue:
             parts.append(
                 f'At {line.start:g}s, {line.actor} speaks {line.language} ({line.emotion}, {line.speed:g}x). '

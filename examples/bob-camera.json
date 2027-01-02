@@ -1,0 +1,26 @@
+{
+  "title": "Seven views of the pier",
+  "actors": {"Lin": {"appearance": "Adult ferry pilot in an orange raincoat"}},
+  "scenes": {
+    "dock": {
+      "title": "Last ferry",
+      "setting": "An empty harbor pier at dawn",
+      "previs_set": {
+        "layout": "pier",
+        "props": {
+          "crate": {"center": [-1.25, 0.2, 0.36], "size": [0.9, 0.8, 0.72], "color": [0.82, 0.58, 0.21]},
+          "case": {"center": [1.5, 0.5, 0.26], "size": [0.6, 0.42, 0.52], "color": [0.15, 0.35, 0.39]}
+        }
+      }
+    }
+  },
+  "shots": [
+    {"scene": "dock", "prompt": "Manual dolly", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "manual", "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Still frame", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "locked", "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Move closer", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "push", "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Move away", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "pull", "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Track right", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "track", "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Circle Lin", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "orbit", "arc_deg": 55, "roll_deg": 3, "lens_mm": 35}},
+    {"scene": "dock", "prompt": "Rise above the pier", "cast": {"Lin": {}}, "duration": 4, "camera": {"path": "crane", "lens_mm": 35}}
+  ]
+}

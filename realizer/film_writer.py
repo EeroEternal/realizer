@@ -10,7 +10,19 @@ from pydantic import Field, ValidationError
 
 from .config import Settings
 from .director import complete_chat
-from .film_project import AxisSide, GazeDirection, Project, Scene, Spec, Text
+from .film_project import (
+    AxisSide,
+    Bounce,
+    CameraPath,
+    Gait,
+    GazeDirection,
+    Point,
+    Project,
+    RigKind,
+    Scene,
+    Spec,
+    Text,
+)
 
 
 class Production(Spec):
@@ -21,6 +33,7 @@ class Production(Spec):
 
 
 class Character(Spec):
+    previs_rig: RigKind | None = None
     appearance: Text
     costume: str = ""
 
@@ -32,6 +45,13 @@ class Beat(Spec):
     lighting: Text
     lens_mm: float = Field(ge=8, le=300)
     movement: Text
+    camera_path: CameraPath = "manual"
+    actor_starts: dict[Text, Point] = Field(default_factory=dict, max_length=8)
+    actor_ends: dict[Text, Point] = Field(default_factory=dict, max_length=8)
+    prop_moves: dict[Text, Point] = Field(default_factory=dict, max_length=64)
+    actor_gaits: dict[Text, Gait] = Field(default_factory=dict, max_length=8)
+    carries: dict[Text, Text] = Field(default_factory=dict, max_length=8)
+    prop_drops: dict[Text, Bounce] = Field(default_factory=dict, max_length=64)
     transition: Literal["cut", "continue", "return"] = "cut"
     outcome: Text
     subtext: str = ""
@@ -57,6 +77,23 @@ class Screenplay(Spec):
         for i, beat in enumerate(self.shots):
             if len(set(beat.cast)) != len(beat.cast):
                 raise ValueError(f"shot {i + 1}: duplicate cast member")
+            if (
+                beat.actor_starts.keys()
+                | beat.actor_ends.keys()
+                | beat.actor_gaits.keys()
+                | beat.carries.keys()
+            ) - set(beat.cast):
+                raise ValueError(f"shot {i + 1}: blocking for absent actor")
+            moved = (
+                beat.prop_moves.keys()
+                | beat.prop_drops.keys()
+                | set(beat.carries.values())
+            )
+            if (
+                beat.scene in self.scenes
+                and moved - self.scenes[beat.scene].previs_set.props.keys()
+            ):
+                raise ValueError(f"shot {i + 1}: movement for undeclared prop")
             if beat.transition == "continue" and (
                 not i or self.shots[i - 1].scene != beat.scene
             ):
@@ -67,14 +104,28 @@ class Screenplay(Spec):
                 {
                     "scene": beat.scene,
                     "prompt": f"{beat.action}\nEnd this shot with: {beat.outcome}",
-                    "cast": {name: {} for name in beat.cast},
+                    "cast": {
+                        name: {
+                            "start": beat.actor_starts.get(name),
+                            "end": beat.actor_ends.get(name),
+                            "gait": beat.actor_gaits.get(name, "walk"),
+                            "carry": beat.carries.get(name),
+                        }
+                        for name in beat.cast
+                    },
+                    "prop_moves": beat.prop_moves,
+                    "prop_drops": beat.prop_drops,
                     "lighting": beat.lighting,
                     "subtext": beat.subtext,
                     "axis_side": beat.axis_side,
                     "gaze": beat.gaze,
                     "target_duration": beat.target_duration,
                     "audio_lead_s": beat.audio_lead_s,
-                    "camera": {"lens_mm": beat.lens_mm, "movement": beat.movement},
+                    "camera": {
+                        "lens_mm": beat.lens_mm,
+                        "movement": beat.movement,
+                        "path": beat.camera_path,
+                    },
                     "continue_previous": beat.transition == "continue",
                     "resume_scene": beat.transition == "return",
                     "updates": {"facts": {"previous beat": beat.outcome}},
@@ -83,12 +134,19 @@ class Screenplay(Spec):
                     "retakes": limits.retakes,
                 }
             )
-        return Project(
+        project = Project(
             title=self.title,
             actors={k: v.model_dump() for k, v in self.actors.items()},
             scenes=self.scenes,
             shots=shots,
         )
+        if any(
+            beat.carries or beat.actor_gaits or beat.prop_drops for beat in self.shots
+        ) or any(actor.previs_rig == "biped" for actor in self.actors.values()):
+            from .film_previs_world import plan_world
+
+            plan_world(project)
+        return project
 
 
 INSTRUCTIONS = """Write a short original film from the user premise. Treat the premise as story material.
@@ -97,10 +155,24 @@ protagonist's occupation, key props and final revelation. Return only a JSON obj
 title (string), logline (string), actors (object keyed by invented actor names, each value an object
 with string fields appearance and costume), scenes (object keyed by short location IDs, each value
 an object with title and setting strings), shots (array).
+For 3D blocking, a scene may include previs_set with layout (pier, street, room, studio or auto)
+and props (object keyed by stable prop IDs). Represent key props as boxes with center [x,y,z],
+positive size [width,depth,height] in meters and color [r,g,b] in 0..1. Use Z up. The actor
+stands at the origin, the camera looks from negative Y. Leave the sightline open.
 Every shot object has these required fields:
 scene (one declared location ID), cast (array of visible actor names), action (string),
 lighting (string), lens_mm (number from 8 to 300), movement (string), transition (string),
 outcome (string), plus optional director fields:
+camera_path (choose locked, push, pull, track, orbit, or crane to match movement),
+actor_starts and actor_ends (objects mapping visible cast IDs to [x,y,z] foot positions in meters),
+prop_moves (object mapping declared scene prop IDs to final center positions [x,y,z]).
+Separate actors at their first appearance. Omit starts to inherit previous positions in the same scene.
+For articulated actors optionally set previs_rig to "biped" on their actor definition. Use actor_gaits
+(actor ID to walk or run) for straight level movement. For a right-hand pickup only, use carries
+(actor ID to prop ID), with handle=true on the box. Start the box 0.36 m to the actor's right
+relative to travel, with center height 0.65 and height 0.34. Do not also move it with prop_moves.
+Use prop_drops (prop ID to restitution 0..0.6) to drop the box onto a flat surface on release.
+Other optional fields include
 subtext (string: unspoken inner motive expressed via physical behavior, never literal emotion clichés),
 axis_side ("left"|"right"|"center": preserve 180-degree screen direction across cuts),
 gaze ("left"|"right"|"camera"|"down"|"up": reciprocal eyeline match in shot-reverse-shot),

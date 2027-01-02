@@ -212,6 +212,11 @@ def replay_packed_prompt(
         if refs:
             edit_kwargs = {**(original_kwargs or {}), "video_references": refs}
 
+    import inspect
+
+    _valid_params = set(inspect.signature(transformer.forward).parameters)
+    layout_kwargs = {k: v for k, v in layout.items() if k in _valid_params}
+
     def factory(embeds, attention_kwargs):
         def predict(i, _vt, _at, current_video, current_audio):
             times, rows = plan[i]
@@ -223,7 +228,7 @@ def replay_packed_prompt(
                 timestep_indices=rows,
                 attention_kwargs=attention_kwargs,
                 return_dict=False,
-                **layout,
+                **layout_kwargs,
             )
             return dv[0, nv:], da[0, na:]
 

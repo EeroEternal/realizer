@@ -14,9 +14,10 @@ else:
 
 
 class SequenceGuides:
-    def __init__(self, path, *, bridges=False):
+    def __init__(self, path, *, bridges=False, allow_styled_anchors=False):
         path = Path(path)
         info = json.loads(path.read_text())
+        self.allow_styled_anchors = bool(allow_styled_anchors)
         self.segments = []
         self.tails = OrderedDict()
         previous = None
@@ -97,7 +98,7 @@ class SequenceGuides:
         artifact, start, end = self.segments[n - 1]
         _, h, w = self.size
         for im, ref in ((image, start), (last_image, end)):
-            if im is None or im.size != (w, h) or im.tobytes() != ref:
+            if im is None or im.size != (w, h) or (not self.allow_styled_anchors and im.tobytes() != ref):
                 raise ValueError("expected matching sequence anchors")
         geometry = configure_guide(artifact, params, **size)
         geometry.capture_tail = capture

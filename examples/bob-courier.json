@@ -1,0 +1,33 @@
+{
+  "title": "Pier delivery",
+  "actors": {"Lin": {"appearance": "Courier in an orange jacket", "previs_rig": "biped"}},
+  "scenes": {
+    "quay": {
+      "title": "Ferry stop",
+      "setting": "The harbor pier",
+      "previs_set": {
+        "layout": "pier",
+        "props": {
+          "counter": {"center": [-1.55,-0.36,0.24], "size": [0.66,0.36,0.48], "color": [0.16,0.32,0.42]},
+          "case": {"center": [-1.55,-0.36,0.65], "size": [0.46,0.18,0.34], "color": [0.99,0.69,0.045], "handle": true},
+          "bench": {"center": [1.55,-0.36,0.17], "size": [0.76,0.42,0.34], "color": [0.16,0.32,0.42]}
+        }
+      }
+    }
+  },
+  "shots": [
+    {
+      "scene": "quay", "duration": 6,
+      "prompt": "Lin lifts the yellow case and walks across the pier, releasing the case above the bench.",
+      "camera": {"path":"locked","lens_mm":43,"start":[0,-5.8,1.4],"target":[0,0,0.95]},
+      "cast": {"Lin": {"start":[-1.55,0,0], "end":[1.55,0,0], "carry":"case"}},
+      "prop_drops": {"case": 0.32}
+    },
+    {
+      "scene": "quay", "duration": 4,
+      "prompt": "The yellow case stays on the bench. Lin runs back along the pier.",
+      "camera": {"path":"locked","lens_mm":43,"start":[0,-5.8,1.4],"target":[0,0,0.95]},
+      "cast": {"Lin": {"end":[-2.1,0,0], "gait":"run"}}
+    }
+  ]
+}

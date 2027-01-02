@@ -1,0 +1,17 @@
+{
+  "title": "Collection",
+  "actors": {
+    "Bo": {"appearance": "Harbor dispatcher in blue"},
+    "Lin": {"appearance": "Ferry pilot in orange"}
+  },
+  "scenes": {"pier": {"title": "Pier 3", "setting": "Harbor pier"}},
+  "shots": [
+    {
+      "scene": "pier", "duration": 4,
+      "prompt": "Bo brings the parcel to the center of the pier.",
+      "camera": {"path": "locked", "lens_mm": 35},
+      "cast": {"Lin": {}, "Bo": {"end": [0, 0.2, 0]}},
+      "prop_moves": {"parcel": [0, -0.45, 0.32]}
+    }
+  ]
+}
