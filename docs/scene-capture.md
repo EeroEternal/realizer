@@ -234,3 +234,35 @@ PYTHONPATH=. python examples/eval_capture_edit.py "$out" control.mp4 s75.mp4 \
 |共享首帧参考|0.75|4.72|5.00|0.318|
 
 本镜头保留原写实尾帧和 0.75 局部强度作为位置控制候选。其橙色检测框中心偏差中位数从 10.31 变成 10.51 px，和模板跟踪趋势不同。共享参考未稳定窗格行数，也未提高相关系数。上述强度在同一种子上选择并评估，尚无跨场景结论，默认不加权。
+
+### 在三维点上绑定首帧纹理
+
+`--texture` 与 `--anchor-object` 配合使用，当前只支持 `add` 的建筑。首次烘焙时传入与当前第一帧对齐的 640×384 图像。换机位时传入已烘焙的 texture.npz，即使新相机从不同位置开始也可以复用。以下示例第二条镜头将起始相机沿世界 X 轴偏移 −15 个场景单位，再环绕塔楼 −30°。
+
+```bash
+export OPENBLAS_NUM_THREADS=1
+realizer-capture guide data/stanley data/texture-final --start 360 \
+  --edit examples/capture/edited-plate.json --background data/ref \
+  --anchor-object Pier_tower --texture data/real-edited/frame001.png
+realizer-capture guide data/stanley data/texture-reuse --start 360 \
+  --edit examples/capture/texture-orbit.json --background data/ref \
+  --anchor-object Pier_tower --texture data/texture-final/texture.npz
+```
+
+首帧投影只接纳面向相机、投影像素由同一建筑同一面占据的表面点。多个点可以共享一个源像素。之后相机移动时，各点携带固定 RGB，未见区域沿用程序材质。输出包含物体内采样偏移 offsets、当前点 ID、原图像素坐标、RGB、原图 SHA-256 和建筑采样坐标摘要。复用时通过 offsets 重新查找点，允许其他物体改变全局编号。采样坐标或顺序改变时拒绝复用。manifest 的 object_anchor.texture.visible_pixels 按帧记录使用参考色的可见像素数。
+
+纹理由参考图直接取色，包含当时的光照，覆盖该点原有的增益与阴影。对齐偏差可能把背景烘焙进边缘，远处窗格存在走样。此功能作用于点云引导，OBJ 仍只导出建筑体块。脚本不会为新机位生成写实的首尾图。
+
+赤柱实验中，79,000 个塔楼采样点有 38,708 个绑定了颜色。原航线拉远时，末帧覆盖可见塔楼像素的 97.65%。从相同位置开始环绕 −30° 时，末帧覆盖 77.87%。两条镜头各 37 个采样时刻的深度、点 ID、置信度和背景掩码全部与对应的程序材质对照一致。首帧角点分数使用 RGB，因此更换材质可能改变轨迹和引导权重。
+
+偏移起点后直接复用 texture.npz，所有绑定数组与源文件一致，新轨迹首末帧纹理覆盖率为 98.75% 和 74.84%。本次环绕仅测试几何预演，视野边缘有缺测和背景填充伪影。
+
+原航线使用相同的写实首尾图、种子 3103 和局部强度 0.75 做三版 FastH3 实测。固定权重组用原版 weights 和新编码的 guide；重新计算组使用新 guide 自带权重，8880 个值中有 1144 个变化。使用原始轨迹评测，三版共 25/35 个有效时刻。控制组与上一轮 0.75 档视频哈希一致。
+
+|引导|共同点误差 px|模板偏差中位数 px|相关系数中位数|
+|---|---:|---:|---:|
+|程序窗格|4.41|3.92|0.407|
+|绑定纹理，固定权重|4.83|4.47|0.417|
+|绑定纹理，重新计算权重|4.68|4.47|0.420|
+
+单种子下相关系数略有提高，几何误差增大。首帧绑定只约束引导片，不能保证生成视频保持相同的窗格数。默认仍使用程序窗格。

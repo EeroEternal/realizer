@@ -21,6 +21,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
+from .film_capture_texture import bind_texture
 from .media import ffmpeg_path
 
 
@@ -209,6 +210,7 @@ def render(
     edit: Edit | None = None,
     background: Path | None = None,
     anchor_object: str | None = None,
+    texture: Path | None = None,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -230,6 +232,8 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         camera = camera_path(camera, edit.camera, objects)
     xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
+    if texture is not None and (not edit or anchor_object not in edit.add):
+        raise ValueError("texture requires an added building as anchor object")
     if anchor_object is not None:
         if not edit or anchor_object not in changes:
             raise ValueError("anchor object must be a moved or added object")
@@ -264,6 +268,16 @@ def render(
             if anchor_object is not None:
                 masks[i], box = object_anchor(index, cloud["object_id"], anchor_id)
                 boxes.append(box)
+            if texture is not None and i == 0:
+                binding = bind_texture(
+                    cloud, edit.add[anchor_object], anchor_id, index, projection, texture
+                )
+                np.savez_compressed(out / "texture.npz", **binding)
+                bound = np.zeros(len(xyz), bool)
+                bound[binding["point_id"]] = True
+                texture_counts = []
+            if texture is not None:
+                texture_counts.append(int(bound[index[masks[i].astype(bool)]].sum()))
             rgb, quality = paint(index, cloud)
             coverage.append(float((index >= 0).mean()))
             mask = plate.fill(i, rt, rgb, index) if plate else None
@@ -333,6 +347,13 @@ def render(
             "boxes_xywh": boxes,
             "coverage": cells.mean(axis=(2, 4)).tolist(),
         }
+        if texture is not None:
+            row["object_anchor"]["texture"] = {
+                "file": "texture.npz",
+                "sha256": binding["sha256"],
+                "points": len(binding["point_id"]),
+                "visible_pixels": texture_counts,
+            }
     geometry = {
         "K": camera["K"],
         "world_to_camera": camera["world_to_camera"],
@@ -376,6 +397,11 @@ def main():
     guide.add_argument(
         "--anchor-object", help="export per-frame visible masks for a moved or added object"
     )
+    guide.add_argument(
+        "--texture",
+        type=Path,
+        help="aligned first-frame image or saved texture.npz for an added building",
+    )
     args = parser.parse_args()
     if args.command == "import":
         print(import_world(args.source, args.out, args.dense))
@@ -385,7 +411,17 @@ def main():
         print(export_layout(args.world, args.out))
     else:
         edit = Edit.model_validate_json(args.edit.read_bytes()) if args.edit else None
-        print(render(args.world, args.out, args.start, edit, args.background, args.anchor_object))
+        print(
+            render(
+                args.world,
+                args.out,
+                args.start,
+                edit,
+                args.background,
+                args.anchor_object,
+                args.texture,
+            )
+        )
 
 
 if __name__ == "__main__":
