@@ -7,7 +7,7 @@ from .film_capture_edit import yaw
 
 def pose(boat, water_z, t):
     a, b, c = np.asarray(boat.route)
-    center = (1 - t) ** 2 * a + 2 * t * (1 - t) * b + t * t * c
+    center = boat.center_xy(t)
     direction = (1 - t) * (b - a) + t * (c - b)
     return np.array([*center, water_z]), float(np.arctan2(direction[1], direction[0]))
 

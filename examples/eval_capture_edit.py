@@ -112,6 +112,25 @@ def full_anchor_scores(images, masks, template=None):
     return result
 
 
+def static_tracks(folder, row):
+    """Exclude moving surface IDs from camera evaluation using first-frame ownership."""
+    tracks = row["trajectory_tracks"]
+    boats = row.get("edit", {}).get("boats")
+    if not boats:
+        return tracks
+    ids = {name: int(k) for k, name in row["object_ids"].items()}
+    with (
+        np.load(folder / "sample-000.npz") as sample,
+        np.load(folder / "provenance.npz") as provenance,
+    ):
+        points = sample["point_id"]
+        static = (points >= 0) & ~np.isin(
+            provenance["object_id"][points], [ids[name] for name in boats]
+        )
+    height, width = static.shape
+    return [[p for p in frame if static[int(p[1] * height), int(p[0] * width)]] for frame in tracks]
+
+
 def evaluate(folder, videos, orange_object=None, anchor_reference=None):
     row = json.loads((folder / "manifest.json").read_text())[0]
     if len(videos) < 2 or len(set(videos)) != len(videos):
@@ -144,9 +163,10 @@ def evaluate(folder, videos, orange_object=None, anchor_reference=None):
                 pixels = sample["point_id"]
                 targets.append((pixels >= 0) & (owners[pixels] == object_id))
     guide = list(frames(folder / row["video"], indices))
+    landmarks = static_tracks(folder, row)
     report, tracks = {}, []
     for video in videos:
-        samples = list(projection_samples(video, row["trajectory_tracks"], temporal=False))
+        samples = list(projection_samples(video, landmarks, temporal=False))
         if [r["frame"] for r, _ in samples[:-1]] != indices:
             raise ValueError("inconsistent guide sampling times")
         tracks.append([errors for _, errors in samples[:-1]])

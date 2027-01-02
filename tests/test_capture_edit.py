@@ -216,3 +216,36 @@ def test_object_anchor_respects_occlusion_and_missing_pixels():
     assert mask.tolist() == [[0, 1, 0], [0, 1, 0]]
     assert box == [1, 0, 1, 2]
     assert object_anchor(np.full_like(index, -1), owners, 2)[1] is None
+
+
+@pytest.mark.parametrize("follow", [["a"], ["a", "b"]])
+def test_follow_keeps_moving_midpoint_in_camera_space(follow):
+    path = Survey({"0": pose(0), "200": pose(5)}, 640, 384, 24).path(0)
+    edit = Edit(
+        water_z=7,
+        camera={"follow": follow, "orbit_deg": -20, "fixed_source": True},
+        boats={
+            "a": {"route": [[1, 2], [5, 6], [8, 2]]},
+            "b": {"route": [[8, 4], [6, 7], [3, 4]]},
+        },
+    )
+    shot = camera_path(path, edit.camera, {}, boats=edit.boats)
+    rt = np.asarray(shot["world_to_camera"])
+    targets = []
+    for t in np.linspace(0, 1, len(rt)):
+        centers = [edit.boats[name].center_xy(t) for name in follow]
+        targets.append([*np.mean(centers, axis=0), edit.water_z, 1])
+    projected = np.einsum("nij,nj->ni", rt, targets)
+    assert np.allclose(projected, projected[0])
+    assert np.allclose(rt[0], path["world_to_camera"][0])
+    assert np.allclose(np.linalg.det(rt[:, :, :3]), 1)
+    assert not np.allclose(rt[0], rt[-1])
+
+
+def test_follow_validation():
+    with pytest.raises(ValueError, match="unknown follow"):
+        Edit(camera={"follow": ["missing"]})
+    with pytest.raises(ValueError, match="distinct"):
+        CameraMove(follow=["a", "a"])
+    with pytest.raises(ValueError, match="pivot"):
+        CameraMove(follow=["a"], pivot="tower")

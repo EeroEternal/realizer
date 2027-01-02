@@ -250,7 +250,7 @@ def render(
         objects, cloud, changes = edit_scene(meta, cloud, edit)
         if edit.plate_box:
             source_xyz = source_xyz[~cloud["plate_region"]]
-        camera = camera_path(camera, edit.camera, objects)
+        camera = camera_path(camera, edit.camera, objects, boats=edit.boats)
     static_count = len(cloud["xyz"])
     motions = attach_boats(edit, cloud, changes) if edit and edit.boats else {}
     motion_poses = []

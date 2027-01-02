@@ -3,7 +3,12 @@ import pytest
 np = pytest.importorskip("numpy")
 pytest.importorskip("cv2")
 
-from examples.eval_capture_edit import full_anchor_scores, orange_scores, shared_errors
+from examples.eval_capture_edit import (
+    full_anchor_scores,
+    orange_scores,
+    shared_errors,
+    static_tracks,
+)
 
 
 def test_only_common_landmarks_and_sufficient_support():
@@ -88,3 +93,13 @@ def test_appearance_offset_handles_image_edges_and_missing_targets():
     assert appearance_offset(image, mask, template) == pytest.approx((5, 1), abs=1e-5)
     assert appearance_offset(image, mask * 0, template) is None
     assert appearance_offset(image, mask, template * 0) is None
+
+
+def test_static_camera_tracks_drop_boat_ids_but_keep_buildings(tmp_path):
+    np.savez(tmp_path / "sample-000.npz", point_id=[[2, 0, 1]])
+    np.savez(tmp_path / "provenance.npz", object_id=[2, 0, 1])
+    tracks = [[(x, 0.5, 0.1, 0.2, 5) for x in (0.15, 0.5, 0.85)]]
+    row = {"trajectory_tracks": tracks, "object_ids": {"1": "tower", "2": "boat"}}
+    assert static_tracks(tmp_path, row) == tracks
+    row["edit"] = {"boats": {"boat": {}}}
+    assert static_tracks(tmp_path, row) == [[tracks[0][0], tracks[0][2]]]

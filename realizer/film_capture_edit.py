@@ -22,12 +22,22 @@ class CameraMove(Spec):
     pivot: Vec | str | None = None
     orbit_deg: float = Field(default=0, ge=-180, le=180)
     fixed_source: bool = False
+    follow: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def check_pivot(self):
-        if self.orbit_deg and self.pivot is None:
+        if self.follow and self.pivot is not None:
+            raise ValueError("follow supplies its own pivot")
+        if len(set(self.follow)) != len(self.follow):
+            raise ValueError("follow requires distinct boats")
+        if self.orbit_deg and self.pivot is None and not self.follow:
             raise ValueError("orbit requires a pivot")
         return self
+
+    def follow_targets(self, boats):
+        if missing := set(self.follow) - boats.keys():
+            raise ValueError(f"unknown follow targets: {sorted(missing)}")
+        return [boats[name] for name in self.follow]
 
 
 class Building(Spec):
@@ -70,6 +80,10 @@ class Boat(Spec):
     size: tuple[Positive, Positive, Positive] = (14, 4, 3)
     color: tuple[Channel, Channel, Channel] = (0, 218, 241)
     confidence: float = Field(default=1, ge=0, le=1)
+
+    def center_xy(self, t):
+        a, b, c = np.asarray(self.route)
+        return (1 - t) ** 2 * a + 2 * t * (1 - t) * b + t * t * c
 
     @model_validator(mode="after")
     def forward(self):
@@ -114,6 +128,7 @@ class Edit(Spec):
             raise ValueError("water effects require boats")
         if self.boats and self.water_z is None:
             raise ValueError("boat routes require water_z")
+        self.camera.follow_targets(self.boats)
         names = [*self.remove, *self.move, *self.add, *self.boats]
         if len(set(names)) != len(names) or any(
             not n.strip() or not n.isprintable() for n in names
@@ -127,9 +142,14 @@ def yaw(angle):
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
 
 
-def camera_path(camera, move, objects):
+def camera_path(camera, move, objects, *, boats=None):
     """Rigidly rotate both eye and basis so roll and off-axis framing survive."""
-    pivot = move.pivot
+    targets = move.follow_targets(boats or {})
+
+    def midpoint(t):
+        return np.array([*np.mean([boat.center_xy(t) for boat in targets], axis=0), 0.0])
+
+    pivot = midpoint(0) if targets else move.pivot
     if isinstance(pivot, str):
         if pivot not in objects:
             raise ValueError(f"unknown pivot {pivot}")
@@ -144,7 +164,9 @@ def camera_path(camera, move, objects):
         spin = yaw(np.deg2rad(move.orbit_deg) * t)
         center = -rt[:, :3].T @ rt[:, 3]
         shift = (1 - t) * np.array(move.offset) + t * np.array(move.end_offset or move.offset)
-        center = pivot + spin @ (center - pivot) + shift
+        # Z-axis orbit only needs the horizontal coordinates of the water plane.
+        current = midpoint(t) if targets else pivot
+        center = current + spin @ (center - pivot) + shift
         rotation = rt[:, :3] @ spin.T
         poses.append([i + 1, *center, *(center + rotation[2])])
         extrinsics.append(np.column_stack((rotation, -rotation @ center)).tolist())

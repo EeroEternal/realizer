@@ -448,3 +448,38 @@ PYTHONPATH=. python examples/eval_capture_boat.py --crossing "$out" "$out/guide.
 |增强引导加水面后期|96|101|75|20|0|
 
 这一组样片中，增强引导的同时匹配帧数最多，粉色船单独匹配帧数以常规航线加权为高。水面后期后少匹配一帧，交会期间结果不变。颜色和中心距离只能粗略反映位置，不能证明船体轮廓、细节和尾流都准确。结果只覆盖一个机位和种子。
+
+### 跟拍运动中的船队
+
+`camera.follow` 接受一艘或多艘船的名称，按每帧水面位置的算术平均值确定环绕中心。船只被挡住时仍沿规划航线跟随。目标必须在 `boats` 中定义，不能重复，也不能同时指定静态 `pivot`。省略或传空数组沿用原有镜头。
+
+设船队中心为 P(t)，原机位为 C(t)，绕世界 Z 轴旋转的矩阵为 S(t)。新机位为 P(t) + S(t)·(C(t) − P(0)) + offset(t)，同时旋转相机基向量。`fixed_source: true` 锁定原机位和原朝向。此时若偏移为零，船队中心在相机坐标系中的位置保持不变。关闭该选项则叠加原航拍运动。目标的单独可见性和画面边界没有自动约束。
+
+`examples/capture/boat-chase.json` 让双船中点向 X 正方向移动 12 个场景单位，相机环绕 −12°。124 帧中相机累计移动 25.42 个场景单位，中点投影始终在 (295.13, 345.98) 像素附近。三维预演中两船沿 Y 轴最小间距为 2.43，投影在第 57–76 帧交叠（从 1 开始），最多交叠 93 像素。交叠部分全部由近船遮挡，水面特效没有覆盖可见船体。
+
+```bash
+out=data/chase1
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat-chase.json --background data/ref \
+  --anchor-object Launch --anchor-object Ferry
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" --anchor-strength 1 --anchor-sweep
+# 在 FastH3 载入 sweep.safetensors 后执行
+python examples/render_capture_pair.py "$out" chase --url http://127.0.0.1:8003 \
+  --strength 0.95 --release 0.88 --out data/chase-strong
+PYTHONPATH=. python examples/eval_capture_boat.py --crossing "$out" data/chase-strong/{baseline,generated}.mp4
+PYTHONPATH=. python examples/eval_capture_edit.py "$out" data/chase-strong/{baseline,generated}.mp4
+```
+
+摄影机评测用首帧点 ID 和 provenance.npz 排除运动船体，保留静止的新增建筑。每个采样时刻只比较各组都跟踪到的地标，取投影误差中位数后跨时刻平均。改变参与比较的视频集合会改变共享地标集合。
+
+同一组首尾帧、种子 3103、8 步、640×384、24 fps。四种引导设置与双船交会实验一致。静态地标误差覆盖五组生成视频的 35 个内部采样时刻。双船同时匹配排除首尾帧和青色船被完全挡住的 5 帧。
+
+|方案|静态地标误差（像素）|双船同时匹配 / 117|交会时同时匹配 / 20|
+|---|---:|---:|---:|
+|仅首尾帧|2.77|78|20|
+|只给青色船加权|2.12|79|20|
+|双船可见区域加权|2.22|78|20|
+|双船航线加权|2.19|80|20|
+|双船航线增强引导|1.56|79|20|
+
+预演自身的双船同时匹配为 86/117。五个生成版本在完全遮挡期间均无青色顶棚误检。成片选择静态地标误差最低的增强组，加倒影 1、泡沫 0.85 后仍匹配 79/117 帧。静态地标可跟踪比例从仅首尾帧的 82.9% 降至增强组的 81.6%。本例只测了一条航线和一个种子，结果不足以判断船位控制是否稳定改善。

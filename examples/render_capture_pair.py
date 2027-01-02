@@ -11,6 +11,7 @@ import httpx
 from PIL import Image
 
 PROMPTS = {
+    "chase": "The drone smoothly orbits around the moving midpoint of two boats, with shoreline parallax. Two motorboats pass each other behind a stationary orange tower. The far white boat with a cyan roof moves left to right. The nearer ferry with a pink roof moves right to left, passing in front of the cyan boat. Each leaves its own wake.",
     "crossing": "The camera hovers still. Two motorboats pass each other behind a stationary orange tower. The far white boat with a cyan roof moves left to right. The nearer ferry with a pink roof moves right to left, passing in front of the cyan boat. Each leaves its own wake.",
     "boat": "The camera hovers still. A small white motorboat with a bright cyan roof travels left to right across the foreground water. It passes behind the orange tower, disappears briefly and emerges on the right. Keep the tower stationary.",
     "lower": "Fly backward steadily above Stanley waterfront, over a green bay with small moored boats, a sandy beach and forested hills.",
