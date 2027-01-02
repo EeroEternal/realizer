@@ -237,6 +237,7 @@ def render(
     lock_object: str | None = None,
     extra_locks: tuple[str, ...] = (),
     lock_static: bool = False,
+    match_reference: bool = False,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -246,6 +247,7 @@ def render(
         survey.times[0] if start is None else start,
         segments,
         fixed_source=bool(edit and edit.camera.fixed_source),
+        match_reference=match_reference,
     )
     if bridges and segments < 2:
         raise ValueError("bridges require at least two segments")
@@ -1067,6 +1069,10 @@ def main():
         action="store_true",
         help="save visible unedited MVS depth for reprojection",
     )
+    guide.add_argument(
+        "--match-reference", action="store_true",
+        help="sample survey poses at the integer source frames decoded by reference",
+    )
     guide.add_argument("--start", type=float, help="zero-based source frame number")
     guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
     guide.add_argument(
@@ -1142,6 +1148,7 @@ def main():
                 lock_object=args.lock_object[0] if args.lock_object else None,
                 extra_locks=tuple(args.lock_object[1:]),
                 lock_static=args.lock_static,
+                match_reference=args.match_reference,
             )
         )
 
