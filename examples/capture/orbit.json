@@ -1,0 +1,8 @@
+{
+  "camera": {
+    "pivot": "Cove_house",
+    "orbit_deg": 15,
+    "fixed_source": true
+  },
+  "water_z": 0
+}

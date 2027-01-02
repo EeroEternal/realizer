@@ -1,0 +1,50 @@
+{
+  "move": {
+    "Cove_house": [
+      0,
+      -20,
+      0
+    ]
+  },
+  "margin": 0.7,
+  "add": {
+    "Pier_tower": {
+      "corner": [
+        20,
+        45,
+        2
+      ],
+      "size": [
+        18,
+        14,
+        36
+      ],
+      "color": [
+        215,
+        96,
+        50
+      ],
+      "spacing": 0.18,
+      "floors": 10
+    }
+  },
+  "water_z": 0,
+  "min_density": 0.25,
+  "plate_box": [
+    [
+      -50,
+      -100,
+      -10
+    ],
+    [
+      75,
+      55,
+      3.5
+    ]
+  ],
+  "camera": {
+    "pivot": "Pier_tower",
+    "orbit_deg": -30,
+    "fixed_source": true
+  }
+}
