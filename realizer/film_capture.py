@@ -238,7 +238,11 @@ def render(
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
         raise ValueError("guide requires an imported world with dense MVS measurements")
     survey = Survey(meta["poses"], meta["width"], meta["height"], meta["fps"])
-    camera = survey.path(survey.times[0] if start is None else start, segments)
+    camera = survey.path(
+        survey.times[0] if start is None else start,
+        segments,
+        fixed_source=bool(edit and edit.camera.fixed_source),
+    )
     if bridges and segments < 2:
         raise ValueError("bridges require at least two segments")
     intervals = len(camera["poses"]) - 1

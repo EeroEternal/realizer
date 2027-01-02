@@ -40,7 +40,13 @@ class Background:
     def __init__(self, folder: Path, original, source_xyz, edit, rasterize):
         info = json.loads((folder / "reference.json").read_text())
         indices = np.rint(original["source_frames"]).astype(int).tolist()
-        if info["source_frames"] != indices:
+        # A fixed plate only reads its first frame, even for extended virtual shots.
+        if edit.camera.fixed_source:
+            indices = indices[:1]
+            actual = info["source_frames"][:1]
+        else:
+            actual = info["source_frames"]
+        if actual != indices:
             raise ValueError("background reference must match the guide source frames")
         self.original = original
         self.source_xyz = source_xyz

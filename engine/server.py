@@ -716,7 +716,9 @@ def main() -> None:
         if PROFILE.reference or os.environ.get("H3_GEOMETRY_GUIDE"):
             raise ValueError("sequence requires FL2VA without a single guide")
         from h3_sequence import SequenceGuides
-        sequence = SequenceGuides(sequence_path)
+        sequence = SequenceGuides(
+            sequence_path, bridges=os.environ.get("H3_GEOMETRY_BRIDGES") == "1"
+        )
     if guide_path := os.environ.get("H3_GEOMETRY_GUIDE"):
         if PROFILE.reference:
             raise ValueError("geometry guidance requires FL2VA")
@@ -792,6 +794,7 @@ def main() -> None:
             "layer_camera": bool(RAY_PATH),
             "geometry_grid": sequence.size if sequence else (geometry_artifact[0] if geometry_artifact else None),
             "geometry_segments": len(sequence.segments) if sequence else None,
+            "geometry_bridges": len(sequence.bridges) if sequence else None,
             "actor_memory": bool(ACTOR_PATH),
             "actor_adaptive": adaptive_available,
             "refiner": proxy.refiner_kind,

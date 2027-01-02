@@ -94,3 +94,32 @@ def test_sequence_rejects_unrelated_or_incomplete_handoffs(tmp_path):
     a.save(tmp_path / "segment-002/frame001.png")
     with pytest.raises(ValueError, match="boundaries"):
         SequenceGuides(path)
+
+
+def test_sequence_bridges_are_opt_in_and_isolated_from_handoffs(tmp_path):
+    path, (a, _b, c) = make(tmp_path)
+    info = json.loads(path.read_text())
+    info["bridges"] = [{"start": 62, "end": 185, "manifest": "bridge-001/manifest.json"}]
+    path.write_text(json.dumps(info))
+    folder = tmp_path / "bridge-001"
+    folder.mkdir()
+    (folder / "sweep.safetensors").hardlink_to(tmp_path / "segment-002/sweep.safetensors")
+    with pytest.raises(ValueError, match="bridge index"):
+        SequenceGuides(path).prepare({"bridge": 1}, a, c, **SIZE)
+    seq = SequenceGuides(path, bridges=True)
+    guide, image, segment = seq.prepare({"bridge": 1, "strength": 0.95}, a, c, **SIZE)
+    assert guide.guide.eq(2).all() and image is a and segment is None and not guide.capture_tail
+    for settings in (
+        {"bridge": True},
+        {"bridge": 2},
+        {"bridge": 1, "capture_tail": True},
+        {"bridge": 1, "segment": 1},
+    ):
+        with pytest.raises(ValueError):
+            seq.prepare(settings, a, c, **SIZE)
+    with pytest.raises(ValueError, match="anchors"):
+        seq.prepare({"bridge": 1}, a, None, **SIZE)
+    info["bridges"][0]["start"] += 1
+    path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="bridge layout"):
+        SequenceGuides(path, bridges=True)

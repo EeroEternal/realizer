@@ -14,7 +14,7 @@ else:
 
 
 class SequenceGuides:
-    def __init__(self, path):
+    def __init__(self, path, *, bridges=False):
         path = Path(path)
         info = json.loads(path.read_text())
         self.segments = []
@@ -51,10 +51,38 @@ class SequenceGuides:
         if not self.segments or info["frames"] != info["segments"][-1]["end"] + 1:
             raise ValueError("invalid sequence length")
 
+        self.bridges = []
+        if bridges:
+            windows = info.get("bridges", [])
+            if not windows or len(windows) != len(self.segments) - 1:
+                raise ValueError("expected one bridge per seam")
+            for n, window in enumerate(windows, 1):
+                folder = path.parent / f"bridge-{n:03}"
+                start = (n - 1) * (frames - 1) + frames // 2
+                if (
+                    window["manifest"] != f"{folder.name}/manifest.json"
+                    or window["start"] != start
+                    or window["end"] != start + frames - 1
+                ):
+                    raise ValueError("unexpected bridge layout")
+                artifact = load_guide(folder / "sweep.safetensors")
+                if artifact[0] != self.size:
+                    raise ValueError("unexpected bridge grid")
+                self.bridges.append(artifact)
+
     def prepare(self, params, image, last_image, **size):
         if not isinstance(params, dict):
             raise TypeError("expected geometry settings")
         params = params.copy()
+        if "bridge" in params:
+            n = params.pop("bridge")
+            if type(n) is not int or not 1 <= n <= len(self.bridges):
+                raise ValueError("expected a one-based bridge index")
+            _, height, width = self.size
+            if any(im is None or im.size != (width, height) for im in (image, last_image)):
+                raise ValueError("expected two generated bridge anchors")
+            geometry = configure_guide(self.bridges[n - 1], params, **size)
+            return geometry, image, None
         n = params.pop("segment", None)
         capture = params.pop("capture_tail", False)
         key = params.pop("continuation", None)

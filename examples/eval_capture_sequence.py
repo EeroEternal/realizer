@@ -1,0 +1,142 @@
+"""Measure joined Stanley takes against the shared timeline and static point IDs."""
+
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from examples.eval_capture_boat import score
+from examples.eval_capture_edit import appearance_offset, frames
+from realizer.film_capture_camera import FPS, FRAMES, HEIGHT, WIDTH
+
+
+def static_colors(points, owners, image):
+    """Collect local colors by world point ID, excluding moving and edited objects."""
+    valid = points >= 0
+    if valid.any() and points[valid].max() >= len(owners):
+        raise ValueError("point outside provenance")
+    valid &= owners[points.clip(min=0)] == 0
+    ids, indices = np.unique(points[valid], return_index=True)
+    return ids, cv2.blur(image, (5, 5))[valid][indices]
+
+
+def color_drift(samples):
+    """Keep exactly the same visible surface points in every midpoint comparison."""
+    shared = samples[0][0]
+    for ids, _ in samples[1:]:
+        shared = np.intersect1d(shared, ids, assume_unique=True)
+    if not len(shared):
+        return {"shared_points": 0, "mae_from_first": None}
+    colors = [values[np.searchsorted(ids, shared)].astype(np.float32) for ids, values in samples]
+    return {
+        "shared_points": len(shared),
+        "mae_from_first": [float(np.abs(row - colors[0]).mean()) for row in colors],
+    }
+
+
+def segment_metrics(folder, images):
+    row = json.loads((folder / "manifest.json").read_text())[0]
+    anchors = {row["object_anchor"]["name"]: "object-anchor.npz"}
+    for anchor in row.get("additional_anchors", []):
+        anchors[anchor["name"]] = f"object-anchor-{int(anchor['object_id'])}.npz"
+    both = np.ones(FRAMES, dtype=bool)
+    hits = set(range(1, FRAMES - 1))
+    control = hits.copy()
+    guide = list(frames(folder / "guide.mp4", range(FRAMES)))
+    result = {}
+    for name, color in (("Launch", "cyan"), ("Ferry", "pink")):
+        with np.load(folder / anchors[name]) as archive:
+            masks = archive["visible"]
+        both &= masks.any(axis=(1, 2))
+        control.intersection_update(score(guide, masks, color, include_matches=True)["matches"])
+        metrics = score(images, masks, color, include_matches=True)
+        hits.intersection_update(metrics.pop("matches"))
+        result[name] = metrics
+    result["both_visible"] = int(both[1:-1].sum())
+    result["both_within_8px"] = len(hits)
+    result["guide_hits"] = len(control)
+    result["retained_guide_hits"] = len(hits & control)
+
+    with np.load(folder / "provenance.npz") as archive:
+        owners = archive["object_id"]
+    tower = next(int(k) for k, v in row["object_ids"].items() if v == "Pier_tower")
+    distances, correlations = [], []
+    for i in row["sample_indices"][1:-1]:
+        with np.load(folder / f"sample-{i:03}.npz") as archive:
+            ids = archive["point_id"]
+        target = ((ids >= 0) & (owners[ids.clip(min=0)] == tower)).astype(np.uint8)
+        x, y, w, h = cv2.boundingRect(target)
+        if w and h:
+            match = appearance_offset(images[i], target, guide[i][y : y + h, x : x + w])
+            if match is not None:
+                distances.append(match[0])
+                correlations.append(match[1])
+    result["tower"] = {
+        "samples": len(distances),
+        "median_px": float(np.median(distances)) if distances else None,
+        "max_px": max(distances, default=None),
+        "median_correlation": float(np.median(correlations)) if correlations else None,
+    }
+    mid = FRAMES // 2
+    with np.load(folder / f"sample-{mid:03}.npz") as archive:
+        return result, static_colors(archive["point_id"], owners, images[mid])
+
+
+def evaluate(sequence, video):
+    info = json.loads(sequence.read_text())
+    parts = info["segments"]
+    if not parts or info["frames"] != len(parts) * (FRAMES - 1) + 1 or info["fps"] != FPS:
+        raise ValueError("invalid sequence timing")
+    cap = cv2.VideoCapture(str(video))
+    segments, samples, diffs = [], [], []
+    last = None
+    try:
+        if not cap.isOpened() or not np.isclose(cap.get(cv2.CAP_PROP_FPS), FPS):
+            raise ValueError("invalid joined video or fps")
+        for n, part in enumerate(parts):
+            folder = sequence.parent / f"segment-{n + 1:03}"
+            if (
+                part["start"] != n * (FRAMES - 1)
+                or part["end"] != (n + 1) * (FRAMES - 1)
+                or part["manifest"] != folder.name + "/manifest.json"
+            ):
+                raise ValueError("invalid segment order")
+            images = [] if last is None else [last]
+            while len(images) < FRAMES:
+                ok, img = cap.read()
+                if not ok or img.shape != (HEIGHT, WIDTH, 3):
+                    raise ValueError("invalid joined video frame")
+                if last is not None:
+                    diffs.append(float(cv2.absdiff(last, img).mean()))
+                images.append(img)
+                last = img
+            metrics, sample = segment_metrics(folder, images)
+            segments.append(metrics)
+            samples.append(sample)
+        if cap.grab():
+            raise ValueError("too many joined frames")
+    finally:
+        cap.release()
+    seams = []
+    for part in parts[1:]:
+        i = part["start"]
+        neighbors = diffs[i - 12 : i] + diffs[i + 1 : i + 13]
+        seams.append(
+            {
+                "after_frame": i + 1,
+                "mae": diffs[i],
+                "nearby_median": float(np.median(neighbors)),
+                "peak": max(diffs[i - 12 : i + 13]),
+            }
+        )
+    return {"segments": segments, "seams": seams, "static": color_drift(samples)}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sequence", type=Path)
+    parser.add_argument("videos", nargs="+", type=Path)
+    args = parser.parse_args()
+    print(json.dumps({str(v): evaluate(args.sequence, v) for v in args.videos}, indent=2))

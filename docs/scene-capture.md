@@ -755,3 +755,65 @@ realizer-capture join data/take/sequence.json data/take-detail.mp4 \
 | align | 1201 | 110/122 | 1.49 |
 
 本例选用 `detail`。方差增加约 15.5%，只能说明局部高频对比度增加。原接缝位于重叠片段中间，混合前后的该处像素不受渐变算法影响。表中接缝数值的微小差别来自整段重新编码。
+
+### 四段连续跟拍与整片评测
+
+赤柱样例将同一条双船路线和相机环绕延长到四段。四段共 493 帧，24 fps 下约 20.54 秒。三条接缝分别在第 124、247、370 帧之后。样例的 `camera.fixed_source=true` 只使用第 360 帧的原机位和背景，虚拟相机按跟拍计划移动。此时可复用从同一帧开始的较短参考，清单中的 `source_frames` 全部指向起始帧。起始帧仍须在标定区间内。跟随实拍轨迹时仍需完整的标定与背景时间线。
+
+```bash
+out=data/long4
+# 可直接复用上文的 data/take-ref
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --segments 4 --bridges --background data/take-ref --edit examples/capture/boat-take.json \
+  --anchor-object Launch --anchor-object Ferry
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+    --anchor-strength 1 --anchor-sweep --with-transport
+done
+unset H3_GEOMETRY_GUIDE
+export H3_GEOMETRY_SEQUENCE="$PWD/$out/sequence.json"
+export H3_GEOMETRY_BRIDGES=1
+```
+
+在该环境中启动一次 FastH3 FL2VA 服务。`/health` 应返回 `geometry_segments=4` 和 `geometry_bridges=3`。服务按清单核对重叠段位置和网格，加载额外的三个引导。未显式启用时无需这些文件。主段仍校验原始首尾图。请求中的 `geometry_guide.bridge` 从 1 起始，使用客户端提供的两张同尺寸参考图，不接受主段编号或续接参数。
+
+```bash
+out=data/long4
+PYTHONPATH=. python examples/render_capture_sequence.py "$out/sequence.json" \
+  --url http://127.0.0.1:8003 --mix 0.65 --bridges
+for part in "$out"/segment-* "$out"/bridge-*; do
+  python -m realizer.film_finish "$part/continued.mp4" --water "$part" \
+    --water-reflection 1 --water-foam 0.85 --out "$part/finished.mp4"
+done
+realizer-capture join "$out/sequence.json" data/long-guide.mp4
+realizer-capture join "$out/sequence.json" data/long-cut.mp4 --clip finished.mp4
+realizer-capture join "$out/sequence.json" data/long-flow.mp4 --clip finished.mp4 --blend 8
+realizer-capture join "$out/sequence.json" data/long-detail.mp4 --clip finished.mp4 \
+  --bridge-clip finished.mp4 --bridge-mode detail
+realizer-capture join "$out/sequence.json" data/long-align.mp4 --clip finished.mp4 \
+  --bridge-clip finished.mp4 --bridge-mode align
+PYTHONPATH=. python examples/eval_capture_sequence.py "$out/sequence.json" \
+  data/long-{guide,cut,flow,detail,align}.mp4 > data/long-eval.json
+```
+
+客户端先渲染四个主段，再取每段解码后的第 63 帧，按相邻顺序两两配对，作为三个重叠段的首尾参考。无需再次运行 `bridge-anchors`。四段主片和三段重叠片均只生成一次，各拼接方案复用相同输入。
+
+评测脚本针对 `boat-take.json` 的物体和颜色，检查成片帧率、长度、分辨率和段序。帧号从 1 开始，船只检测列表中的索引相对于段首从 0 开始。
+
+- `seams` 报告接缝的 RGB 平均绝对差、前后各 12 对相邻帧的中位数，以及包含接缝的 25 对帧中的最大值。
+- `static` 只保留四个主段中点都能看到的未编辑世界点 ID。计算各点 5×5 邻域的平均颜色，再与第一段中点比较，按点和通道取平均绝对差。机位、投影、光照和编码均会影响结果，需同时查看引导片。
+- `tower` 用每段内部 35 个三维采样时刻的塔楼投影框截取引导片模板，在成片同一时刻附近 42 像素内搜索。位移需配合相关系数解读。
+- 双船评测排除各主段的首尾帧。`both_visible` 表示两船都有投影，船顶颜色可能被遮挡。`guide_hits` 统计引导片中两船的彩色船顶均命中 8 像素阈值的帧数，`retained_guide_hits` 统计其中成片也命中的帧数。颜色检测失败不能单独证明物体丢失。
+
+本次固定种子 3103、8 步、65% 末帧参考，重叠段每侧渐变 24 帧。以下均测量重新编码的 640×384 无声成片。“邻域峰值均值”先在每个接缝的 25 对帧内取最大值，再对三个最大值求平均。
+
+| 拼接方案 | 三处接缝变化均值 | 邻域峰值均值 | 塔楼最大模板位移 | 双船保留命中 |
+| --- | ---: | ---: | ---: | ---: |
+| 直接拼接 | 8.80 | 8.80 | 2.24 px | 326/336 |
+| 光流过渡 8 帧 | 1.99 | 2.83 | 2.24 px | 326/336 |
+| 重叠生成 + detail | 0.84 | 3.16 | 6.32 px | 325/336 |
+| 重叠生成 + align | 0.84 | 3.16 | 6.32 px | 325/336 |
+
+重叠生成将原接缝置于单个生成窗口内部。原接缝变化减小，但附近仍有较快变化。光流版在本例的邻域峰值和塔楼最大位移上表现更好。两个重叠方案的塔楼最大位移相同，局部对齐没有解决这一问题。未重新编码的各段引导片中共有 336 帧双船同时命中。将引导片拼接重新编码后，颜色检测只能保留其中 327 帧，因此不宜过度解读 1 帧的命中差异。
+
+四个中点共同可见的未编辑点共 36,802 个。以首个中点为基准，后三个中点的颜色平均绝对差在引导片中为 2.76、2.85、3.18，在重叠生成加 `detail` 的成片中为 7.47、7.77、6.77。该镜头存在额外外观变化，四次采样没有呈现逐段增大的趋势。这个结论只适用于当前镜头和所采样的静态点。

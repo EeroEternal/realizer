@@ -290,3 +290,62 @@ def test_bridge_detail_recovers_contrast_without_motion(monkeypatch):
     assert plain.std() < enhanced.std() < a.std()
     assert cv2.absdiff(plain, enhanced).max() <= 12
     assert np.array_equal(blend_bridge(a, b, 1, "detail"), b)
+
+
+def test_fixed_camera_can_outlast_survey_without_extrapolation():
+    from realizer.film_capture_camera import Survey
+
+    pose = {"C": [0, 0, 0], "R": np.eye(3).tolist(), "f": 320, "cx": 320, "cy": 192}
+    survey = Survey({"0": pose, "10": {**pose, "C": [10, 0, 0]}}, 640, 384, 25)
+    fixed = survey.path(9.5, 4, fixed_source=True)
+    assert fixed["source_frames"] == [9.5] * 493
+    assert all(pose[1] == 9.5 for pose in fixed["poses"])
+    with pytest.raises(ValueError, match="outside"):
+        survey.path(11, 4, fixed_source=True)
+    with pytest.raises(ValueError, match="outside"):
+        survey.path(9.5, 4)
+
+
+def test_static_drift_compares_same_unedited_world_points():
+    from examples.eval_capture_sequence import color_drift, static_colors
+
+    ids = np.array([[0, 1, 2, -1]])
+    owners = np.array([0, 0, 1])
+    colors = static_colors(ids, owners, np.full((1, 4, 3), 80, np.uint8))
+    assert colors[0].tolist() == [0, 1]
+    second = (np.array([1, 2]), np.array([[75, 80, 90], [10, 20, 30]], np.uint8))
+    assert color_drift([colors, second]) == {"shared_points": 1, "mae_from_first": [0.0, 5.0]}
+    assert color_drift([colors, (np.array([3]), np.zeros((1, 3)))])["mae_from_first"] is None
+
+
+def test_sequence_evaluator_uses_shared_frame_once(tmp_path, monkeypatch):
+    from examples import eval_capture_sequence as evaluation
+
+    path = tmp_path / "sequence.json"
+    parts = [
+        {"start": n * 123, "end": (n + 1) * 123, "manifest": f"segment-{n + 1:03}/manifest.json"}
+        for n in range(3)
+    ]
+    path.write_text(json.dumps({"fps": 24, "frames": 370, "segments": parts}))
+    clip = tmp_path / "joined.mp4"
+    with encode(clip) as stream:
+        for count, level in [(124, 30), (123, 90), (123, 180)]:
+            frame = bytes([level]) * 640 * 384 * 3
+            for _ in range(count):
+                stream.write(frame)
+    boundaries = []
+
+    def metrics(folder, images):
+        assert len(images) == 124
+        boundaries.append([float(images[i].mean()) for i in (0, -1)])
+        return {}, (np.array([1]), np.array([[1, 2, 3]]))
+
+    monkeypatch.setattr(evaluation, "segment_metrics", metrics)
+    result = evaluation.evaluate(path, clip)
+    assert np.allclose(boundaries, [[30, 30], [30, 90], [90, 180]], atol=5)
+    assert [s["after_frame"] for s in result["seams"]] == [124, 247]
+    assert np.allclose([s["mae"] for s in result["seams"]], [60, 90], atol=5)
+    assert all(s["nearby_median"] == 0 for s in result["seams"])
+    path.write_text(json.dumps({"fps": 24, "frames": 247, "segments": parts[:2]}))
+    with pytest.raises(ValueError, match="too many"):
+        evaluation.evaluate(path, clip)
