@@ -83,6 +83,22 @@ def geometry_weights(tracks, shape):
     return torch.cat(weights)[:, None]
 
 
+def manifest_weights(row, shape, *, uniform=False):
+    """Attenuate the existing geometry prior only where survey evidence is weak."""
+    weights = geometry_weights(row["trajectory_tracks"], shape)
+    if "geometry_confidence" not in row:
+        return weights
+    confidence = torch.as_tensor(row["geometry_confidence"], dtype=torch.float32)
+    if (confidence.shape != shape or not confidence.isfinite().all()
+            or (confidence < 0).any() or (confidence > 1).any()):
+        raise ValueError("invalid geometry confidence grid")
+    weighted = weights * confidence.reshape(-1, 1)
+    if uniform:
+        # Control arm: preserve total weight, discard spatial and temporal allocation.
+        return weights * (weighted.mean().item() / weights.mean().item())
+    return weighted
+
+
 def structure_delta(delta, weights, patch_grid):
     """Smooth on the actual latent grid, without mixing frames or unsupported pixels."""
     from torch.nn.functional import pad
@@ -344,6 +360,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--root", default="/models/MiniMax-H3")
     parser.add_argument("--row", type=int, default=-1)
+    confidence = parser.add_mutually_exclusive_group()
+    confidence.add_argument("--ignore-confidence", action="store_true", help="use baseline weights")
+    confidence.add_argument(
+        "--uniform-confidence", action="store_true", help="match mean weight without local scaling"
+    )
     parser.add_argument(
         "--with-transport",
         action="store_true",
@@ -353,6 +374,8 @@ def main():
     if args.output.exists():
         parser.error("choose a new output")
     row = json.loads(args.manifest.read_text())[args.row]
+    if args.ignore_confidence:
+        row.pop("geometry_confidence", None)
     cap = cv2.VideoCapture(str(args.manifest.parent / row["video"]))
     try:
         frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -369,7 +392,8 @@ def main():
         ):
             parser.error("expected H3-sized Blender video with 17*n+5 frames")
         shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
-        tensors = {"weights": geometry_weights(row["trajectory_tracks"], shape)}
+        weights = manifest_weights(row, shape, uniform=args.uniform_confidence)
+        tensors = {"weights": weights}
         if args.with_transport:
             tensors["transport"] = transport_indices(row["trajectory_tracks"], shape)
         if "plate_coverage" in row:
