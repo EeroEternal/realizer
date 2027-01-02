@@ -21,7 +21,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
-from .film_capture_texture import bind_texture
+from .film_capture_texture import bind_texture, filter_texture
 from .media import ffmpeg_path
 
 
@@ -211,6 +211,8 @@ def render(
     background: Path | None = None,
     anchor_object: str | None = None,
     texture: Path | None = None,
+    texture_views: tuple[tuple[int, Path], ...] = (),
+    texture_filter: bool = False,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -232,6 +234,10 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         camera = camera_path(camera, edit.camera, objects)
     xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
+    if (texture_views or texture_filter) and texture is None:
+        raise ValueError("extra views and filtering require a texture")
+    if any(not 0 < frame < FRAMES for frame, _ in texture_views):
+        raise ValueError("texture view must use a noninitial zero-based frame in this guide")
     if texture is not None and (not edit or anchor_object not in edit.add):
         raise ValueError("texture requires an added building as anchor object")
     if anchor_object is not None:
@@ -255,6 +261,15 @@ def render(
         if background
         else nullcontext()
     )
+
+    def additional_views():
+        for frame, path in texture_views:
+            matrix = (survey.K @ camera["world_to_camera"][frame]).astype(np.float32)
+            _, pixels = rasterize(xyz, matrix)
+            if edit.min_density:
+                pixels[sparse_pixels(pixels, edit.min_density, cloud["object_id"])] = -1
+            yield pixels, matrix, path
+
     with context as plate, encode(video) as stream:
         for i, rt in enumerate(camera["world_to_camera"]):
             projection = (survey.K @ rt).astype(np.float32)
@@ -270,7 +285,13 @@ def render(
                 boxes.append(box)
             if texture is not None and i == 0:
                 binding = bind_texture(
-                    cloud, edit.add[anchor_object], anchor_id, index, projection, texture
+                    cloud,
+                    edit.add[anchor_object],
+                    anchor_id,
+                    index,
+                    projection,
+                    texture,
+                    additional_views(),
                 )
                 np.savez_compressed(out / "texture.npz", **binding)
                 bound = np.zeros(len(xyz), bool)
@@ -279,6 +300,18 @@ def render(
             if texture is not None:
                 texture_counts.append(int(bound[index[masks[i].astype(bool)]].sum()))
             rgb, quality = paint(index, cloud)
+            if texture_filter:
+                filter_texture(
+                    rgb,
+                    binding,
+                    edit.add[anchor_object],
+                    xyz,
+                    cloud["object_id"],
+                    anchor_id,
+                    index,
+                    projection,
+                    bound,
+                )
             coverage.append(float((index >= 0).mean()))
             mask = plate.fill(i, rt, rgb, index) if plate else None
             if edit:
@@ -353,6 +386,12 @@ def render(
                 "sha256": binding["sha256"],
                 "points": len(binding["point_id"]),
                 "visible_pixels": texture_counts,
+                "filter": texture_filter,
+                "sources": binding["sources"].tolist(),
+                "source_points": np.bincount(
+                    binding["source_id"], minlength=len(binding["sources"])
+                ).tolist(),
+                "additional_frames": [frame for frame, _ in texture_views],
             }
     geometry = {
         "K": camera["K"],
@@ -402,6 +441,17 @@ def main():
         type=Path,
         help="aligned first-frame image or saved texture.npz for an added building",
     )
+    guide.add_argument(
+        "--texture-view",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("FRAME", "IMAGE"),
+        help="fill missing points with an aligned image at a zero-based frame",
+    )
+    guide.add_argument(
+        "--texture-filter", action="store_true", help="average visible samples per face and pixel"
+    )
     args = parser.parse_args()
     if args.command == "import":
         print(import_world(args.source, args.out, args.dense))
@@ -420,6 +470,8 @@ def main():
                 args.background,
                 args.anchor_object,
                 args.texture,
+                tuple((int(i), Path(path)) for i, path in args.texture_view),
+                args.texture_filter,
             )
         )
 

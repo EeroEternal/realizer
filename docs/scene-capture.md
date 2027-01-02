@@ -266,3 +266,36 @@ realizer-capture guide data/stanley data/texture-reuse --start 360 \
 |绑定纹理，重新计算权重|4.68|4.47|0.420|
 
 单种子下相关系数略有提高，几何误差增大。首帧绑定只约束引导片，不能保证生成视频保持相同的窗格数。默认仍使用程序窗格。
+
+### 多视角补纹理与抗锯齿
+
+`--texture-view FRAME IMAGE` 可重复指定，FRAME 是当前相机路径从 0 开始的帧号，附加视图可取 1 至 123。每张图须与该帧的投影对齐。先保留主纹理，再按传参顺序只补未绑定的表面点。额外视图同样经过全场景深度测试、稀疏点过滤和朝向检查。重叠处不混合窗格。texture.npz 中 sources 保存各源图的 SHA-256，source_id 标识每个点使用哪张图，source_xy 为该源图内的像素坐标。旧版单源绑定可直接载入。
+
+`--texture-filter` 在每个输出像素内平均属于同一可见面的已绑定采样点颜色。深度测试胜出的点未绑定时保留默认材质。该选项只改变输出颜色，不改写绑定。它会柔化细节，不能消除所有轮廓锯齿。两个选项均默认关闭。
+
+```bash
+export OPENBLAS_NUM_THREADS=1
+realizer-capture guide data/stanley data/mv-filtered --start 360 \
+  --edit examples/capture/texture-multiview.json --background data/ref \
+  --anchor-object Pier_tower --texture data/multi-ref/frame001.png \
+  --texture-view 123 data/multi-ref/frame124.png --texture-filter
+realizer-capture guide data/stanley data/mv-reuse --start 360 \
+  --edit examples/capture/texture-orbit.json --background data/ref \
+  --anchor-object Pier_tower --texture data/mv-filtered/texture.npz --texture-filter
+PYTHONPATH=. python examples/eval_capture_texture.py data/mv-filtered \
+  data/texture-spin/guide.mp4 data/mv-raw/guide.mp4 data/mv-filtered/guide.mp4
+```
+
+对照的 texture-spin 只用主纹理，mv-raw 增加末帧，mv-filtered 再开启过滤。两张 640×384 参考图均为本地合成图，末帧按 −30° 预演和首帧外观重绘。原片中没有塔楼。保留全部 38,708 个首帧点，补入 15,267 个点。环绕末帧绑定覆盖率从 77.87% 提高到 99.85%，全片平均从 90.66% 提高到 98.93%。更换起点后直接复用，末帧覆盖率从 74.84% 提高到 98.85%。覆盖率只说明可见像素有参考色，无法验证源图对齐或楼层身份。
+
+评测按三维表面点编号每七个取一个，去掉可见轮廓边缘，在投影位置双线性采样灰度。统计连续三帧可见的 581,512 组样本，计算亮度二阶差分绝对值的均值。数值越小通常表示帧间变化越平缓。同期记录各帧采样亮度标准差的均值，检查平滑是否伴随反差损失。生成视频可能偏离预演，投影误差、运动模糊和压缩也会改变数值。
+
+三版 FastH3 环绕镜头使用相同首尾图、提示词和种子 3103，局部强度 0.75。为隔离纹理影响，用单视角的 weights 替换另两版编码后有差异的 8 个权重值，保留各自的 guide 张量。采用单视角轨迹评测，三版共有 23/35 个有效时刻。
+
+|方案|预演亮度二阶差分|预演亮度标准差|成片亮度二阶差分|成片亮度标准差|成片共同点误差 px|
+|---|---:|---:|---:|---:|---:|
+|单视角|5.55|42.10|7.12|45.81|3.04|
+|双视角|5.29|43.78|7.06|46.42|2.97|
+|双视角加抗锯齿|1.76|41.93|6.95|45.68|2.87|
+
+双视角加抗锯齿对预演的改善较大，成片中的变化较小。与单视角相比，橙色框中心偏差中位数从 5.32 降至 5.05 px，P90 从 7.16 升至 13.00 px，颜色检测仍会受沙滩等邻近区域影响。只测了一个镜头和种子，未验证所有建筑或光照条件。
