@@ -105,7 +105,10 @@ def anchor_weights(weights, row, shape, strength, *, sweep=False):
         raise ValueError("invalid anchor strength")
     if not strength:
         return weights
-    coverage = torch.as_tensor(row.get("object_anchor", {}).get("coverage", []), dtype=torch.float32)
+    coverage = torch.as_tensor(
+        row.get("anchor_union_coverage", row.get("object_anchor", {}).get("coverage", [])),
+        dtype=torch.float32,
+    )
     if (
         coverage.shape != shape
         or not coverage.isfinite().all()

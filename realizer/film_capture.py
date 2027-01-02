@@ -224,6 +224,7 @@ def render(
     texture: Path | None = None,
     texture_views: tuple[tuple[int, Path], ...] = (),
     texture_filter: bool = False,
+    extra_anchors: tuple[str, ...] = (),
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -260,12 +261,20 @@ def render(
         raise ValueError("texture view must use a noninitial zero-based frame in this guide")
     if texture is not None and (not edit or anchor_object not in edit.add):
         raise ValueError("texture requires an added building as anchor object")
+    if extra_anchors and (
+        anchor_object is None or len({anchor_object, *extra_anchors}) != 1 + len(extra_anchors)
+    ):
+        raise ValueError("expected distinct anchors with a primary object")
     if anchor_object is not None:
-        if not edit or anchor_object not in changes:
+        if not edit or any(
+            name not in (*edit.move, *edit.add, *edit.boats)
+            for name in (anchor_object, *extra_anchors)
+        ):
             raise ValueError("anchor object must be a moved or added object")
         anchor_id = list(changes).index(anchor_object) + 1
         masks = np.empty((FRAMES, HEIGHT, WIDTH), dtype=np.uint8)
         boxes = []
+        additional = {name: (list(changes).index(name) + 1, [], []) for name in extra_anchors}
     out.mkdir(parents=True, exist_ok=False)
     if edit:
         if objects:
@@ -312,6 +321,10 @@ def render(
             if anchor_object is not None:
                 masks[i], box = object_anchor(index, cloud["object_id"], anchor_id)
                 boxes.append(box)
+                for other_id, packed, other_boxes in additional.values():
+                    visible, bounds = object_anchor(index, cloud["object_id"], other_id)
+                    packed.append(np.packbits(visible, axis=1))
+                    other_boxes.append(bounds)
             if texture is not None and i == 0:
                 binding = bind_texture(
                     cloud,
@@ -440,6 +453,18 @@ def render(
             "boxes_xywh": boxes,
             "coverage": cells.mean(axis=(2, 4)).tolist(),
         }
+        if additional:
+            union = masks[samples]
+            row["additional_anchors"] = []
+            for name, (other_id, packed, other_boxes) in additional.items():
+                visible = np.unpackbits(np.stack(packed), axis=2, count=WIDTH)
+                path = f"object-anchor-{other_id}.npz"
+                np.savez_compressed(out / path, visible=visible)
+                union |= visible[samples]
+                row["additional_anchors"].append(
+                    {"name": name, "object_id": other_id, "masks": path, "boxes_xywh": other_boxes}
+                )
+            row["anchor_union_coverage"] = union.reshape(cells.shape).mean(axis=(2, 4)).tolist()
         if texture is not None:
             row["object_anchor"]["texture"] = {
                 "file": "texture.npz",
@@ -494,7 +519,10 @@ def main():
         "--background", type=Path, help="matched reference folder for unmeasured regions"
     )
     guide.add_argument(
-        "--anchor-object", help="export per-frame visible masks for a moved or added object"
+        "--anchor-object",
+        action="append",
+        default=[],
+        help="repeat for multiple moving or added objects; first is primary",
     )
     guide.add_argument(
         "--texture",
@@ -528,10 +556,11 @@ def main():
                 args.start,
                 edit,
                 args.background,
-                args.anchor_object,
+                args.anchor_object[0] if args.anchor_object else None,
                 args.texture,
                 tuple((int(i), Path(path)) for i, path in args.texture_view),
                 args.texture_filter,
+                tuple(args.anchor_object[1:]),
             )
         )
 

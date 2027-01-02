@@ -404,3 +404,47 @@ realizer-finish data/water-sweep/generated.mp4 --water data/water1 \
 |1|0.85|0.874|0.940|91|
 
 本例采用倒影 1、泡沫 0.85，避免将泡沫推到高于预演的响应。124 帧共修改 28,964 个像素样本，编码前均在水面遮罩内，与三维船体可见像素没有重叠。遮挡期间 10 帧均未检出亮青色顶棚。该实验只验证了原分辨率水面合成。
+
+### 双船交会与多物体引导
+
+`examples/capture/boat-crossing.json` 使用固定相机。青色顶棚的 Launch 从左向右，粉色顶棚的 Ferry 从右向左，两艘船分别经过塔楼后方。每艘船沿自己的曲线运动，独立计算历史尾流，重叠水域取较强的泡沫。倒影共享镜像深度测试。船体尺寸和航线为演示手工设置，系统未做自动避碰。
+
+```bash
+out=data/cross1
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat-crossing.json --background data/ref \
+  --anchor-object Launch --anchor-object Ferry
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/visible.safetensors" --anchor-strength 1
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" --anchor-strength 1 --anchor-sweep
+```
+
+可多次传入不同的 `--anchor-object`，适用于船只、已移动或新增的建筑。第一个是主物体，沿用 object_anchor、object-anchor.npz 以及原有纹理接口。其余物体的可见掩码路径、ID 和逐帧包围框写入 additional_anchors。anchor_union_coverage 计算所有选中物体可见轮廓的并集，作为 H3 区块加权的输入。只传一个物体时沿用原先的覆盖率。更换物体时需重新编码对应的权重。
+
+分别加载 visible 和 sweep 文件后执行对应的生成命令。强引导也使用 sweep。单物体加权组使用同一场景，只将 Launch 设为锚点。所有组都保留两艘船和相同的首尾图。
+
+```bash
+python examples/render_capture_pair.py "$out" crossing --url http://127.0.0.1:8003 --out data/cross-visible
+python examples/render_capture_pair.py "$out" crossing --url http://127.0.0.1:8003 --out data/cross-sweep
+python examples/render_capture_pair.py "$out" crossing --url http://127.0.0.1:8003 --out data/cross-strong \
+  --strength 0.95 --release 0.88
+PYTHONPATH=. python examples/eval_capture_boat.py --crossing "$out" "$out/guide.mp4" \
+  data/cross-visible/{baseline,generated}.mp4 data/cross-{sweep,strong}/generated.mp4
+```
+
+预演中两个船体采样点集沿 Y 轴最小间距为 2.58 个场景单位。分别投影两艘船，结果在第 55–74 帧交叠，最多交叠 86 个像素。所有交叠像素在合成后均属于近处的 Ferry。塔楼完全遮挡 Launch 的帧号为 27–33，遮挡 Ferry 的帧号为 96–97。37 个采样时刻两个掩码都与点 ID 一致，124 帧的水面效果与两艘船的可见轮廓均无交叠。
+
+评测按颜色分别检测两艘船的顶棚。粉色用 OpenCV HSV 色相 145–169，青色沿用单船范围，其他阈值与单船相同。排除首尾后两船同时可见 113 帧。双船匹配要求两顶棚的检测中心同时距各自可见船体重心不超过 8 像素。交会列只统计船体投影交叠且双方均可见的 20 帧。局部遮挡时顶棚可能先消失或晚出现，预演本身也无法全部匹配。该方法不能判断颜色相近的船只身份。
+
+实测采用 640×384、24 fps、124 帧、8 步和种子 3103。双船航线覆盖 11 个区块。常规引导采用 0.55 / 0.58，增强组采用 0.95 / 0.88。最后一行在增强组上运行 realizer-finish，倒影 1，泡沫 0.85。
+
+|方案|青色船 / 115|粉色船 / 120|同时匹配 / 113|交会时同时匹配 / 20|完全遮挡时顶棚检出帧数|
+|---|---:|---:|---:|---:|---:|
+|预演|100|102|80|20|0|
+|仅首尾帧|92|96|66|18|0|
+|只给青色船加权|94|103|75|19|2|
+|双船可见区域加权|90|101|69|20|2|
+|双船航线加权|90|105|73|20|0|
+|双船航线增强引导|96|102|76|20|0|
+|增强引导加水面后期|96|101|75|20|0|
+
+这一组样片中，增强引导的同时匹配帧数最多，粉色船单独匹配帧数以常规航线加权为高。水面后期后少匹配一帧，交会期间结果不变。颜色和中心距离只能粗略反映位置，不能证明船体轮廓、细节和尾流都准确。结果只覆盖一个机位和种子。

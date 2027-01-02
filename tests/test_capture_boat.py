@@ -73,3 +73,35 @@ def test_boat_depth_test_preserves_occluder_and_static_ids():
     assert final.tolist() == [[3, 4, 0, 0, 2]]
     assert depth.tolist() == [[4, 8, 4, 6, 3]]
     assert static.tolist() == [[1, -1, 0, 0, 2]]
+
+
+def test_pink_roof_ignores_cyan_crossing():
+    mask = np.zeros((4, 30, 40), np.uint8)
+    mask[1, 5:10, 4:9] = 1
+    images = np.zeros((4, 30, 40, 3), np.uint8)
+    images[1, 5:10, 4:9] = [175, 26, 255]
+    images[1:3, 12:20, 3:10] = [241, 218, 0]
+    result = score(images, mask, "pink", include_matches=True)
+    assert result["matches"] == [1]
+    assert result["hidden"] == [2]
+    assert result["leaks"] == []
+
+
+def test_crossing_requires_visible_overlap_not_just_aligned_boat_centers():
+    from examples.eval_capture_boat import overlap_frames
+
+    boats = {k: {"route": [[0, 0], [1, 0], [2, 0]]} for k in ("Ferry", "Launch")}
+    pose = np.eye(3, 4).tolist()
+    row = {
+        "edit": {"boats": boats},
+        "camera": {
+            "K": [[80, 0, 320], [0, 80, 192], [0, 0, 1]],
+            "world_to_camera": [pose] * 3,
+        },
+        "boat_poses_xyz_yaw_rad": [
+            {"Ferry": [0, 0, 15, 0], "Launch": [x, 0, 25, 0]} for x in (0, 0, 30)
+        ],
+    }
+    masks = {k: np.zeros((3, 384, 640), np.uint8) for k in boats}
+    masks["Ferry"][[0, 2]] = 1
+    assert overlap_frames(row, masks) == [0]

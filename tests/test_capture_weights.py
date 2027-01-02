@@ -39,3 +39,15 @@ def test_anchor_sweep_keeps_vacated_cells_and_ignores_other_regions():
     result = anchor_weights(weights, row, (3, 1, 2), 1, sweep=True)
     assert result.flatten().tolist() == [1, 0.25] * 3
     assert torch.all(weights == 0.25)
+
+
+def test_union_keeps_both_boats_in_the_sweep():
+    base = torch.zeros((4, 1))
+    row = {
+        "object_anchor": {"coverage": [[[0.4, 0]], [[0, 0]]]},
+        "anchor_union_coverage": [[[0.4, 0]], [[0, 0.15]]],
+    }
+    assert anchor_weights(base, row, (2, 1, 2), 1).flatten().tolist() == pytest.approx(
+        [0.4, 0, 0, 0.15]
+    )
+    assert anchor_weights(base, row, (2, 1, 2), 1, sweep=True).eq(1).all()

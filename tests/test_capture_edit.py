@@ -83,7 +83,8 @@ def test_shadow_along_x_and_altitude():
     assert np.allclose(sunlight(xyz, sun), [0.4, 1, 1])
 
 
-def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_path):
+@pytest.mark.parametrize("multi", [False, True])
+def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_path, multi):
     from realizer.film_capture import encode
 
     world = tmp_path / "world"
@@ -126,7 +127,18 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
     out = tmp_path / "out"
     with pytest.raises(ValueError, match="anchor object"):
         render(world, out, edit=edit, background=ref, anchor_object="missing")
-    path = render(world, out, edit=edit, background=ref, anchor_object="tower")
+    with pytest.raises(ValueError, match="distinct"):
+        render(world, out, edit=edit, anchor_object="tower", extra_anchors=("tower",))
+    if multi:
+        edit.add["other"] = edit.add["tower"].model_copy(update={"corner": (0.3, -0.1, 1.0)})
+    path = render(
+        world,
+        out,
+        edit=edit,
+        background=ref,
+        anchor_object="tower",
+        extra_anchors=("other",) if multi else (),
+    )
     row = json.loads(path.read_text())[0]
     anchor = row["object_anchor"]
     with np.load(out / anchor["masks"]) as data:
@@ -138,7 +150,20 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         visible[row["sample_indices"]].sum((1, 2)),
     )
     assert row["visibility"][0]["objects"]["tower"] > 0
-    assert row["object_ids"] == {"1": "tower"}
+    if multi:
+        assert row["object_ids"] == {"1": "tower", "2": "other"}
+        (other,) = row["additional_anchors"]
+        assert other["name"] == "other"
+        with np.load(out / other["masks"]) as data:
+            second = data["visible"]
+        assert second.any() and not (visible & second).any()
+        union = (visible | second)[row["sample_indices"]]
+        assert np.array_equal(
+            np.array(row["anchor_union_coverage"]), union.reshape(37, 12, 32, 20, 32).mean((2, 4))
+        )
+    else:
+        assert row["object_ids"] == {"1": "tower"}
+        assert "anchor_union_coverage" not in row
     with np.load(out / "sample-000.npz") as sample, np.load(out / "provenance.npz") as src:
         mask = sample["background"]
         assert mask.sum() > 0 and not sample["confidence"][mask].any()
