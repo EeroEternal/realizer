@@ -172,11 +172,16 @@ class StaticLock:
         select=False,
         detail=0,
         temporal=0,
+        bidirectional=False,
     ):
         if not 0 <= temporal <= 1 or (temporal and not static_strength):
             raise ValueError(
                 "temporal detail requires positive static strength and weight in [0, 1]"
             )
+        if bidirectional and not temporal:
+            raise ValueError("bidirectional filtering requires positive temporal detail")
+        self.bidirectional = bidirectional
+        self.pending = None
         self.temporal = temporal
         self.history = None
         if not 0 <= detail <= 1:
@@ -249,6 +254,33 @@ class StaticLock:
             )
         )
 
+    def push(self, frame, index):
+        """Emit immediately or delay one frame to obtain the next unfiltered detail band."""
+        if not self.bidirectional:
+            return self.apply(frame, index)
+        if self.pending is None and index != 0:
+            raise ValueError("expected frame 0")
+        if self.pending is not None and index != self.history.index + 1:
+            raise ValueError("expected consecutive frames")
+        previous = self.history if self.pending is not None else None
+        out = self.apply(frame, index)
+        ready = self._finish_pending(self.history)
+        self.pending = (out, previous, self.history)
+        return ready
+
+    def _finish_pending(self, following):
+        if self.pending is None:
+            return None
+        out, previous, current = self.pending
+        self.pending = None
+        if current.index:
+            self.blend_detail(out, current, (previous, following))
+        return out
+
+    def flush(self):
+        """Emit the final buffered frame using only its preceding neighbor."""
+        return self._finish_pending(None)
+
     def apply(self, frame, index):
         if index == 0:
             self.history = None
@@ -303,16 +335,27 @@ class StaticLock:
         mask = supported & depth_interior(depth)
         previous = self.history
         self.history = DetailHistory(index, projection, np.where(mask, depth, 0), residual)
-        if previous is None or previous.index + 1 != index:
-            return
-        y, x = np.nonzero(mask)
-        valid, u, v, _ = self.project(projection, depth, previous, y, x)
-        y, x = y[valid], x[valid]
-        coords = np.zeros((*depth.shape, 2), np.float32)
-        coords[y, x, 0], coords[y, x, 1] = u, v
-        aligned = cv2.remap(previous.residual, coords, None, cv2.INTER_LINEAR)
-        delta = aligned[y, x] - residual[y, x]
-        correction = self.temporal * np.clip(delta, -8, 8)
+        if not self.bidirectional and previous is not None and previous.index + 1 == index:
+            self.blend_detail(out, self.history, (previous,))
+
+    def blend_detail(self, out, current, neighbors):
+        y, x = np.nonzero(current.depth)
+        total = np.zeros(len(y), np.float32)
+        count = np.zeros(len(y), np.uint8)
+        for source in neighbors:
+            if source is None:
+                continue
+            valid, u, v, _ = self.project(current.projection, current.depth, source, y, x)
+            rows, cols = y[valid], x[valid]
+            coords = np.zeros((*current.depth.shape, 2), np.float32)
+            coords[rows, cols, 0], coords[rows, cols, 1] = u, v
+            aligned = cv2.remap(source.residual, coords, None, cv2.INTER_LINEAR)
+            delta = aligned[rows, cols] - current.residual[rows, cols]
+            total[valid] += np.clip(delta, -8, 8)
+            count[valid] += 1
+        supported = count > 0
+        y, x = y[supported], x[supported]
+        correction = self.temporal * total[supported] / count[supported]
         out[y, x] = np.clip(np.rint(out[y, x] + correction[:, None]), 0, 255).astype(np.uint8)
 
     @staticmethod

@@ -384,5 +384,54 @@ def test_temporal_evaluator_compensates_translation(tmp_path, monkeypatch):
     monkeypatch.setattr(StaticLock, "locate", locate)
     result = evaluation.evaluate(seq, ["aligned", "stationary"])
     assert result["aligned"]["relative_error"] == 0
+    assert result["aligned"]["reverse_mae"] == result["aligned"]["symmetric_mae"] == 0
     assert result["stationary"]["aligned_laplacian_mae"] > 0
     assert result["aligned"]["samples"] == result["stationary"]["samples"] == 31 * 23
+
+
+def test_bidirectional_detail_rejects_occlusions_per_neighbor(tmp_path):
+    from realizer.film_capture_lock import DetailHistory
+
+    lock = StaticLock(tmp_path, 0, 1, temporal=0.5, bidirectional=True)
+    depth = np.full((16, 20), 10, np.float32)
+    view = np.eye(3, 4)
+    previous = DetailHistory(0, view, depth.copy(), np.full_like(depth, 12))
+    current = DetailHistory(1, view, depth, np.zeros_like(depth))
+    following = DetailHistory(2, view, depth.copy(), np.full_like(depth, -4))
+    previous.depth[3, 3] = 0
+    following.depth[6, 6] = 5
+    previous.depth[8, 8] = following.depth[8, 8] = 0
+    current.depth[10, 10] = 0
+    out = np.full((16, 20, 3), 100, np.uint8)
+    lock.blend_detail(out, current, (previous, following))
+    assert out[1, 1, 0] == 101  # clip each neighbor before averaging
+    assert out[3, 3, 0] == 98
+    assert out[6, 6, 0] == 104
+    assert out[8, 8, 0] == out[10, 10, 0] == 100
+
+
+def test_bidirectional_stream_delays_one_frame_and_flushes_once(tmp_path, monkeypatch):
+    lock = StaticLock(tmp_path, 0, 1, temporal=1, bidirectional=True)
+    depth = np.full((16, 20), 10, np.float32)
+    view = np.eye(3, 4)
+
+    def prepare(frame, index):
+        out = frame.copy()
+        lock.stabilize(out, index, view, depth, depth > 0)
+        return out
+
+    monkeypatch.setattr(lock, "apply", prepare)
+    plain = np.full((16, 20, 3), 100, np.uint8)
+    sharp = plain.copy()
+    sharp[8, 9] = 140
+    assert lock.push(plain, 0) is None
+    with pytest.raises(ValueError, match="consecutive"):
+        lock.push(plain, 2)
+    assert np.array_equal(lock.push(plain, 1), plain)
+    assert lock.push(sharp, 2)[8, 9, 0] == 104
+    assert lock.flush()[8, 9, 0] == 132
+    assert lock.flush() is None
+    assert lock.push(sharp, 0) is None
+    assert np.array_equal(lock.flush(), sharp)
+    with pytest.raises(ValueError, match="positive temporal detail"):
+        join(tmp_path / "none.json", tmp_path / "out.mp4", bidirectional=True)

@@ -850,10 +850,13 @@ def join(
     static_select=False,
     static_detail=0.0,
     temporal_detail=0.0,
+    bidirectional=False,
 ):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
     if not 0 <= lock_strength <= 1 or not 0 <= static_strength <= 1:
         raise ValueError("expected lock strength in [0,1]")
+    if bidirectional and not temporal_detail:
+        raise ValueError("bidirectional filtering requires positive temporal detail")
     if (static_select or static_detail or temporal_detail) and not static_strength:
         raise ValueError("static selection and detail require positive static strength")
     if static_select and not lock_keyframes:
@@ -867,6 +870,7 @@ def join(
             select=static_select,
             detail=static_detail,
             temporal=temporal_detail,
+            bidirectional=bidirectional,
         )
         if lock_strength or static_strength
         else None
@@ -955,12 +959,16 @@ def join(
         video = Path(tmp) / "joined.mp4"
         with encode(video, info.get("credit", "")) as stream:
 
+            def encode_frame(frame):
+                if frame is not None:
+                    stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
+
             def write(frame, index):
-                if lock is not None:
-                    frame = lock.apply(frame, index)
-                stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
+                encode_frame(lock.push(frame, index) if lock is not None else frame)
 
             assemble(write)
+            if lock is not None:
+                encode_frame(lock.flush())
         out.hardlink_to(video)
     return out
 
@@ -1031,6 +1039,9 @@ def main():
     assemble.add_argument(
         "--temporal-detail", type=float, default=0,
         help="blend adjacent reprojected high-frequency luminance on static surfaces, 0–1",
+    )
+    assemble.add_argument(
+        "--bidirectional", action="store_true", help="use both neighbors for temporal detail"
     )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
@@ -1107,6 +1118,7 @@ def main():
                 static_select=args.static_select,
                 static_detail=args.static_detail,
                 temporal_detail=args.temporal_detail,
+                bidirectional=args.bidirectional,
             )
         )
     elif args.command == "layout":
