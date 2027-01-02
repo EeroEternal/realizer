@@ -5,7 +5,14 @@ import pytest
 np = pytest.importorskip("numpy")
 cv2 = pytest.importorskip("cv2")
 
-from realizer.film_capture import bridge_anchors, encode, join, rasterize, render
+from realizer.film_capture import (
+    blend_bridge,
+    bridge_anchors,
+    encode,
+    join,
+    rasterize,
+    render,
+)
 from realizer.film_capture_edit import Edit
 from realizer.film_capture_plan import motion_peaks
 
@@ -234,3 +241,52 @@ def test_bridge_fades_are_aligned_across_three_segments(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="bridge order"):
         join(seq, tmp_path / "bad.mp4", bridge_clip="bridge.mp4")
     assert not (tmp_path / "bad.mp4").exists()
+
+
+def test_alignment_tracks_known_shift_without_double_edges():
+    rng = np.random.default_rng(2)
+    source = cv2.GaussianBlur(rng.integers(0, 256, (112, 192, 3), dtype=np.uint8), (3, 3), 0.65)
+    a, b = source[:, :176], source[:, 4:180]
+    for shift in (1, 2, 3):
+        weight = shift / 4
+        expected = source[:, shift : shift + 176]
+        aligned = blend_bridge(a, b, weight, "align")
+        plain = cv2.addWeighted(a, 1 - weight, b, weight, 0)
+        interior = np.s_[10:-10, 10:-10]
+        assert (
+            cv2.absdiff(aligned, expected)[interior].mean()
+            < 0.2 * cv2.absdiff(plain, expected)[interior].mean()
+        )
+        assert np.max(cv2.absdiff(aligned, blend_bridge(b, a, 1 - weight, "align"))) <= 1
+    assert np.array_equal(blend_bridge(a, b, 0, "align"), a)
+    assert np.array_equal(blend_bridge(a, b, 1, "align"), b)
+    assert np.array_equal(blend_bridge(a, a, 0.5, "align"), a)
+
+
+def test_alignment_rejects_unreliable_flow_and_requires_bridge(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="requires a bridge"):
+        join(tmp_path / "missing.json", tmp_path / "out.mp4", bridge_mode="align")
+    # The same motion in both directions cannot describe a valid correspondence.
+    monkeypatch.setattr(
+        cv2, "calcOpticalFlowFarneback", lambda src, *args: np.full((*src.shape, 2), 3, np.float32)
+    )
+    a = np.full((64, 64, 3), 20, np.uint8)
+    a[:, 20:40] = 180
+    b = a + 40
+    assert np.array_equal(blend_bridge(a, b, 0.5, "align"), a + 20)
+
+
+def test_bridge_detail_recovers_contrast_without_motion(monkeypatch):
+    def unexpected_flow(*args):
+        pytest.fail("detail mode should not run motion estimation")
+
+    monkeypatch.setattr(cv2, "calcOpticalFlowFarneback", unexpected_flow)
+    a = np.full((32, 32, 3), 120, np.uint8)
+    a[:, ::2] = 160
+    b = np.full_like(a, 140)
+    plain = blend_bridge(a, b, 0.5, "fade")
+    enhanced = blend_bridge(a, b, 0.5, "detail")
+    assert np.array_equal(plain, cv2.addWeighted(a, 0.5, b, 0.5, 0))
+    assert plain.std() < enhanced.std() < a.std()
+    assert cv2.absdiff(plain, enhanced).max() <= 12
+    assert np.array_equal(blend_bridge(a, b, 1, "detail"), b)

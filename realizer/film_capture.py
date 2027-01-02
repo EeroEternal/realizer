@@ -716,8 +716,90 @@ def bridge_frames(root, info, clip, fade):
                     yield start + i, frame, u * u * (3 - 2 * u)
 
 
-def join(sequence: Path, out: Path, clip="guide.mp4", blend=0, *, bridge_clip=None, fade=24):
+BRIDGE_MODES = ("fade", "detail", "align")
+
+
+def _register_bridge(a, b, left, right, weight, plain):
+    """Trust local motion only where it reduces disagreement between renditions."""
+    grid = np.indices(left.shape, dtype=np.float32)[::-1].transpose(1, 2, 0)
+
+    def flow(src, dst):
+        return cv2.calcOpticalFlowFarneback(src, dst, None, 0.5, 3, 17, 3, 5, 1.2, 0)
+
+    forward = flow(left, right)
+    backward = flow(right, left)
+
+    def warp(image, motion, inverse, fraction):
+        coords = grid + motion
+        reverse = cv2.remap(inverse, coords, None, cv2.INTER_LINEAR)
+        error = np.sum((motion + reverse) ** 2, axis=2)
+        # Avoid dragging edges across occlusions or large, implausible displacements.
+        trust = np.clip(1 - error / 2.25, 0, 1) * np.clip(2 - np.sum(motion**2, axis=2) / 32, 0, 1)
+        coords = grid - motion * (fraction * trust)[:, :, None]
+        return cv2.remap(image, coords, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+    first = warp(a, forward, backward, weight)
+    second = warp(b, backward, forward, 1 - weight)
+    mixed = cv2.addWeighted(first, 1 - weight, second, weight, 0)
+
+    # Registration should bring the two observations closer together.
+    def mismatch(x, y):
+        return cv2.boxFilter(cv2.absdiff(x, y), cv2.CV_32F, (9, 9))
+
+    original = mismatch(left, right)
+    residual = mismatch(
+        cv2.cvtColor(first, cv2.COLOR_BGR2GRAY), cv2.cvtColor(second, cv2.COLOR_BGR2GRAY)
+    )
+    confidence = np.clip((original - residual) / (1 + 0.2 * original), 0, 1)
+    return np.rint(plain + (mixed.astype(np.float32) - plain) * confidence[:, :, None]).astype(
+        np.uint8
+    )
+
+
+def blend_bridge(a, b, weight, mode):
+    """Blend matching frames, optionally restoring lost local luma contrast."""
+    if weight == 1:
+        return b
+    if weight == 0:
+        return a
+    mixed = cv2.addWeighted(a, 1 - weight, b, weight, 0)
+    if mode == "fade" or np.array_equal(a, b):
+        return mixed
+    left, right = (cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in (a, b))
+    if mode == "align":
+        mixed = _register_bridge(a, b, left, right, weight, mixed)
+
+    def detail(gray):
+        gray = gray.astype(np.float32)
+        return gray - cv2.GaussianBlur(gray, (5, 5), 1)
+
+    def energy(high):
+        return cv2.boxFilter(high * high, -1, (9, 9))
+
+    target = (1 - weight) * energy(detail(left)) + weight * energy(detail(right))
+    high = detail(cv2.cvtColor(mixed, cv2.COLOR_BGR2GRAY))
+    gain = np.clip(
+        np.sqrt((target + 16) / (energy(high) + 16)) - 1, 0, 0.45 * 4 * weight * (1 - weight)
+    )
+    correction = np.clip(gain * high, -12, 12)
+    return np.clip(np.rint(mixed + correction[:, :, None]), 0, 255).astype(np.uint8)
+
+
+def join(
+    sequence: Path,
+    out: Path,
+    clip="guide.mp4",
+    blend=0,
+    *,
+    bridge_clip=None,
+    fade=24,
+    bridge_mode="fade",
+):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
+    if bridge_mode not in BRIDGE_MODES:
+        raise ValueError("unknown bridge mode")
+    if bridge_mode != "fade" and bridge_clip is None:
+        raise ValueError("enhanced blending requires a bridge clip")
     if not 0 <= blend <= FRAMES // 2:
         raise ValueError("blend radius must be between 0 and 62 frames")
     info = json.loads(sequence.read_text())
@@ -745,7 +827,7 @@ def join(sequence: Path, out: Path, clip="guide.mp4", blend=0, *, bridge_clip=No
                 nonlocal index, overlay
                 if overlay is not None and overlay[0] == index:
                     _, other, weight = overlay
-                    frame = cv2.addWeighted(frame, 1 - weight, other, weight, 0)
+                    frame = blend_bridge(frame, other, weight, bridge_mode)
                     overlay = next(overlays, None)
                 index += 1
                 stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
@@ -808,6 +890,12 @@ def main():
         "--blend", type=int, default=0, help="motion-compensated seam radius in frames"
     )
     assemble.add_argument("--bridge-clip", help="MP4 filename inside each bridge directory")
+    assemble.add_argument(
+        "--bridge-mode",
+        choices=BRIDGE_MODES,
+        default="fade",
+        help="plain fade, detail recovery, or motion alignment with detail recovery",
+    )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
     guide = commands.add_parser("guide")
@@ -862,6 +950,7 @@ def main():
                 args.blend,
                 bridge_clip=args.bridge_clip,
                 fade=args.fade,
+                bridge_mode=args.bridge_mode,
             )
         )
     elif args.command == "layout":
