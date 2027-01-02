@@ -10,6 +10,7 @@ import numpy as np
 from examples.eval_capture_boat import score
 from examples.eval_capture_edit import appearance_offset, frames
 from realizer.film_capture_camera import FPS, FRAMES, HEIGHT, WIDTH
+from realizer.film_capture_lock import surface_file
 
 
 def static_colors(points, owners, image):
@@ -36,8 +37,8 @@ def color_drift(samples):
     }
 
 
-def lock_masks(folder, start):
-    with np.load(folder / "static-lock.npz") as archive:
+def lock_masks(folder, start, n=0):
+    with np.load(folder / surface_file(n)) as archive:
         offsets, pixels = archive["offsets"], archive["pixels"]
     for i in range(start, FRAMES):
         target = np.zeros((HEIGHT, WIDTH), np.uint8)
@@ -96,10 +97,12 @@ def segment_metrics(folder, images):
             yield i, ((ids >= 0) & (owners[ids.clip(min=0)] == tower)).astype(np.uint8)
 
     result["tower"] = tower_metrics(images, guide, samples())
-    if row.get("lock_object") == "Pier_tower":
+    names = [row.get("lock_object"), *row.get("extra_locks", [])]
+    if "Pier_tower" in names:
         # The first frame of each subsequent part was counted in the previous part.
         start = int(row["sequence"]["start"] != 0)
-        result["tower_full"] = tower_metrics(images, guide, lock_masks(folder, start))
+        masks = lock_masks(folder, start, names.index("Pier_tower"))
+        result["tower_full"] = tower_metrics(images, guide, masks)
     mid = FRAMES // 2
     with np.load(folder / f"sample-{mid:03}.npz") as archive:
         return result, static_colors(archive["point_id"], owners, images[mid])

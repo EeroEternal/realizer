@@ -23,7 +23,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
-from .film_capture_lock import StaticLock
+from .film_capture_lock import StaticLock, surface_file
 from .film_capture_plan import motion_peaks, plan_camera, target_visibility, violations
 from .film_capture_texture import bind_texture, filter_texture
 from .film_capture_water import FOAM_RGB, shade_water
@@ -235,6 +235,8 @@ def render(
     segments: int = 1,
     bridges: bool = False,
     lock_object: str | None = None,
+    extra_locks: tuple[str, ...] = (),
+    lock_static: bool = False,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -268,11 +270,16 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         if not (edit.auto_frame or edit.refine_orbit):
             camera = camera_path(camera, edit.camera, objects, boats=edit.boats)
-    if lock_object is not None:
-        if not edit or lock_object not in edit.add:
+    names = ([lock_object] if lock_object else []) + list(extra_locks)
+    if len(set(names)) != len(names):
+        raise ValueError("expected distinct locked buildings")
+    ranges = []
+    for name in names:
+        if not edit or name not in edit.add:
             raise ValueError("static lock requires an added building")
-        owner = list(changes).index(lock_object) + 1
-        building_ids = np.flatnonzero(cloud["object_id"] == owner)
+        owner = list(changes).index(name) + 1
+        ids = np.flatnonzero(cloud["object_id"] == owner)
+        ranges.append((ids[0], ids[-1]))
     static_count = len(cloud["xyz"])
     motions = attach_boats(edit, cloud, changes) if edit and edit.boats else {}
     motion_poses = []
@@ -360,7 +367,9 @@ def render(
         nonlocal binding, bound, last_frame
         water_passes = []
         boxes = []
-        lock_pixels, lock_ids, offsets = [], [], [0]
+        surfaces = [([], [], [0]) for _ in ranges]
+        if lock_static:
+            captured = np.zeros((FRAMES, HEIGHT, WIDTH), np.float32)
         additional = {name: (list(changes).index(name) + 1, [], []) for name in extra_anchors}
         out.mkdir(parents=True, exist_ok=False)
         if edit:
@@ -379,13 +388,6 @@ def render(
                 projection = (survey.K @ rt).astype(np.float32)
                 frame = offset + i
                 depth, index, static, rejected, poses = project(frame, projection)
-                if lock_object is not None:
-                    pixels = np.flatnonzero(
-                        (index >= building_ids[0]) & (index <= building_ids[-1])
-                    )
-                    lock_pixels.append(pixels.astype(np.int32))
-                    lock_ids.append((index.ravel()[pixels] - building_ids[0]).astype(np.int32))
-                    offsets.append(offsets[-1] + len(pixels))
                 new_frame = frame > last_frame
                 if new_frame:
                     last_frame = frame
@@ -462,6 +464,19 @@ def render(
                         FPS,
                         passes=water_passes,
                     )
+                if names or lock_static:
+                    valid = index >= 0
+                    if water:
+                        valid &= ~water_layers[i].any(axis=2)
+                    for (lo, hi), (pixels, ids, offsets) in zip(ranges, surfaces, strict=True):
+                        selected = np.flatnonzero(valid & (index >= lo) & (index <= hi))
+                        pixels.append(selected.astype(np.int32))
+                        ids.append((index.ravel()[selected] - lo).astype(np.int32))
+                        offsets.append(offsets[-1] + len(selected))
+                    if lock_static:
+                        if edit:
+                            valid &= cloud["object_id"][index] == 0
+                        captured[i, valid] = depth[valid]
                 if edit:
                     seen = index[index >= 0]
                     counts = np.bincount(cloud["object_id"][seen], minlength=len(changes) + 1)
@@ -515,12 +530,19 @@ def render(
             row["camera_motion"] = motion_peaks(camera)
         if segments > 1:
             row["sequence"] = {"start": offset, "frames": intervals + 1}
-        if lock_object is not None:
-            row["lock_object"] = lock_object
+        if lock_static:
+            row["lock_static"] = True
+            np.save(out / "static-depth.npy", captured)
+        if names:
+            row["lock_object"] = names[0]
+            if len(names) > 1:
+                row["extra_locks"] = names[1:]
+        for n, (pixels, ids, offsets) in enumerate(surfaces):
+            filename = surface_file(n)
             np.savez_compressed(
-                out / "static-lock.npz",
-                pixels=np.concatenate(lock_pixels),
-                ids=np.concatenate(lock_ids),
+                out / filename,
+                pixels=np.concatenate(pixels),
+                ids=np.concatenate(ids),
                 offsets=offsets,
             )
         if plan and segments == 1:
@@ -822,11 +844,16 @@ def join(
     fade=24,
     bridge_mode="fade",
     lock_strength=0.0,
+    static_strength=0.0,
 ):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
-    if not 0 <= lock_strength <= 1:
+    if not 0 <= lock_strength <= 1 or not 0 <= static_strength <= 1:
         raise ValueError("expected lock strength in [0,1]")
-    lock = StaticLock(sequence.parent, lock_strength) if lock_strength else None
+    lock = (
+        StaticLock(sequence.parent, lock_strength, static_strength)
+        if lock_strength or static_strength
+        else None
+    )
     if bridge_mode not in BRIDGE_MODES:
         raise ValueError("unknown bridge mode")
     if bridge_mode != "fade" and bridge_clip is None:
@@ -935,6 +962,12 @@ def main():
         default=0,
         help="reproject a generated building from the first frame, 0–1",
     )
+    assemble.add_argument(
+        "--static-strength",
+        type=float,
+        default=0,
+        help="reproject measured static surfaces from frame one, 0–1",
+    )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
     guide = commands.add_parser("guide")
@@ -944,9 +977,21 @@ def main():
         "--segments", type=int, default=1, help="contiguous guides sharing one boundary frame"
     )
     guide.add_argument(
-        "--bridges", action="store_true", help="also render a guide centered on each seam"
+        "--bridges",
+        action="store_true",
+        help="also render a guide centered on each seam",
     )
-    guide.add_argument("--lock-object", help="save visible surface samples of this added building")
+    guide.add_argument(
+        "--lock-object",
+        action="append",
+        default=[],
+        help="added building to lock (repeatable)",
+    )
+    guide.add_argument(
+        "--lock-static",
+        action="store_true",
+        help="save visible unedited MVS depth for reprojection",
+    )
     guide.add_argument("--start", type=float, help="zero-based source frame number")
     guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
     guide.add_argument(
@@ -992,6 +1037,7 @@ def main():
                 fade=args.fade,
                 bridge_mode=args.bridge_mode,
                 lock_strength=args.lock_strength,
+                static_strength=args.static_strength,
             )
         )
     elif args.command == "layout":
@@ -1012,7 +1058,9 @@ def main():
                 tuple(args.anchor_object[1:]),
                 segments=args.segments,
                 bridges=args.bridges,
-                lock_object=args.lock_object,
+                lock_object=args.lock_object[0] if args.lock_object else None,
+                extra_locks=tuple(args.lock_object[1:]),
+                lock_static=args.lock_static,
             )
         )
 

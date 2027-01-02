@@ -139,6 +139,8 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         anchor_object="tower",
         extra_anchors=("other",) if multi else (),
         lock_object="tower" if multi else None,
+        extra_locks=("other",) if multi else (),
+        lock_static=multi,
     )
     row = json.loads(path.read_text())[0]
     anchor = row["object_anchor"]
@@ -163,6 +165,11 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         assert other["name"] == "other"
         with np.load(out / other["masks"]) as data:
             second = data["visible"]
+        assert row["extra_locks"] == ["other"]
+        with np.load(out / "static-lock-1.npz") as saved:
+            assert np.array_equal(np.diff(saved["offsets"]), second.sum((1, 2)))
+        depth = np.load(out / "static-depth.npy", mmap_mode="r")
+        assert not depth[(visible | second).astype(bool)].any()
         assert second.any() and not (visible & second).any()
         union = (visible | second)[row["sample_indices"]]
         assert np.array_equal(

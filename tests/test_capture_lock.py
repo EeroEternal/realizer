@@ -80,3 +80,63 @@ def test_full_tower_evaluation_skips_duplicate_boundary(tmp_path):
     metrics = tower_metrics(images, images, lock_masks(tmp_path / "segment-001", 1))
     assert metrics["samples"] == 123
     assert metrics["max_px"] == 0
+
+
+def test_distinct_building_textures_and_segment_order(tmp_path):
+    for part in (1, 2):
+        make_part(tmp_path, part)
+        folder = tmp_path / f"segment-{part:03}"
+        path = folder / "manifest.json"
+        row = json.loads(path.read_text())[0]
+        added = row["edit"]["add"]
+        added["second"] = {**added["box"], "corner": [10, 0, 10]}
+        row["extra_locks"] = ["second"]
+        if part == 2:
+            row["lock_object"], row["extra_locks"] = "second", ["box"]
+        path.write_text(json.dumps([row]))
+        with np.load(folder / "static-lock.npz") as data:
+            np.savez(folder / "static-lock-1.npz", **{**data, "pixels": data["pixels"] + 10})
+    lock = StaticLock(tmp_path, 1)
+    ref = np.zeros((384, 640, 3), np.uint8)
+    ref[:, :5, 0] = 90
+    ref[:, 10:15, 1] = 170
+    lock.apply(ref, 0)
+    blank = np.zeros_like(ref)
+    out = lock.apply(blank, 1)
+    assert out[1, 2].tolist() == [90, 0, 0]
+    assert out[1, 12].tolist() == [0, 170, 0]
+    assert not out[2, 13].any()
+    with pytest.raises(ValueError, match="inconsistent"):
+        lock.apply(blank, 124)
+
+
+def test_measured_reprojection_rejects_holes_depth_edges_and_occlusion(tmp_path):
+    make_part(tmp_path, 1)
+    path = tmp_path / "segment-001" / "manifest.json"
+    row = json.loads(path.read_text())[0]
+    row.pop("lock_object")
+    row["lock_static"] = True
+    path.write_text(json.dumps([row]))
+    depth = np.lib.format.open_memmap(
+        path.parent / "static-depth.npy", mode="w+", shape=(124, 384, 640), dtype=np.float32
+    )
+    depth[:2, :8, :8] = 10
+    depth[0, 2, 2] = 0
+    depth[0, 5, 5] = 8
+    depth[1, 3, 3] = 0
+    depth[2, 0, 0] = np.nan
+    lock = StaticLock(tmp_path, 0, 0.5)
+    ref = np.zeros((384, 640, 3), np.uint8)
+    ref[:, :8, 0] = np.arange(8) * 20
+    lock.apply(ref, 0)
+    blank = np.zeros_like(ref)
+    out = lock.apply(blank, 1)
+    assert out[1, 5, 0] == 40
+    assert not out[1, 2].any()
+    assert not out[4, 5].any()
+    assert not out[3, 3].any()
+    assert not out[8:].any()
+    with pytest.raises(ValueError, match="invalid static depth"):
+        lock.apply(blank, 2)
+    with pytest.raises(ValueError, match="lock strength"):
+        join(path, tmp_path / "bad.mp4", static_strength=1.5)
