@@ -763,7 +763,7 @@ def run_lsp_repair(
             stop=stop,
             steps=opt_steps,
             max_delta=opt_max_delta,
-            goals=opt_goals,
+            goals=opt_goals if opt_goals is not None else LatentGoals(),
             audio_mask=audio_mask_cpu,
             device=device,
         )
@@ -773,44 +773,45 @@ def run_lsp_repair(
 
     # Decode video + audio via real FastH3 VAEs
     t_dec = time.perf_counter()
-    vid_lat = _unpack_video(pipe, chosen_pair[0].to(device=device, dtype=vae.dtype), ckpt.nlf, ckpt.lh, ckpt.lw)
-    lat_mean = torch.tensor(vae.config.latents_mean, device=device, dtype=vid_lat.dtype).view(1, -1, 1, 1, 1)
-    lat_std = torch.tensor(vae.config.latents_std, device=device, dtype=vid_lat.dtype).view(1, -1, 1, 1, 1)
-    vid = vae.decode(vid_lat * lat_std + lat_mean, return_dict=False)[0]
-    p_mean = torch.tensor(pipe.pixel_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    p_std = torch.tensor(pipe.pixel_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    rgb = np.clip(
-        ((vid.float() * p_std + p_mean).clamp(0, 1))[0].permute(1, 2, 3, 0).cpu().numpy() * 255.0,
-        0,
-        255,
-    ).astype(np.uint8)
+    with torch.no_grad():
+        vid_lat = _unpack_video(pipe, chosen_pair[0].to(device=device, dtype=vae.dtype), ckpt.nlf, ckpt.lh, ckpt.lw)
+        lat_mean = torch.tensor(vae.config.latents_mean, device=device, dtype=vid_lat.dtype).view(1, -1, 1, 1, 1)
+        lat_std = torch.tensor(vae.config.latents_std, device=device, dtype=vid_lat.dtype).view(1, -1, 1, 1, 1)
+        vid = vae.decode(vid_lat * lat_std + lat_mean, return_dict=False)[0]
+        p_mean = torch.tensor(pipe.pixel_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        p_std = torch.tensor(pipe.pixel_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        rgb = np.clip(
+            ((vid.float() * p_std + p_mean).clamp(0, 1))[0].permute(1, 2, 3, 0).cpu().numpy() * 255.0,
+            0,
+            255,
+        ).astype(np.uint8)
 
-    audio: np.ndarray | None = None
-    if audio_vae is not None and chosen_pair[1] is not None and chosen_pair[1].numel() > 0:
-        a_mean = torch.tensor(audio_vae.config.latents_mean, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
-        a_std = torch.tensor(audio_vae.config.latents_std, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
+        audio: np.ndarray | None = None
+        if audio_vae is not None and chosen_pair[1] is not None and chosen_pair[1].numel() > 0:
+            a_mean = torch.tensor(audio_vae.config.latents_mean, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
+            a_std = torch.tensor(audio_vae.config.latents_std, device=device, dtype=audio_vae.dtype).view(1, -1, 1)
 
-        def _dec_audio(rows_t: torch.Tensor) -> np.ndarray:
-            al = _unpack_audio(pipe, rows_t.to(device=device, dtype=audio_vae.dtype), ckpt.num_audio_latents)
-            w = audio_vae.decode(al * a_std + a_mean, return_dict=False)[0].float().cpu().numpy()
-            if w.ndim == 3:
-                w = w[:, 0, :]
-            return w
+            def _dec_audio(rows_t: torch.Tensor) -> np.ndarray:
+                al = _unpack_audio(pipe, rows_t.to(device=device, dtype=audio_vae.dtype), ckpt.num_audio_latents)
+                w = audio_vae.decode(al * a_std + a_mean, return_dict=False)[0].float().cpu().numpy()
+                if w.ndim == 3:
+                    w = w[:, 0, :]
+                return w
 
-        edit_wav = _dec_audio(chosen_pair[1])
-        if resolved_audio_window is not None and audio_crossfade_ms > 0:
-            ref_wav = _dec_audio(ref_pair[1])
-            sr = int(getattr(audio_vae.config, "sampling_rate", 32000))
-            audio = _splice_pcm_window(
-                ref_wav,
-                edit_wav,
-                frames=ckpt.video_shape[0],
-                audio_window=resolved_audio_window,
-                sample_rate=sr,
-                fade_ms=audio_crossfade_ms,
-            )
-        else:
-            audio = edit_wav
+            edit_wav = _dec_audio(chosen_pair[1])
+            if resolved_audio_window is not None and audio_crossfade_ms > 0:
+                ref_wav = _dec_audio(ref_pair[1])
+                sr = int(getattr(audio_vae.config, "sampling_rate", 32000))
+                audio = _splice_pcm_window(
+                    ref_wav,
+                    edit_wav,
+                    frames=ckpt.video_shape[0],
+                    audio_window=resolved_audio_window,
+                    sample_rate=sr,
+                    fade_ms=audio_crossfade_ms,
+                )
+            else:
+                audio = edit_wav
     decode_s = time.perf_counter() - t_dec
 
     peak_vram_gb = (

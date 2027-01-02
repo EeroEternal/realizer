@@ -1,0 +1,50 @@
+{
+  "title": "The last parcel",
+  "actors": {
+    "Lin": {"appearance": "Ferry pilot in orange"},
+    "Bo": {"appearance": "Harbor dispatcher in blue"}
+  },
+  "scenes": {
+    "pier": {
+      "title": "Pier 3",
+      "setting": "Harbor pier",
+      "previs_set": {
+        "layout": "pier",
+        "props": {
+          "parcel": {"center": [-1.55, -0.45, 0.32], "size": [0.75, 0.5, 0.64], "color": [0.99, 0.67, 0.12]}
+        }
+      }
+    },
+    "office": {
+      "title": "Dispatch office",
+      "setting": "Office overlooking the water",
+      "previs_set": {
+        "layout": "room",
+        "props": {
+          "parcel": {"center": [1.45, 1.4, 1.05], "size": [0.6, 0.45, 0.4], "color": [0.15, 0.58, 0.38]}
+        }
+      }
+    }
+  },
+  "shots": [
+    {
+      "scene": "pier", "duration": 4,
+      "prompt": "Lin slides the yellow parcel along the pier toward Bo.",
+      "camera": {"path": "locked", "lens_mm": 35},
+      "cast": {"Lin": {"start": [-1.55, 0.2, 0], "end": [0.35, 0.2, 0]}, "Bo": {"start": [1.65, 0.2, 0]}},
+      "prop_moves": {"parcel": [0.35, -0.45, 0.32]}
+    },
+    {
+      "scene": "office", "duration": 4,
+      "prompt": "Cut to the empty dispatch office. A green parcel rests on the table.",
+      "camera": {"path": "push", "lens_mm": 35}
+    },
+    {
+      "scene": "pier", "duration": 4, "resume_scene": true,
+      "prompt": "Back at the pier Lin passes the parcel to Bo, then steps away.",
+      "camera": {"path": "locked", "lens_mm": 35},
+      "cast": {"Lin": {"end": [-1.05, 0.2, 0]}, "Bo": {}},
+      "prop_moves": {"parcel": [1.65, -0.45, 0.32]}
+    }
+  ]
+}

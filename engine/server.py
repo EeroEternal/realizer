@@ -72,6 +72,14 @@ USE_FP8 = os.environ.get("H3_USE_FP8", "1") == "1"
 COMPILE_BLOCKS = os.environ.get("H3_COMPILE", "1") == "1"
 ENGINE_VERSION = "fast_h3_profiles_v1"
 
+# The optional CPU group handles only commands. Latents, model activations
+# and VAE tiles continue to use the default NCCL process group.
+_command_group = None
+
+
+def _command(objects):
+    dist.broadcast_object_list(objects, src=0, group=_command_group)
+
 
 class _MidPreviewAbort(Exception):
     """Internal control-flow signal when Phase 7 mid-preview aborts an unhealthy generation early."""
@@ -137,7 +145,7 @@ class DistributedVAEProxy(torch.nn.Module):
     def decode(self, latents: torch.Tensor, return_dict: bool = False):
         if self.world_size > 1:
             meta = (list(latents.shape), str(latents.dtype).replace("torch.", ""))
-            dist.broadcast_object_list([("VAE", meta, False)], src=0)
+            _command([("VAE", meta, False)])
             dist.broadcast(latents.contiguous(), src=0)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -478,7 +486,7 @@ class DistributedDiTProxy(torch.nn.Module):
                 "canonical_plan": canon_plan,
                 "sp_plan_digest": sp_digest,
             }
-            dist.broadcast_object_list([("STEP", meta, return_dict, step_ctrl)], src=0)
+            _command([("STEP", meta, return_dict, step_ctrl)])
             for t in tensors:
                 dist.broadcast(t.contiguous(), src=0)
             for et in extra_tensors:
@@ -553,7 +561,7 @@ def _mux_video_audio(video_frames: np.ndarray, audio: np.ndarray | None, fps: in
 def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMiniMaxH3, rank: int, world_size: int, device: torch.device) -> None:
     while True:
         obj = [None]
-        dist.broadcast_object_list(obj, src=0)
+        _command(obj)
         msg = obj[0]
         if msg == "STOP":
             break
@@ -632,11 +640,16 @@ def run_worker_loop(local_model: FastH3Transformer, local_vae: AutoencoderKLMini
 
 
 def main() -> None:
+    global _command_group
     dist.init_process_group(backend="nccl", timeout=datetime.timedelta(days=14))
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
+    if world_size > 1 and os.environ.get("H3_CPU_COMMANDS") == "1":
+        _command_group = dist.new_group(backend="gloo", timeout=datetime.timedelta(days=14))
+        if rank == 0:
+            print("[FastH3] Gloo command group ready", flush=True)
 
     if rank == 0:
         print(f"[FastH3] Loading transformer on {world_size} GPUs (FP8={USE_FP8}, compile={COMPILE_BLOCKS})...", flush=True)
@@ -671,7 +684,7 @@ def main() -> None:
             raise RuntimeError("incomplete multi-layer LoRA fusion")
         layer_kinds.append(kind)
     sp_group = dist.group.WORLD
-    fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device)
+    fast_tr = FastH3Transformer(base_tr, sp_group=sp_group, use_fp8=USE_FP8, compile_blocks=COMPILE_BLOCKS).to(device).eval()
     adaptive_available = False
     if ACTOR_PATH:
         from h3_layers import ReferenceMemory, load_actor
@@ -700,8 +713,18 @@ def main() -> None:
 
     print("[FastH3] Rank 0 loading ModularPipeline + TextEncoder + VAEs...", flush=True)
     pipe = MiniMaxH3ModularPipeline.from_pretrained(MODEL_ROOT, local_files_only=True)
+    te_max_mem = (
+        {0: "5GiB", **{i: "75GiB" for i in range(1, torch.cuda.device_count())}}
+        if (world_size == 1 and torch.cuda.device_count() > 1)
+        else None
+    )
     text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-        MODEL_ROOT, subfolder="text_encoder", torch_dtype=torch.bfloat16, device_map="balanced", local_files_only=True
+        MODEL_ROOT,
+        subfolder="text_encoder",
+        torch_dtype=torch.bfloat16,
+        device_map="balanced",
+        max_memory=te_max_mem,
+        local_files_only=True,
     )
     pipe.load_components(
         names=["tokenizer", "processor", "audio_vae", "scheduler", "audio_scheduler", "image_processor", "video_processor"],
@@ -752,11 +775,13 @@ def main() -> None:
             if world_size <= 1 or infer_lock.locked():
                 continue
             async with infer_lock:
-                await asyncio.to_thread(dist.broadcast_object_list, ["PING"], 0)
+                await asyncio.to_thread(_command, ["PING"])
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
-        hb = asyncio.create_task(_nccl_heartbeat()) if world_size > 1 else None
+        hb = None
+        if world_size > 1 and _command_group is None:
+            hb = asyncio.create_task(_nccl_heartbeat())
         try:
             yield
         finally:
@@ -766,6 +791,12 @@ def main() -> None:
                     await hb
                 except asyncio.CancelledError:
                     pass
+
+            if _command_group is not None:
+                # Graceful shutdown is initiated on rank zero after requests drain.
+                async with infer_lock:
+                    await asyncio.to_thread(_command, ["STOP"])
+                dist.destroy_process_group()
 
     app = FastAPI(title="FastH3 Standalone Engine", lifespan=_lifespan)
 

@@ -26,10 +26,10 @@ from .feedback import (
 )
 from .film_crew_audit import table_read
 from .film_mix import mix
-from .film_router import production_route
-from .film_previs_bob import find_bob
+from .film_previs_bob import find_bob, join_previews
 from .film_previs_bob import render as render_bob_previs
-from .film_project import Project, Shot
+from .film_previs_world import WorldShot, prepare_world, record_shot
+from .film_project import PrevisWorld, Project, Shot
 from .film_review import (
     DIRECTIONS,
     FrameIssue,
@@ -39,9 +39,17 @@ from .film_review import (
     optical_flow_flicker_check,
     review_frames,
 )
+from .film_router import production_route
 from .film_wardrobe import inspect_wardrobe
 from .film_writer import Production, write_project
-from .h3 import H3Client, H3Error, MockH3, OmniClient, SandArkClient, clamp_plan, is_local_sand
+from .h3 import (
+    H3Client,
+    H3Error,
+    MockH3,
+    OmniClient,
+    SandArkClient,
+    is_local_sand,
+)
 from .media import MediaError, extract_first_frame, extract_last_frame
 from .memory import FilmMemory
 from .studio import ShotQualityReport, inspect_clip
@@ -54,16 +62,24 @@ def save(path: Path, payload: dict) -> None:
     tmp.replace(path)
 
 
-def preview(shot: Shot, folder: Path, executable: str, *, engine: str = "auto") -> Path:
+def preview(shot: Shot, folder: Path, executable: str, *, engine: str = "auto",
+            world_shot: WorldShot | None = None, video: bool = False, fps: int = 24, fast: bool = False) -> Path:
     payload = {
         "out": str(folder.resolve()),
         **shot.model_dump(mode="json", include={"camera", "cast", "duration"}),
     }
     job = folder / "previs.json"
-    save(job, payload)
     use_bob = engine == "bob" or (
         engine == "auto" and "bob" in Path(executable).name.lower()
     )
+    for name, role in payload["cast"].items():
+        if world_shot:
+            role.update(world_shot.cast[name])
+        elif role["start"] is None:
+            role["start"] = [0, 0, 0]
+    if use_bob:
+        payload.update(stage=world_shot.stage if world_shot else {}, video=video, fps=fps, fast=fast)
+    save(job, payload)
     if use_bob:
         return render_bob_previs(payload, executable)
     script = Path(__file__).with_name("film_previs.py")
@@ -1220,9 +1236,40 @@ def _load_resumed_state(
         return {}, {}, _collect_unconfirmed_from(0)
 
     prior_project = prior.get("project") or {}
+    # Older reports predate Bob roll and stage layouts. Missing defaults must
+    # not invalidate otherwise reusable takes or trigger new provider requests.
+    for number, prior_shot in enumerate(prior_project.get("shots", [])):
+        if "prop_moves" not in prior_shot and number < len(project.shots):
+            # Pre-world reports materialized an omitted start as the origin.
+            # Keep Bob-generated anchors conservative: inherited poses may differ.
+            if previs_engine != "bob" or not prior_shot.get("use_previs"):
+                for actor, role in project.shots[number].cast.items():
+                    old = prior_shot.get("cast", {}).get(actor, {})
+                    if role.start is None and old.get("start") == [0, 0, 0]:
+                        old["start"] = None
+        prior_shot.setdefault("prop_moves", {})
+        prior_shot.setdefault("prop_drops", {})
+        for role in prior_shot.get("cast", {}).values():
+            role.setdefault("gait", "walk")
+            role.setdefault("carry", None)
+            role.setdefault("carry_pose", None)
+        if isinstance(prior_shot.get("camera"), dict):
+            prior_shot["camera"].setdefault("roll_deg", 0)
+    for prior_scene in prior_project.get("scenes", {}).values():
+        prior_scene.setdefault("previs_set", {"layout": "auto", "props": {}})
+        for prop in prior_scene["previs_set"].get("props", {}).values():
+            prop.setdefault("handle", False)
+    for actor in prior_project.get("actors", {}).values():
+        actor.setdefault("previs_rig", None)
+    if prior_project.get("previs_initial"):
+        prior_project["previs_initial"].setdefault("rigs", {})
+        for scene in prior_project["previs_initial"].get("scenes", {}).values():
+            for prop in scene.get("props", {}).values():
+                prop.setdefault("handle", False)
     curr_project = project.model_dump(mode="json")
     if (
-        prior_project.get("seed") != curr_project.get("seed")
+        prior_project.get("previs_initial") != curr_project.get("previs_initial")
+        or prior_project.get("seed") != curr_project.get("seed")
         or prior_project.get("story") != curr_project.get("story")
     ):
         return {}, {}, _collect_unconfirmed_from(0)
@@ -1316,6 +1363,9 @@ async def produce(
     vision: bool = False,
     blender: str | None = None,
     bob: str | None = None,
+    previs_video: bool = False,
+    previs_fps: int = 24,
+    previs_fast: bool = False,
     reuse: dict[int, dict] | None = None,
     strict_audit: bool = False,
     resume: bool = False,
@@ -1338,6 +1388,8 @@ async def produce(
             raise ValueError("MiniMax API key missing for selected shots")
         if "sand" in required and not settings.sand_api_key and not is_local_sand(settings):
             raise ValueError("Sand API key missing for selected shots")
+    if previs_video and not bob:
+        raise ValueError("previs video requires Bob")
     if blender and bob:
         raise ValueError("choose --bob or --blender, not both")
     if not vision and any(shot.min_identity is not None for shot in project.shots):
@@ -1533,13 +1585,18 @@ async def produce(
     state = project.story
     report["story"] = state.model_dump()
     try:
+        if bob:
+            world, steps = prepare_world(project, output, bob, save, previs_fps)
+            report["previs_state"] = str(output / "world" / "state.json")
         for i, shot in enumerate(project.shots):
             backend = routes[i]
             shot_settings = settings.model_copy(update={"h3_provider": backend})
             folder = output / f"shot-{i + 1:03}"
             folder.mkdir(exist_ok=resume)
             if bob:
-                stage = preview(shot, folder, bob, engine="bob")
+                stage = preview(shot, folder, bob, engine="bob", world_shot=steps[i],
+                                video=previs_video, fps=previs_fps, fast=previs_fast)
+                record_shot(world, steps[i], folder, save)
             elif blender:
                 stage = preview(shot, folder, blender, engine="blender")
             else:
@@ -1595,6 +1652,8 @@ async def produce(
                 "takes": [],
                 "previs": str(stage) if stage else None,
             }
+            if previs_video:
+                record["previs_video"] = str(folder / "previs.mp4")
             if initial_proposal is not None:
                 record["initial_proposal"] = initial_proposal.model_dump(mode="json")
             if vision:
@@ -1674,6 +1733,9 @@ async def produce(
             record["story_after"] = report["story"]
             picks.append(pick)
             checkpoint()
+        if previs_video:
+            join_previews(output, len(project.shots))
+            report["previs_video"] = str(output / "previs.mp4")
         master = output / "master.mp4"
         report["timeline"] = await asyncio.to_thread(mix, project, picks, master)
         final = await asyncio.to_thread(
@@ -1744,12 +1806,25 @@ def main() -> int:
         help="Bob executable for 3D previs (auto-detected if omitted)",
     )
     previs_exec.add_argument("--blender", help="Blender executable or Python with bpy installed")
+    cli.add_argument("--previs-state", type=Path, help="start Bob from a previous world/state.json")
+    cli.add_argument("--previs-video", action="store_true", help="also render Bob MP4s for each shot and the full timeline")
+    cli.add_argument("--previs-fps", type=int, help="Bob video frames per second (1-120, default 24)")
+    cli.add_argument("--previs-fast", action="store_true", help="use Bob rasterization for the MP4")
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--previs-only", action="store_true")
     mode.add_argument(
         "--plan-only", action="store_true", help="validate and export story without filming"
     )
     args = cli.parse_args()
+    if (args.previs_fast or args.previs_fps is not None) and not args.previs_video:
+        cli.error("--previs-fast and --previs-fps require --previs-video")
+    if args.previs_video or args.previs_state:
+        if args.blender or args.plan_only or args.dry_run:
+            cli.error("--previs-video and --previs-state require Bob rendering")
+        if args.previs_fps is not None and not 1 <= args.previs_fps <= 120:
+            cli.error("--previs-fps must be between 1 and 120")
+        args.bob = args.bob or "auto"
+    initial = PrevisWorld.model_validate_json(args.previs_state.read_bytes()) if args.previs_state else None
     limits = {
         key: getattr(args, key) for key in Production.model_fields if getattr(args, key) is not None
     }
@@ -1781,6 +1856,8 @@ def main() -> int:
             args.out / "brief.json",
             {"idea": args.idea, "writer": writer.llm_model, "limits": budget.model_dump()},
         )
+        if initial is not None:
+            project.previs_initial = initial
         save(args.out / "screenplay.json", script.model_dump(mode="json"))
         save(args.out / "project.json", project.model_dump(mode="json", exclude_defaults=True))
         outline = project.outline()
@@ -1796,6 +1873,8 @@ def main() -> int:
         if args.writer or limits:
             cli.error("writer and shot options require --idea")
         project = Project.load(args.project)
+        if initial is not None:
+            project.previs_initial = initial
     if args.plan_only:
         args.out.mkdir(parents=True, exist_ok=False)
         save(args.out / "outline.json", project.outline())
@@ -1811,10 +1890,18 @@ def main() -> int:
                 executable, engine = find_bob(), "bob"
             except FileNotFoundError:
                 executable, engine = "blender", "blender"
+        if engine == "bob":
+            world, steps = prepare_world(project, args.out, executable, save, args.previs_fps or 24)
         for i, shot in enumerate(project.shots, 1):
             folder = args.out / f"shot-{i:03}"
             folder.mkdir()
-            print(preview(shot, folder, executable, engine=engine))
+            print(preview(shot, folder, executable, engine=engine, world_shot=steps[i - 1] if engine == "bob" else None,
+                          video=args.previs_video, fps=args.previs_fps or 24, fast=args.previs_fast))
+            if engine == "bob":
+                record_shot(world, steps[i - 1], folder, save)
+        if args.previs_video:
+            join_previews(args.out, len(project.shots))
+            print(args.out / "previs.mp4")
     else:
         settings = Settings.from_env() if args.vision or args.route or args.provider == "omni" else Settings()
         if args.local_vision:
@@ -1843,6 +1930,9 @@ def main() -> int:
                     vision=args.vision or args.local_vision,
                     blender=args.blender,
                     bob=args.bob,
+                    previs_video=args.previs_video,
+                    previs_fps=args.previs_fps or 24,
+                    previs_fast=args.previs_fast,
                     strict_audit=args.strict_audit,
                     resume=args.resume,
                     auto_flow_qa=args.flow_qa,

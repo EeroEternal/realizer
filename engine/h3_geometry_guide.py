@@ -1,5 +1,6 @@
-"""Experimental FL2VA video guidance from a matched Blender render and visible tracks."""
+"""FL2VA guidance from a matched render and visible surface tracks."""
 
+import json
 from contextlib import contextmanager
 
 import torch
@@ -115,6 +116,60 @@ def structure_delta(delta, weights, patch_grid):
     )
 
 
+def move_features(guide, offsets, scale):
+    """Sample a donor's own time slice. XY offsets point from output to donor in latent cells."""
+    from torch.nn.functional import grid_sample
+
+    frames, height, width, _ = offsets.shape
+    h, w = height // 2, width // 2
+    source = (
+        guide.float()
+        .reshape(frames, h, w, 24, 2, 2)
+        .permute(0, 3, 1, 4, 2, 5)
+        .reshape(frames, 24, height, width)
+    )
+    y, x = torch.meshgrid(
+        torch.arange(height, device=guide.device),
+        torch.arange(width, device=guide.device),
+        indexing="ij",
+    )
+    cells = torch.stack((x, y), dim=-1)
+    uv = cells + 0.5 + offsets.float() * scale
+    grid = 2 * uv / uv.new_tensor([width, height]) - 1
+    sampled = grid_sample(
+        source, grid, mode="bilinear", padding_mode="border", align_corners=False
+    )
+    # Preserve the exact original value outside the moving region.
+    moved = torch.where((offsets != 0).any(dim=-1)[:, None], sampled, source)
+    return (
+        moved.reshape(frames, 24, h, 2, w, 2)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape_as(guide)
+    )
+
+
+def crossing_mix(regions, patch_grid, far, near):
+    """Interpolate by the distance of two visible centroids in 32px cells."""
+    if regions is None or regions.shape[1] != 2:
+        raise ValueError("crossing_mix requires exactly two named props")
+    h, w = patch_grid
+    y, x = torch.meshgrid(
+        torch.arange(h, device=regions.device),
+        torch.arange(w, device=regions.device),
+        indexing="ij",
+    )
+    coords = torch.stack((x, y), dim=-1).reshape(h * w, 2).float()
+    masses = regions.float().reshape(-1, h * w, 2).transpose(1, 2)
+    area = masses.sum(dim=-1, keepdim=True)
+    centers = (masses @ coords) / area.clamp_min(1e-8)
+    distance = (centers[:, 0] - centers[:, 1]).norm(dim=1)
+    # Flat near the crossing, smooth transition from three to six cells.
+    t = ((distance - 3) / 3).clamp(0, 1)
+    blend = near + (far - near) * (t * t * (3 - 2 * t))
+    blend = torch.where((area.squeeze(-1) > 0).all(dim=1), blend, far)
+    return blend.repeat_interleave(h * w).reshape(-1, 1)
+
+
 class LatentGuide:
     """Guide only target video rows, with a late free denoise phase."""
 
@@ -126,11 +181,21 @@ class LatentGuide:
         release=0.75,
         *,
         structure_mix=0.0,
+        crossing_structure_mix=None,
         patch_grid=None,
         plate_coverage=None,
         plate_strength=0.0,
         transport=None,
         transport_mix=0.0,
+        regions=None,
+        prop_regions=None,
+        prop_names=(),
+        prop_scales=None,
+        motion_offsets=None,
+        motion_scale=0.0,
+        actor_scale=1.0,
+        prop_scale=1.0,
+        background_scale=1.0,
     ):
         if (
             guide.ndim != 2
@@ -144,7 +209,11 @@ class LatentGuide:
             or not 0 < release <= 1
             or not 0 <= structure_mix <= 1
             or (
-                structure_mix
+                crossing_structure_mix is not None
+                and not 0 <= crossing_structure_mix <= 1
+            )
+            or (
+                (structure_mix or crossing_structure_mix is not None)
                 and (
                     guide.shape[1] != 96
                     or not isinstance(patch_grid, tuple)
@@ -207,10 +276,94 @@ class LatentGuide:
             moved = first[transport.clamp_min(0)].transpose(1, 2).reshape_as(guide)
             self.guide = guide.float().lerp(moved.float(), transport_mix)
             weights = weights * (transport >= 0).repeat(1, 24)
+        self.motion_offsets = motion_offsets
+        if motion_offsets is not None and (
+            not isinstance(patch_grid, tuple)
+            or len(patch_grid) != 2
+            or min(patch_grid) < 1
+            or guide.shape[1] != 96
+            or len(guide) % (patch_grid[0] * patch_grid[1])
+            or motion_offsets.shape
+            != (
+                len(guide) // (patch_grid[0] * patch_grid[1]),
+                2 * patch_grid[0],
+                2 * patch_grid[1],
+                2,
+            )
+            or not motion_offsets.is_floating_point()
+            or not motion_offsets.isfinite().all()
+            or motion_offsets[[0, -1]].count_nonzero()
+        ):
+            raise ValueError("invalid motion offsets")
+        if not 0 <= motion_scale <= 1:
+            raise ValueError("motion_scale must be in [0, 1]")
+        if motion_scale:
+            if motion_offsets is None or transport_mix:
+                raise ValueError(
+                    "motion_scale needs offsets and excludes first-frame transport"
+                )
+            self.guide = move_features(guide, motion_offsets, motion_scale)
+        self.regions = regions
+        scales = (actor_scale, prop_scale, background_scale)
+        if not all(0 <= value <= 1 for value in scales):
+            raise ValueError("region scales must be in [0, 1]")
+        if regions is not None and (
+            regions.shape != (len(guide), 2)
+            or not regions.is_floating_point()
+            or not regions.isfinite().all()
+            or (regions < 0).any()
+            or (regions.sum(dim=1) > 1).any()
+        ):
+            raise ValueError("invalid actor and prop coverage")
+        if prop_regions is not None and (
+            regions is None
+            or not isinstance(prop_names, (list, tuple))
+            or not prop_names
+            or not all(isinstance(k, str) and k for k in prop_names)
+            or len(set(prop_names)) != len(prop_names)
+            or prop_regions.shape != (len(guide), len(prop_names))
+            or not prop_regions.is_floating_point()
+            or (prop_regions < 0).any()
+            or not torch.equal(prop_regions.sum(dim=1), regions[:, 1])
+        ):
+            raise ValueError("invalid named prop coverage")
+        self.prop_regions = prop_regions
+        self.prop_names = tuple(prop_names)
+        if prop_scales is not None and (
+            not isinstance(prop_scales, dict)
+            or prop_regions is None
+            or set(prop_scales).difference(prop_names)
+            or any(
+                type(v) not in (float, int) or not 0 <= v <= 1
+                for v in prop_scales.values()
+            )
+        ):
+            raise ValueError(
+                "prop_scales require known props and numeric scales in [0, 1]"
+            )
+        if scales != (1, 1, 1) or prop_scales:
+            if regions is None:
+                raise ValueError("region scales require a guide with region coverage")
+            actor, prop = regions.split(1, dim=1)
+            background = (1 - actor - prop).clamp_min(0)
+            prop_weight = prop * prop_scale
+            if prop_scales:
+                factors = prop_regions.new_tensor(
+                    [prop_scales.get(k, prop_scale) for k in prop_names]
+                )
+                prop_weight = (prop_regions * factors).sum(dim=1, keepdim=True)
+            weights = weights * (
+                actor * actor_scale + prop_weight + background * background_scale
+            )
         self.weights = weights
         self.strength = strength
         self.release = release
         self.structure_mix = structure_mix
+        self.mix_rows = None
+        if crossing_structure_mix is not None:
+            self.mix_rows = crossing_mix(
+                prop_regions, patch_grid, structure_mix, crossing_structure_mix
+            )
         self.patch_grid = patch_grid
 
     def apply(self, predicted, noise, t):
@@ -223,10 +376,15 @@ class LatentGuide:
         fade = min(1.0, (self.release - t) / 0.15)
         amount = self.weights.to(predicted.device) * (self.strength * fade)
         target = noise.float().lerp(self.guide.to(predicted.device).float(), t)
-        if self.structure_mix:
+        if self.structure_mix or self.mix_rows is not None:
             delta = target - predicted.float()
             coarse = structure_delta(delta, amount.float(), self.patch_grid)
-            update = delta.lerp(coarse, self.structure_mix)
+            mix = (
+                self.structure_mix
+                if self.mix_rows is None
+                else self.mix_rows.to(delta.device)
+            )
+            update = delta.lerp(coarse, mix)
             return (predicted.float() + amount * update).to(predicted.dtype)
         return predicted.float().lerp(target, amount.float()).to(predicted.dtype)
 
@@ -290,6 +448,16 @@ def load_guide(path):
             f.get_tensor("weights"),
             plate_coverage=coverage,
             patch_grid=(height // 32, width // 32),
+            motion_offsets=f.get_tensor("motion_offsets")
+            if "motion_offsets" in keys
+            else None,
+            prop_regions=f.get_tensor("prop_regions")
+            if "prop_regions" in keys
+            else None,
+            prop_names=json.loads(meta.get("bob_props", "[]"))
+            if "prop_regions" in keys
+            else (),
+            regions=f.get_tensor("regions") if "regions" in keys else None,
             transport=f.get_tensor("transport") if "transport" in keys else None,
         )
 
@@ -307,19 +475,31 @@ def configure_guide(artifact, request, *, frames, height, width):
         "strength",
         "release",
         "structure_mix",
+        "crossing_structure_mix",
         "plate_strength",
         "transport_mix",
+        "actor_scale",
+        "motion_scale",
+        "prop_scale",
+        "prop_scales",
+        "background_scale",
     }:
         raise ValueError(
-            "expected geometry strength, release, structure_mix, plate_strength or transport_mix"
+            "expected geometry strength, release, structure_mix, plate_strength, transport_mix, motion_scale or region scales"
         )
-    if any(type(v) not in (float, int) for v in request.values()):
+    if any(
+        type(v) not in (float, int) for k, v in request.items() if k != "prop_scales"
+    ):
         raise ValueError("expected numeric geometry settings")
     return LatentGuide(
         base.guide,
         base.weights,
         plate_coverage=base.plate_coverage,
         transport=base.transport,
+        regions=base.regions,
+        prop_names=base.prop_names,
+        prop_regions=base.prop_regions,
+        motion_offsets=base.motion_offsets,
         patch_grid=(height // 32, width // 32),
         **request,
     )
@@ -328,6 +508,7 @@ def configure_guide(artifact, request, *, frames, height, width):
 @torch.no_grad()
 def main():
     import argparse
+    import hashlib
     import json
     from pathlib import Path
 
@@ -345,6 +526,11 @@ def main():
     parser.add_argument("--root", default="/models/MiniMax-H3")
     parser.add_argument("--row", type=int, default=-1)
     parser.add_argument(
+        "--donor-video",
+        type=Path,
+        help="encode a matched appearance video while keeping the manifest tracks",
+    )
+    parser.add_argument(
         "--with-transport",
         action="store_true",
         help="include the visible first-frame feature map",
@@ -353,13 +539,37 @@ def main():
     if args.output.exists():
         parser.error("choose a new output")
     row = json.loads(args.manifest.read_text())[args.row]
-    cap = cv2.VideoCapture(str(args.manifest.parent / row["video"]))
+    source = args.manifest.parent / row["video"]
+    donor_meta = {}
+    if args.donor_video:
+        original = cv2.VideoCapture(str(source))
+        try:
+            layout = tuple(
+                int(original.get(k))
+                for k in (
+                    cv2.CAP_PROP_FRAME_COUNT,
+                    cv2.CAP_PROP_FRAME_HEIGHT,
+                    cv2.CAP_PROP_FRAME_WIDTH,
+                )
+            )
+        finally:
+            original.release()
+        donor_meta["donor_sha256"] = hashlib.sha256(
+            args.donor_video.read_bytes()
+        ).hexdigest()
+    cap = cv2.VideoCapture(str(args.donor_video or source))
     try:
         frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         h, w = (
             int(cap.get(k))
             for k in (cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FRAME_WIDTH)
         )
+        if args.donor_video and (
+            (frames, h, w) != layout or abs(cap.get(cv2.CAP_PROP_FPS) - 24) > 0.01
+        ):
+            parser.error(
+                "expected a 24 fps donor matching the original frame count and resolution"
+            )
         if (
             not 120 <= frames <= 360
             or (frames - 5) % 17
@@ -367,7 +577,7 @@ def main():
             or h % 32
             or w % 32
         ):
-            parser.error("expected H3-sized Blender video with 17*n+5 frames")
+            parser.error("expected H3-sized guide video with 17*n+5 frames")
         shape = ((frames - 5) // 17 * 5 + 2, h // 32, w // 32)
         tensors = {"weights": geometry_weights(row["trajectory_tracks"], shape)}
         if args.with_transport:
@@ -404,6 +614,7 @@ def main():
         {"guide": guide, **tensors},
         str(args.output),
         metadata={
+            **donor_meta,
             "format_version": "realizer-geometry-1",
             "frames": str(frames),
             "height": str(h),
