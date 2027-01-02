@@ -1,0 +1,25 @@
+{
+  "title": "Pier delivery",
+  "actors": {"Lin": {"appearance": "Courier in an orange rain jacket carrying a small yellow case"}},
+  "scenes": {"pier": {"title": "Pier", "setting": "A wet wooden pier at sunrise, mist over the harbor"}},
+  "shots": [
+    {
+      "scene": "pier", "duration": 5, "takes": 1,
+      "prompt": "Lin walks steadily along the pier toward the ferry.",
+      "camera": {"movement": "track right at walking speed", "lens_mm": 35, "start": [-3,-9,1.5], "end": [-1,-9,1.5], "target": [0,0,1]},
+      "cast": {"Lin": {"start": [-3,0,0], "end": [-1,0,0]}}
+    },
+    {
+      "scene": "pier", "duration": 5, "takes": 1,
+      "prompt": "Lin keeps walking past the mooring posts, the case swinging gently.",
+      "camera": {"movement": "track right at walking speed", "lens_mm": 35, "start": [-1,-9,1.5], "end": [1,-9,1.5], "target": [0,0,1]},
+      "cast": {"Lin": {"start": [-1,0,0], "end": [1,0,0]}}
+    },
+    {
+      "scene": "pier", "duration": 5, "takes": 1,
+      "prompt": "Lin walks up to the boarding ramp and slows to a stop.",
+      "camera": {"movement": "track right at walking speed", "lens_mm": 35, "start": [1,-9,1.5], "end": [3,-9,1.5], "target": [0,0,1]},
+      "cast": {"Lin": {"start": [1,0,0], "end": [3,0,0]}}
+    }
+  ]
+}
