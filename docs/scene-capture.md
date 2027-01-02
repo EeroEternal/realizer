@@ -645,3 +645,49 @@ realizer-capture join data/take/sequence.json data/take-final.mp4 --clip finishe
 赤柱样例复用上节选中的 +1° 机位，按 24 fps 输出 247 帧，约 10.29 秒。第 124 帧正处于双船交会。两个引导段的边界 PNG、位姿、深度、点 ID、锚点、水面透明度和水面颜色样本完全一致。整段相机速度、加速度和加加速度峰值分别为 3.39、0.76、0.47。FastH3 两次独立生成，均采用种子 3103 和 8 步，未共享模型内部状态。
 
 在带水面后期的合并文件中，按 8 位 RGB 各通道绝对差取平均，第 124 到 125 帧的变化从直接拼接的 9.59 降至光流过渡的 2.93。接缝前后各 12 组相邻帧的中位数分别为 1.77 和 1.81。该指标只反映像素变化，不能证明生成视频的运动速度或外观完全连续。
+
+### FastH3 跨段参考
+
+从上节生成的分段引导开始，在首次编码前改用以下命令。已有的 `sweep.safetensors` 不会被覆盖。如果之前采用了单段编码，请将原文件另存，或在新目录重新生成引导。
+
+```bash
+out=data/take
+for part in "$out"/segment-*; do
+  python engine/h3_geometry_guide.py "$part/manifest.json" "$part/sweep.safetensors" \
+    --anchor-strength 1 --anchor-sweep --with-transport
+done
+unset H3_GEOMETRY_GUIDE
+export H3_GEOMETRY_SEQUENCE="$PWD/$out/sequence.json"
+```
+
+在该环境中启动 FastH3 FL2VA。服务启动时加载全部段，检查网格、段序和相邻边界 PNG。客户端按顺序向同一服务进程提交请求，每段 124 帧、640×384、24 fps。以下命令加入末帧参考，再对各段做水面后期和光流过渡。
+
+```bash
+out=data/take
+PYTHONPATH=. python examples/render_capture_sequence.py "$out/sequence.json" \
+  --url http://127.0.0.1:8003 --mix 0.65 --name continued
+for part in "$out"/segment-*; do
+  python -m realizer.film_finish "$part/continued.mp4" --water "$part" \
+    --water-reflection 1 --water-foam 0.85 --out "$part/carry-finished.mp4"
+done
+realizer-capture join "$out/sequence.json" data/take-continued.mp4 --clip carry-finished.mp4 --blend 8
+```
+
+客户端在 `extra_params.geometry_guide` 中按 1 起始的 `segment` 选择引导。需要衔接时，除最后一段外均请求 `capture_tail=true`，再将响应头 `X-H3-Continuation` 作为下一段的 `continuation`。同一标识可用于紧邻的下一段做多次对照。服务进程只保留最近四份记录，重启后失效。
+
+- `--mix` 对应 `boundary_mix`。服务校验原始首尾参考图后，将上段编码为 MP4 前的末帧 RGB 按指定比例混入本段首帧参考。
+- 实验参数 `--carry` 对应 `carry_strength`。取上段末尾视频潜变量与几何引导之差，沿本段可见点轨迹传播，在最后一步去噪时加入前四个潜帧，权重依次为 1、0.75、0.5、0.25。无对应点的区域不注入。
+- 两项范围均为 0–1，默认均为 0，此时各段独立生成。对照时用不同的 `--name`，避免覆盖已有视频。
+
+赤柱双船样例固定种子 3103 和 8 步。直接解码两段 FastH3 输出，比较上段末帧和下段第二帧的 8 位 RGB 平均绝对差，数值越小表示像素跳变越小。
+
+| 末帧参考比例 | 潜变量差值强度 | 接缝变化 |
+| ---: | ---: | ---: |
+| 0 | 0 | 9.72 |
+| 0 | 0.35 | 9.89 |
+| 0 | 0.80 | 10.68 |
+| 0.65 | 0 | 8.97 |
+| 1 | 0 | 9.29 |
+| 0.65 | 0.35 | 9.16 |
+
+对带水面后期、重新编码的成片单独测量，65% 末帧参考使直接拼接的接缝变化从 9.59 降至 8.84，叠加相同的 `--blend 8` 后从 2.93 降至 2.62。附近帧的变化中位数约为 1.83，接缝仍有残余跳变。该结果只覆盖一个机位的一处交会，不能据此推断其他镜头的最佳比例。

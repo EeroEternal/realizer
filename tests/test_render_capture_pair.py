@@ -50,3 +50,38 @@ def test_invalid_anchor(tmp_path):
         run(*args, anchors=[path, path])
     with pytest.raises(ValueError, match="640x384"):
         run(*args, anchors=[path, path], out=tmp_path / "style")
+
+
+def test_sequence_client_passes_only_adjacent_handles(tmp_path, monkeypatch):
+    from examples.render_capture_sequence import run as render_sequence
+
+    path = tmp_path / "sequence.json"
+    path.write_text(json.dumps({"segments": [{}, {}, {}]}))
+    for n in range(1, 4):
+        folder = tmp_path / f"segment-{n:03}"
+        folder.mkdir()
+        for frame in (1, 124):
+            Image.new("RGB", (640, 384), "blue").save(folder / f"frame{frame:03}.png")
+    posts = []
+
+    def request(req):
+        if req.url.path == "/health":
+            return httpx.Response(
+                200, json={"geometry_segments": 3, "geometry_grid": [124, 384, 640]}
+            )
+        posts.append(req.content)
+        n = len(posts)
+        headers = {"X-H3-Geometry-Guide": "on"}
+        if n < 3:
+            headers["X-H3-Continuation"] = f"handoff-{n}"
+        return httpx.Response(200, headers=headers, content=b"video")
+
+    client = httpx.Client(transport=httpx.MockTransport(request), base_url="http://test")
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    render_sequence(path, "http://test", "silent", mix=0.65, carry=0.35)
+    assert b"handoff" not in posts[0]
+    assert b"handoff-1" in posts[1]
+    assert b"handoff-2" in posts[2] and b"handoff-1" not in posts[2]
+    assert (tmp_path / "segment-003" / "continued.mp4").read_bytes() == b"video"
+    with pytest.raises(FileExistsError):
+        render_sequence(path, "http://test", "silent")

@@ -251,6 +251,35 @@ class LatentGuide:
         self.release = release
         self.structure_mix = structure_mix
         self.patch_grid = patch_grid
+        self.capture_tail = False
+        self.tail = None
+        self.carry = None
+
+    def continue_from(self, residual, strength):
+        """Advect the old shot's terminal error along the new shot's visible tracks."""
+        if self.transport is None or not 0 < strength <= 1:
+            raise ValueError("continuation needs transport and a positive strength")
+        patches = self.patch_grid[0] * self.patch_grid[1]
+        if residual.shape != (patches, 96) or not residual.isfinite().all():
+            raise ValueError("invalid continuation grid")
+        frames = min(4, len(self.guide) // patches - 1)
+        mapping = self.transport[: frames * patches]
+        src = residual.float().reshape(-1, 24, 4).transpose(1, 2).reshape(-1, 24)
+        moved = src[mapping.clamp_min(0)] * (mapping >= 0).unsqueeze(-1)
+        fade = 1 - torch.arange(frames, dtype=torch.float32) / frames
+        self.carry = moved.transpose(1, 2).reshape(-1, 96) * (
+            strength * fade.repeat_interleave(patches)[:, None]
+        )
+
+    def boundary_step(self, guided, t):
+        if t >= 1 - 1e-6:
+            if self.capture_tail:
+                patches = self.patch_grid[0] * self.patch_grid[1]
+                self.tail = guided[-patches:].detach().float().cpu() - self.guide[-patches:].float()
+            if self.carry is not None:
+                guided = guided.clone()
+                guided[: len(self.carry)] += self.carry.to(guided)
+        return guided
 
     def apply(self, predicted, noise, t):
         if noise.shape != self.guide.shape or predicted.shape != noise.shape:
@@ -284,7 +313,7 @@ class LatentGuide:
                 noise = sample.detach().clone()
             result = original(model_output, timestep, sample, return_dict=return_dict)
             t = 1.0 - float(scheduler.sigmas[scheduler.step_index])
-            guided = self.apply(result[0], noise, t)
+            guided = self.boundary_step(self.apply(result[0], noise, t), t)
             if return_dict:
                 result["prev_sample"] = guided
                 return result
