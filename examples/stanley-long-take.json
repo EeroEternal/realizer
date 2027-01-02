@@ -1,0 +1,20 @@
+{
+  "title": "Stanley waterfront",
+  "shots": [
+    {
+      "duration": 5, "takes": 1,
+      "camera": {"movement": "smooth drone flight", "lens_mm": 23.76},
+      "prompt": "An aerial approach to the green hills of Stanley, Hong Kong, under scattered clouds. Keep the shoreline and apartment blocks steady."
+    },
+    {
+      "duration": 5, "takes": 1,
+      "camera": {"movement": "continuous drone flight", "lens_mm": 23.76},
+      "prompt": "Continue over the harbor toward the beach, passing above anchored boats in daylight."
+    },
+    {
+      "duration": 5, "takes": 1,
+      "camera": {"movement": "continuous drone flight", "lens_mm": 23.76},
+      "prompt": "Approach the waterfront buildings and trees, keeping the sandy shore in view."
+    }
+  ]
+}

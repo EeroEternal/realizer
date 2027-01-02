@@ -1,0 +1,295 @@
+"""Capture a reusable static world and export a confidence-weighted H3 guide."""
+
+import argparse
+import json
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .film_capture_camera import (
+    FPS,
+    FRAMES,
+    HEIGHT,
+    WIDTH,
+    Survey,
+    import_world,
+    load_cloud,
+)
+from .film_capture_layout import export_layout
+from .media import ffmpeg_path
+
+
+def rasterize(xyz, projection, width=WIDTH, height=HEIGHT):
+    """Z-buffer undistorted points. Missing depth is zero and missing ID is -1."""
+    uvz = xyz @ projection[:, :3].T + projection[:, 3]
+    x, y, z = uvz.T
+    ids = np.flatnonzero((z > 0) & (x >= 0) & (x < width * z) & (y >= 0) & (y < height * z))
+    uv = uvz[ids, :2] / z[ids, None]
+    col, row = uv.astype(np.int32).T
+    # A ratio immediately inside the frustum may round up in float32.
+    np.minimum(col, width - 1, out=col)
+    np.minimum(row, height - 1, out=row)
+    pixel = row * width + col
+    depth = np.full(width * height, np.inf, z.dtype)
+    np.minimum.at(depth, pixel, z[ids])
+    front = z[ids] == depth[pixel]
+    index = np.full(width * height, -1, np.int32)
+    index[pixel[front]] = ids[front]
+    depth[index < 0] = 0
+    return depth.reshape(height, width), index.reshape(height, width)
+
+
+def visible_pairs(first, current, first_depth, score):
+    """Match identical frontmost point IDs only, at most one sample per 8px tile."""
+    ids = current.ravel()
+    target = np.flatnonzero(ids >= 0)
+    if not len(target):
+        return []
+    lookup = np.full(int(ids[target].max()) + 1, -1, np.int32)
+    lookup[ids[target]] = target
+    source = np.flatnonzero((first >= 0) & (first < len(lookup)))
+    dest = lookup[first.ravel()[source]]
+    keep = dest >= 0
+    source, dest = source[keep], dest[keep]
+    y, x = np.divmod(source, WIDTH)
+    v, u = np.divmod(dest, WIDTH)
+    # Pick textured, well-supported landmarks, without consulting the video being evaluated.
+    tile = (y // 8) * (WIDTH // 8) + x // 8
+    order = np.argsort(-score[y, x], kind="stable")
+    _, pos = np.unique(tile[order], return_index=True)
+    take = order[pos]
+    rows = np.column_stack(
+        (
+            (x + 0.5) / WIDTH,
+            (y + 0.5) / HEIGHT,
+            (u + 0.5) / WIDTH,
+            (v + 0.5) / HEIGHT,
+            first_depth[y, x],
+        )
+    )
+    return rows[take].tolist()
+
+
+def paint(index, cloud):
+    valid = index >= 0
+    rgb = np.full((*index.shape, 3), 127, np.uint8)
+    rgb[valid] = cloud["rgb"][index[valid]]
+    quality = np.zeros(index.shape, np.float32)
+    quality[valid] = cloud["confidence"][index[valid]]
+    # Fill only the RGB preview. Never invent depth, confidence or correspondences.
+    if valid.any() and not valid.all():
+        dist, labels = cv2.distanceTransformWithLabels(
+            (~valid).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        near = (~valid) & (dist <= 4)
+        palette = np.empty((valid.sum() + 1, 3), np.uint8)
+        palette[labels[valid]] = rgb[valid]
+        rgb[near] = palette[labels[near]]
+    return rgb, quality
+
+
+@contextmanager
+def encode(video):
+    cmd = [
+        ffmpeg_path(),
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{WIDTH}x{HEIGHT}",
+        "-r",
+        str(FPS),
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "15",
+        "-pix_fmt",
+        "yuv420p",
+        str(video),
+    ]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc, proc.stdin:
+        yield proc.stdin
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
+def save_boundary(out, i, image):
+    if not cv2.imwrite(str(out / f"frame{i + 1:03}.png"), image):
+        raise OSError("cannot save boundary frame")
+
+
+def reference(world: Path, source: Path, out: Path, start=None, segments=1):
+    """Resample actual source pixels on the same timeline and pinhole grid as the guide."""
+    meta = json.loads((world / "world.json").read_text())
+    survey = Survey(meta["poses"], meta["width"], meta["height"], meta["fps"])
+    if segments < 1:
+        raise ValueError("expected at least one segment")
+    start = survey.times[0] if start is None else start
+    # Adjacent 124-frame shots share one boundary. Round only at source decode.
+    intervals = (FRAMES - 1) * segments
+    survey.sample(start)
+    survey.sample(start + intervals * survey.fps / FPS)
+    times = start + np.arange(intervals + 1) * survey.fps / FPS
+    indices = np.rint(times).astype(int)
+    cap = cv2.VideoCapture(str(source))
+    try:
+        sx = cap.get(cv2.CAP_PROP_FRAME_WIDTH) / meta["width"]
+        sy = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) / meta["height"]
+        if (
+            not cap.isOpened()
+            or not np.isclose(sx, sy, rtol=0.002)
+            or not np.isclose(cap.get(cv2.CAP_PROP_FPS), survey.fps, rtol=0.001)
+        ):
+            raise ValueError("source must match calibrated aspect ratio and fps")
+        pose = next(iter(meta["poses"].values()))
+        original = np.array(
+            [[pose["f"] * sx, 0, pose["cx"] * sx], [0, pose["f"] * sy, pose["cy"] * sy], [0, 0, 1]]
+        )
+        maps = cv2.initUndistortRectifyMap(
+            original,
+            np.array([survey.k, 0, 0, 0]),
+            None,
+            survey.K,
+            (WIDTH, HEIGHT),
+            cv2.CV_32FC1,
+        )
+        out.mkdir(parents=True, exist_ok=False)
+        video = out / "reference.mp4"
+        # Decode sequentially so imprecise keyframe seeking cannot shift the anchors.
+        last = -1
+        with encode(video) as stream:
+            for i, target in enumerate(indices):
+                if target > last:
+                    for _ in range(target - last):
+                        if not cap.grab():
+                            raise ValueError("short source video")
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        raise ValueError("source frame decode failed")
+                    rectified = cv2.remap(frame, *maps, cv2.INTER_LINEAR)
+                    last = target
+                if i % (FRAMES - 1) == 0:
+                    save_boundary(out, i, rectified)
+                stream.write(cv2.cvtColor(rectified, cv2.COLOR_BGR2RGB).tobytes())
+    finally:
+        cap.release()
+    (out / "reference.json").write_text(
+        json.dumps(
+            {
+                "source_frames": indices.tolist(),
+                "boundaries": times[:: FRAMES - 1].tolist(),
+                "credit": meta.get("credit", ""),
+                "fps": FPS,
+            }
+        )
+    )
+    return video
+
+
+def render(world: Path, out: Path, start: float | None = None):
+    meta = json.loads((world / "world.json").read_text())
+    if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
+        raise ValueError("guide requires an imported world with dense MVS measurements")
+    survey = Survey(meta["poses"], meta["width"], meta["height"], meta["fps"])
+    camera = survey.path(survey.times[0] if start is None else start)
+    cloud = load_cloud(world / "mvs_cloud.npz", True)
+    xyz = np.ascontiguousarray(cloud["xyz"], dtype=np.float32)
+    if len(xyz) != meta["dense_points"]:
+        raise ValueError("dense cloud size differs from world metadata")
+    out.mkdir(parents=True, exist_ok=False)
+    samples = np.rint(np.linspace(0, FRAMES - 1, 37)).astype(int)
+    tracks, confidence, coverage = [], [], []
+    video = out / "guide.mp4"
+    with encode(video) as stream:
+        for i, rt in enumerate(camera["world_to_camera"]):
+            projection = (survey.K @ rt).astype(np.float32)
+            depth, index = rasterize(xyz, projection)
+            rgb, quality = paint(index, cloud)
+            coverage.append(float((index >= 0).mean()))
+            if i == 0:
+                first, first_depth = index, depth
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                score = cv2.cornerMinEigenVal(gray, 5) * quality
+            if i in samples:
+                if i:
+                    tracks.append(visible_pairs(first, index, first_depth, score))
+                grid = quality.reshape(HEIGHT // 32, 32, WIDTH // 32, 32).mean(axis=(1, 3))
+                confidence.append(grid.tolist())
+                np.savez(
+                    out / f"sample-{i:03}.npz", depth=depth, point_id=index, confidence=quality
+                )
+            if i in (0, FRAMES - 1):
+                save_boundary(out, i, rgb[:, :, ::-1])
+            stream.write(rgb.tobytes())
+    if min(coverage) == 0 or not all(tracks):
+        raise ValueError("insufficient common geometry for at least one guide sample")
+    row = {
+        "video": video.name,
+        "camera": camera,
+        "trajectory_tracks": tracks,
+        "tracks": tracks[-1],
+        "geometry_confidence": confidence,
+        "sample_indices": samples.tolist(),
+        "coverage": coverage,
+        "credit": meta.get("credit", ""),
+        "units": meta["units"],
+        "fps": FPS,
+        "prompt": "",
+    }
+    geometry = {
+        "K": camera["K"],
+        "world_to_camera": camera["world_to_camera"],
+        "width": WIDTH,
+        "height": HEIGHT,
+        "frames": FRAMES,
+        "duration": FRAMES / FPS,
+        "source_frames": camera["source_frames"],
+        "units": meta["units"],
+    }
+    (out / "geometry.json").write_text(json.dumps(geometry))
+    path = out / "manifest.json"
+    path.write_text(json.dumps([row]))
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True, dest="command")
+    capture = commands.add_parser("import")
+    capture.add_argument("source", type=Path)
+    capture.add_argument("out", type=Path)
+    capture.add_argument("--dense", type=Path, help="aligned mvs_cloud.npz")
+    layout = commands.add_parser("layout")
+    layout.add_argument("world", type=Path)
+    layout.add_argument("out", type=Path)
+    ref = commands.add_parser("reference")
+    ref.add_argument("world", type=Path)
+    ref.add_argument("source", type=Path)
+    ref.add_argument("out", type=Path)
+    ref.add_argument("--segments", type=int, default=1, help="number of contiguous 124-frame shots")
+    ref.add_argument("--start", type=float, help="zero-based source frame number")
+    guide = commands.add_parser("guide")
+    guide.add_argument("world", type=Path)
+    guide.add_argument("out", type=Path)
+    guide.add_argument("--start", type=float, help="zero-based source frame number")
+    args = parser.parse_args()
+    if args.command == "import":
+        print(import_world(args.source, args.out, args.dense))
+    elif args.command == "reference":
+        print(reference(args.world, args.source, args.out, args.start, args.segments))
+    elif args.command == "layout":
+        print(export_layout(args.world, args.out))
+    else:
+        print(render(args.world, args.out, args.start))
+
+
+if __name__ == "__main__":
+    main()
