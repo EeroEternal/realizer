@@ -339,3 +339,43 @@ PYTHONPATH=. python examples/eval_capture_boat.py "$out" "$out/guide.mp4" \
 |航线加权并增强和延长引导|89|3.87|0|76|
 
 航线加权多匹配两帧，检测偏差中位数略增。仅首尾帧也实现了遮挡，本例无法证明航线加权普遍改善运动。示例使用的点云预演仍有背景缺测和简化材质。
+
+### 船尾泡沫与平面倒影
+
+`examples/capture/boat-water.json` 沿用上一节的船体、航线和固定相机。可选的 `water` 需要设置 boats、water_z 并传入匹配的背景。bounds 是世界 XY 平面上水域的两个对角点，按下界和上界排列。示例中人为限定为 (−7, 20) 至 (68, 48)。切换场景时应重新选择水域，背景投影本身不能区分水和岸，也无法识别所有贴在背景上的停泊船只。
+
+每帧将背景像素射线与水面求交，排除范围外、前景占据和无法投影的像素。按历史船尾位置和瞬时航向生成向两侧扩散的波峰和中央泡沫，随船速改变强度，在 lifetime 秒内衰减。船被遮挡后，先前经过的水面仍可保留泡沫。将三维船体关于水面镜像，重新做深度投影，按水面位置和时间扰动倒影采样。foam 和 reflection 分别控制泡沫和倒影强度，范围 0 至 1。该近似用于预演，不包含流体求解、浮力反馈或建筑反射。默认不启用。
+
+```bash
+out=data/water1
+OPENBLAS_NUM_THREADS=1 realizer-capture guide data/stanley "$out" --start 360 \
+  --edit examples/capture/boat-water.json --background data/ref --anchor-object Launch
+python engine/h3_geometry_guide.py "$out/manifest.json" "$out/sweep.safetensors" \
+  --anchor-strength 1 --anchor-sweep
+```
+
+加载新的 sweep 引导后，用上一节相同的种子、提示和参数生成对照。第一组仍使用原版首尾帧，第二组同步更新首尾帧，第三组再增强并延长引导。
+
+```bash
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 \
+  --anchors data/boat1/frame001.png data/boat1/frame124.png --out data/water-guide
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 --out data/water-sweep
+python examples/render_capture_pair.py "$out" boat --url http://127.0.0.1:8003 \
+  --strength 0.95 --release 0.88 --out data/water-strong
+PYTHONPATH=. python examples/eval_capture_water.py data/boat1 "$out" \
+  --pair data/boat-sweep/generated.mp4 data/water-guide/generated.mp4 \
+  --pair data/boat-sweep/generated.mp4 data/water-sweep/generated.mp4 \
+  --pair data/boat-strong/generated.mp4 data/water-strong/generated.mp4
+```
+
+water.npz 的 alpha 形状为 124×384×640×2，uint8 两通道依次为倒影和泡沫的不透明度。只在 RGB 层应用，先倒影后泡沫。实测 37 个采样时刻的点 ID、深度、置信度和背景掩码与原版逐项相同，轨迹与权重输入也相同。完全遮挡的第 53–62 帧倒影像素数为零。该遮挡检查针对预演。
+
+排除首尾两帧，只统计目标通道 alpha 至少 32、另一通道小于 32 的位置。将预演开关效果后的亮度差记作 x，同位置的成片亮度差记作 y。表中增益按 Σxy / Σx² 计算。它测量成片对预演变化的响应，可能受船体偏移和压缩影响，不能解读为物理准确率。泡沫和倒影分别有 13,050 和 10,052 个像素样本。
+
+|成片方案|泡沫增益|倒影增益|顶棚匹配帧数 / 112|匹配偏差中位数 px|
+|---|---:|---:|---:|---:|
+|只更新引导|0.149|−0.002|90|3.73|
+|同步更新引导和首尾帧|0.689|0.024|92|3.42|
+|同步更新并增强和延长引导|0.723|0.073|92|3.58|
+
+前两组与常规航线加权原版比较，第三组与强引导原版比较。三版完全遮挡期间均未检出亮青色顶棚。本例选择同步首尾帧的常规引导，顶棚偏差较小且可见尾流。强引导下泡沫增益略高。三版的船体倒影响应都较弱。数据来自单个机位和种子 3103。

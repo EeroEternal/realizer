@@ -79,6 +79,19 @@ class Boat(Spec):
         return self
 
 
+class Water(Spec):
+    bounds: tuple[tuple[float, float], tuple[float, float]]
+    foam: float = Field(default=0.9, ge=0, le=1)
+    reflection: float = Field(default=0.45, ge=0, le=1)
+    lifetime: Positive = Field(default=3, le=30)
+
+    @model_validator(mode="after")
+    def ascending(self):
+        if np.any(np.array(self.bounds[0]) >= self.bounds[1]):
+            raise ValueError("water bounds must be ascending")
+        return self
+
+
 class Edit(Spec):
     camera: CameraMove = Field(default_factory=CameraMove)
     boats: dict[str, Boat] = Field(default_factory=dict)
@@ -89,6 +102,7 @@ class Edit(Spec):
     plate_box: tuple[Vec, Vec] | None = None
     min_density: float = Field(default=0, ge=0, le=1)
     water_z: float | None = None
+    water: Water | None = None
     sun: Sun | None = None
     gain: tuple[Positive, Positive, Positive] = (1, 1, 1)
 
@@ -96,6 +110,8 @@ class Edit(Spec):
     def check_ids(self):
         if self.plate_box and np.any(np.array(self.plate_box[0]) >= self.plate_box[1]):
             raise ValueError("plate_box needs ascending lower and upper bounds")
+        if self.water and not self.boats:
+            raise ValueError("water effects require boats")
         if self.boats and self.water_z is None:
             raise ValueError("boat routes require water_z")
         names = [*self.remove, *self.move, *self.add, *self.boats]

@@ -23,6 +23,7 @@ from .film_capture_camera import (
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
 from .film_capture_texture import bind_texture, filter_texture
+from .film_capture_water import shade_water
 from .media import ffmpeg_path
 
 
@@ -232,6 +233,11 @@ def render(
     cloud = load_cloud(world / "mvs_cloud.npz", True)
     if len(cloud["xyz"]) != meta["dense_points"]:
         raise ValueError("dense cloud size differs from world metadata")
+    water = edit.water if edit else None
+    if water and not background:
+        raise ValueError("water effects require a background plate")
+    if water:
+        water_layers = np.zeros((FRAMES, HEIGHT, WIDTH, 2), np.uint8)
     if background and not edit:
         edit = Edit()
     original_camera = camera
@@ -315,6 +321,8 @@ def render(
                     texture,
                     additional_views(),
                 )
+                if motions and texture_views:
+                    position_boats(xyz, motions, edit, 0)
                 np.savez_compressed(out / "texture.npz", **binding)
                 bound = np.zeros(len(xyz), bool)
                 bound[binding["point_id"]] = True
@@ -342,6 +350,18 @@ def render(
                 quality[moving] = cloud["confidence"][index[moving]]
                 if mask is not None:
                     mask[moving] = False
+            if water:
+                water_layers[i] = shade_water(
+                    rgb,
+                    mask,
+                    projection,
+                    edit,
+                    motion_poses,
+                    xyz[static_count:],
+                    cloud["rgb"][static_count:],
+                    rasterize,
+                    FPS,
+                )
             if edit:
                 seen = index[index >= 0]
                 counts = np.bincount(cloud["object_id"][seen], minlength=len(changes) + 1)
@@ -392,6 +412,9 @@ def render(
         "prompt": "",
     }
     if edit:
+        if water:
+            np.savez_compressed(out / "water.npz", alpha=water_layers)
+            row["water_effects"] = {"file": "water.npz", "channels": ["reflection", "foam"]}
         if motions:
             row["boat_poses_xyz_yaw_rad"] = motion_poses
         row["edit"] = edit.model_dump()
