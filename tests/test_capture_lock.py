@@ -140,3 +140,100 @@ def test_measured_reprojection_rejects_holes_depth_edges_and_occlusion(tmp_path)
         lock.apply(blank, 2)
     with pytest.raises(ValueError, match="lock strength"):
         join(path, tmp_path / "bad.mp4", static_strength=1.5)
+
+
+def test_keyframes_fill_only_missing_samples_across_parts(tmp_path):
+    for part in (1, 2):
+        make_part(tmp_path, part)
+        folder = tmp_path / f"segment-{part:03}"
+        path = folder / "manifest.json"
+        row = json.loads(path.read_text())[0]
+        row["lock_static"] = True
+        path.write_text(json.dumps([row]))
+        depth = np.lib.format.open_memmap(
+            folder / "static-depth.npy", mode="w+", shape=(124, 384, 640), dtype=np.float32
+        )
+        depth[:2, 10:20, :10] = 10
+        depth[0, 11, 1] = 0
+        depth[1, 15, 5] = 0
+        if part == 2:
+            depth[1, 18, 8] = 4
+    lock = StaticLock(tmp_path, 0.5, 0.5)
+    blank = np.zeros((384, 640, 3), np.uint8)
+    lock.add_key(blank + 100, 0)
+    lock.add_key(blank + 200, 124)
+    lock.apply(blank, 0)
+    out = lock.apply(blank, 1)
+    assert out[0, 1, 0] == 100  # first-view facade hole
+    assert out[1, 2, 0] == 50  # first view wins, no double blend
+    assert out[2, 3, 0] == 0  # currently occluded
+    assert out[11, 2, 0] == 50  # extra measured view uses half strength
+    assert out[13, 3, 0] == 50
+    assert out[15, 5, 0] == 0
+    lock.fallback_scale = 1
+    assert lock.apply(blank, 1)[11, 2, 0] == 100
+    with pytest.raises(ValueError, match="fallback scale"):
+        StaticLock(tmp_path, 1, 1, fallback_scale=1.5)
+
+
+def test_join_keyframe_validation_and_shared_boundary(tmp_path, monkeypatch):
+    from realizer import film_capture
+
+    info = {
+        "fps": 24,
+        "frames": 247,
+        "segments": [],
+        "bridges": [{"start": 62, "end": 185, "manifest": "bridge-001/manifest.json"}],
+    }
+    for i in range(2):
+        make_part(tmp_path, i + 1)
+        info["segments"].append(
+            {
+                "start": 123 * i,
+                "end": 123 * (i + 1),
+                "manifest": f"segment-{i + 1:03}/manifest.json",
+            }
+        )
+    seq = tmp_path / "sequence.json"
+    seq.write_text(json.dumps(info))
+    target = tmp_path / "out.mp4"
+    for keys in ([0], [-1], [247], [90, 80], [123, 123]):
+        with pytest.raises(ValueError, match="keyframes"):
+            join(seq, target, lock_strength=1, lock_keyframes=keys)
+    with pytest.raises(ValueError, match="keyframes"):
+        join(seq, target, lock_keyframes=[123])
+
+    def frames(path):
+        value = {"segment-001": 40, "segment-002": 70, "bridge-001": 150}[path.parent.name]
+        for _ in range(124):
+            yield np.full((384, 640, 3), value, np.uint8)
+
+    seen = []
+    original = StaticLock.add_key
+
+    def record(self, frame, index):
+        seen.append((index, int(frame[0, 0, 0])))
+        original(self, frame, index)
+
+    monkeypatch.setattr(film_capture, "read_segment", frames)
+    monkeypatch.setattr(StaticLock, "add_key", record)
+    join(seq, target, bridge_clip="guide.mp4", lock_strength=1, lock_keyframes=[123, 246])
+    assert seen == [(0, 40), (123, 150), (246, 70)]
+
+
+def test_building_first_visible_in_later_key(tmp_path):
+    make_part(tmp_path, 1)
+    path = tmp_path / "segment-001" / "static-lock.npz"
+    with np.load(path) as saved:
+        first = saved["offsets"][1]
+        offsets = np.maximum(saved["offsets"] - first, 0)
+        pixels, ids = saved["pixels"][first:], saved["ids"][first:]
+    np.savez(path, pixels=pixels, ids=ids, offsets=offsets)
+    blank = np.zeros((384, 640, 3), np.uint8)
+    with pytest.raises(ValueError, match="visible"):
+        StaticLock(tmp_path, 1).apply(blank, 0)
+    lock = StaticLock(tmp_path, 1)
+    lock.add_key(blank, 0)
+    lock.add_key(blank + 220, 123)
+    assert lock.apply(blank, 0) is blank
+    assert lock.apply(blank, 1)[0, 1, 0] == 220

@@ -845,12 +845,14 @@ def join(
     bridge_mode="fade",
     lock_strength=0.0,
     static_strength=0.0,
+    lock_keyframes=(),
+    static_fallback_scale=0.5,
 ):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
     if not 0 <= lock_strength <= 1 or not 0 <= static_strength <= 1:
         raise ValueError("expected lock strength in [0,1]")
     lock = (
-        StaticLock(sequence.parent, lock_strength, static_strength)
+        StaticLock(sequence.parent, lock_strength, static_strength, static_fallback_scale)
         if lock_strength or static_strength
         else None
     )
@@ -874,10 +876,15 @@ def join(
     if out.exists():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    overlays = bridge_frames(sequence.parent, info, bridge_clip, fade)
-    with TemporaryDirectory(dir=out.parent) as tmp, closing(overlays):
-        video = Path(tmp) / "joined.mp4"
-        with encode(video, info.get("credit", "")) as stream:
+    if lock_keyframes and (
+        lock is None
+        or any(type(i) is not int or not 0 < i < info["frames"] for i in lock_keyframes)
+        or list(lock_keyframes) != sorted(set(lock_keyframes))
+    ):
+        raise ValueError("lock keyframes require an active lock and increasing, in-range indices after 0")
+
+    def assemble(consume):
+        with closing(bridge_frames(sequence.parent, info, bridge_clip, fade)) as overlays:
             overlay = next(overlays) if bridge_clip is not None else None
             index = 0
 
@@ -887,10 +894,8 @@ def join(
                     _, other, weight = overlay
                     frame = blend_bridge(frame, other, weight, bridge_mode)
                     overlay = next(overlays, None)
-                if lock is not None:
-                    frame = lock.apply(frame, index)
+                consume(frame, index)
                 index += 1
-                stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
 
             tail = []
             for n, part in enumerate(parts):
@@ -920,6 +925,27 @@ def join(
                             tail.append(img)
                         else:
                             emit(img)
+
+    if lock_keyframes:
+        # Sample the same blended frames as the final pass, before any lock is applied.
+        wanted = {0, *lock_keyframes}
+
+        def capture(frame, index):
+            if index in wanted:
+                lock.add_key(frame, index)
+
+        assemble(capture)
+
+    with TemporaryDirectory(dir=out.parent) as tmp:
+        video = Path(tmp) / "joined.mp4"
+        with encode(video, info.get("credit", "")) as stream:
+
+            def write(frame, index):
+                if lock is not None:
+                    frame = lock.apply(frame, index)
+                stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
+
+            assemble(write)
         out.hardlink_to(video)
     return out
 
@@ -960,13 +986,26 @@ def main():
         "--lock-strength",
         type=float,
         default=0,
-        help="reproject a generated building from the first frame, 0–1",
+        help="reproject selected generated buildings, 0–1",
     )
     assemble.add_argument(
         "--static-strength",
         type=float,
         default=0,
-        help="reproject measured static surfaces from frame one, 0–1",
+        help="reproject measured static surfaces, 0–1",
+    )
+    assemble.add_argument(
+        "--lock-keyframe",
+        action="append",
+        type=int,
+        default=[],
+        help="additional zero-based joined frame for uncovered surfaces (repeat in increasing order)",
+    )
+    assemble.add_argument(
+        "--static-fallback-scale",
+        type=float,
+        default=0.5,
+        help="multiply measured surface strength for additional keys by this factor (0, 1]",
     )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
@@ -1038,6 +1077,8 @@ def main():
                 bridge_mode=args.bridge_mode,
                 lock_strength=args.lock_strength,
                 static_strength=args.static_strength,
+                lock_keyframes=args.lock_keyframe,
+                static_fallback_scale=args.static_fallback_scale,
             )
         )
     elif args.command == "layout":
