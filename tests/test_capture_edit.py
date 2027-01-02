@@ -138,6 +138,7 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
         background=ref,
         anchor_object="tower",
         extra_anchors=("other",) if multi else (),
+        lock_object="tower" if multi else None,
     )
     row = json.loads(path.read_text())[0]
     anchor = row["object_anchor"]
@@ -151,6 +152,12 @@ def test_full_render_preserves_provenance_and_leaves_background_unsupported(tmp_
     )
     assert row["visibility"][0]["objects"]["tower"] > 0
     if multi:
+        assert row["lock_object"] == "tower"
+        with np.load(out / "static-lock.npz") as saved:
+            assert np.array_equal(np.diff(saved["offsets"]), visible.sum((1, 2)))
+            assert np.array_equal(
+                saved["pixels"][: saved["offsets"][1]], np.flatnonzero(visible[0])
+            )
         assert row["object_ids"] == {"1": "tower", "2": "other"}
         (other,) = row["additional_anchors"]
         assert other["name"] == "other"

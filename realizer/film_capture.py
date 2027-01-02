@@ -23,6 +23,7 @@ from .film_capture_camera import (
 )
 from .film_capture_edit import Edit, camera_path, edit_scene
 from .film_capture_layout import export_layout, write_layout
+from .film_capture_lock import StaticLock
 from .film_capture_plan import motion_peaks, plan_camera, target_visibility, violations
 from .film_capture_texture import bind_texture, filter_texture
 from .film_capture_water import FOAM_RGB, shade_water
@@ -233,6 +234,7 @@ def render(
     extra_anchors: tuple[str, ...] = (),
     segments: int = 1,
     bridges: bool = False,
+    lock_object: str | None = None,
 ):
     meta = json.loads((world / "world.json").read_text())
     if meta["schema"] != "realizer.capture.v1" or not meta["dense_points"]:
@@ -266,6 +268,11 @@ def render(
             source_xyz = source_xyz[~cloud["plate_region"]]
         if not (edit.auto_frame or edit.refine_orbit):
             camera = camera_path(camera, edit.camera, objects, boats=edit.boats)
+    if lock_object is not None:
+        if not edit or lock_object not in edit.add:
+            raise ValueError("static lock requires an added building")
+        owner = list(changes).index(lock_object) + 1
+        building_ids = np.flatnonzero(cloud["object_id"] == owner)
     static_count = len(cloud["xyz"])
     motions = attach_boats(edit, cloud, changes) if edit and edit.boats else {}
     motion_poses = []
@@ -353,6 +360,7 @@ def render(
         nonlocal binding, bound, last_frame
         water_passes = []
         boxes = []
+        lock_pixels, lock_ids, offsets = [], [], [0]
         additional = {name: (list(changes).index(name) + 1, [], []) for name in extra_anchors}
         out.mkdir(parents=True, exist_ok=False)
         if edit:
@@ -371,6 +379,13 @@ def render(
                 projection = (survey.K @ rt).astype(np.float32)
                 frame = offset + i
                 depth, index, static, rejected, poses = project(frame, projection)
+                if lock_object is not None:
+                    pixels = np.flatnonzero(
+                        (index >= building_ids[0]) & (index <= building_ids[-1])
+                    )
+                    lock_pixels.append(pixels.astype(np.int32))
+                    lock_ids.append((index.ravel()[pixels] - building_ids[0]).astype(np.int32))
+                    offsets.append(offsets[-1] + len(pixels))
                 new_frame = frame > last_frame
                 if new_frame:
                     last_frame = frame
@@ -500,6 +515,14 @@ def render(
             row["camera_motion"] = motion_peaks(camera)
         if segments > 1:
             row["sequence"] = {"start": offset, "frames": intervals + 1}
+        if lock_object is not None:
+            row["lock_object"] = lock_object
+            np.savez_compressed(
+                out / "static-lock.npz",
+                pixels=np.concatenate(lock_pixels),
+                ids=np.concatenate(lock_ids),
+                offsets=offsets,
+            )
         if plan and segments == 1:
             row["camera_plan"] = plan
         if edit:
@@ -798,8 +821,12 @@ def join(
     bridge_clip=None,
     fade=24,
     bridge_mode="fade",
+    lock_strength=0.0,
 ):
     """Assemble silent 124-frame renders, keeping exactly one copy of each seam."""
+    if not 0 <= lock_strength <= 1:
+        raise ValueError("expected lock strength in [0,1]")
+    lock = StaticLock(sequence.parent, lock_strength) if lock_strength else None
     if bridge_mode not in BRIDGE_MODES:
         raise ValueError("unknown bridge mode")
     if bridge_mode != "fade" and bridge_clip is None:
@@ -833,6 +860,8 @@ def join(
                     _, other, weight = overlay
                     frame = blend_bridge(frame, other, weight, bridge_mode)
                     overlay = next(overlays, None)
+                if lock is not None:
+                    frame = lock.apply(frame, index)
                 index += 1
                 stream.write(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).tobytes())
 
@@ -900,6 +929,12 @@ def main():
         default="fade",
         help="plain fade, detail recovery, or motion alignment with detail recovery",
     )
+    assemble.add_argument(
+        "--lock-strength",
+        type=float,
+        default=0,
+        help="reproject a generated building from the first frame, 0–1",
+    )
     assemble.add_argument("--fade", type=int, default=24, help="bridge fade length on each side")
     assemble.add_argument("--clip", default="guide.mp4", help="MP4 filename inside every segment")
     guide = commands.add_parser("guide")
@@ -911,6 +946,7 @@ def main():
     guide.add_argument(
         "--bridges", action="store_true", help="also render a guide centered on each seam"
     )
+    guide.add_argument("--lock-object", help="save visible surface samples of this added building")
     guide.add_argument("--start", type=float, help="zero-based source frame number")
     guide.add_argument("--edit", type=Path, help="non-destructive JSON camera and world edits")
     guide.add_argument(
@@ -955,6 +991,7 @@ def main():
                 bridge_clip=args.bridge_clip,
                 fade=args.fade,
                 bridge_mode=args.bridge_mode,
+                lock_strength=args.lock_strength,
             )
         )
     elif args.command == "layout":
@@ -975,6 +1012,7 @@ def main():
                 tuple(args.anchor_object[1:]),
                 segments=args.segments,
                 bridges=args.bridges,
+                lock_object=args.lock_object,
             )
         )
 

@@ -36,6 +36,32 @@ def color_drift(samples):
     }
 
 
+def lock_masks(folder, start):
+    with np.load(folder / "static-lock.npz") as archive:
+        offsets, pixels = archive["offsets"], archive["pixels"]
+    for i in range(start, FRAMES):
+        target = np.zeros((HEIGHT, WIDTH), np.uint8)
+        target.ravel()[pixels[offsets[i] : offsets[i + 1]]] = 1
+        yield i, target
+
+
+def tower_metrics(images, guide, masks):
+    distances, correlations = [], []
+    for i, target in masks:
+        x, y, w, h = cv2.boundingRect(target)
+        if w and h:
+            match = appearance_offset(images[i], target, guide[i][y : y + h, x : x + w])
+            if match is not None:
+                distances.append(match[0])
+                correlations.append(match[1])
+    return {
+        "samples": len(distances),
+        "median_px": float(np.median(distances)) if distances else None,
+        "max_px": max(distances, default=None),
+        "median_correlation": float(np.median(correlations)) if correlations else None,
+    }
+
+
 def segment_metrics(folder, images):
     row = json.loads((folder / "manifest.json").read_text())[0]
     anchors = {row["object_anchor"]["name"]: "object-anchor.npz"}
@@ -62,23 +88,18 @@ def segment_metrics(folder, images):
     with np.load(folder / "provenance.npz") as archive:
         owners = archive["object_id"]
     tower = next(int(k) for k, v in row["object_ids"].items() if v == "Pier_tower")
-    distances, correlations = [], []
-    for i in row["sample_indices"][1:-1]:
-        with np.load(folder / f"sample-{i:03}.npz") as archive:
-            ids = archive["point_id"]
-        target = ((ids >= 0) & (owners[ids.clip(min=0)] == tower)).astype(np.uint8)
-        x, y, w, h = cv2.boundingRect(target)
-        if w and h:
-            match = appearance_offset(images[i], target, guide[i][y : y + h, x : x + w])
-            if match is not None:
-                distances.append(match[0])
-                correlations.append(match[1])
-    result["tower"] = {
-        "samples": len(distances),
-        "median_px": float(np.median(distances)) if distances else None,
-        "max_px": max(distances, default=None),
-        "median_correlation": float(np.median(correlations)) if correlations else None,
-    }
+
+    def samples():
+        for i in row["sample_indices"][1:-1]:
+            with np.load(folder / f"sample-{i:03}.npz") as archive:
+                ids = archive["point_id"]
+            yield i, ((ids >= 0) & (owners[ids.clip(min=0)] == tower)).astype(np.uint8)
+
+    result["tower"] = tower_metrics(images, guide, samples())
+    if row.get("lock_object") == "Pier_tower":
+        # The first frame of each subsequent part was counted in the previous part.
+        start = int(row["sequence"]["start"] != 0)
+        result["tower_full"] = tower_metrics(images, guide, lock_masks(folder, start))
     mid = FRAMES // 2
     with np.load(folder / f"sample-{mid:03}.npz") as archive:
         return result, static_colors(archive["point_id"], owners, images[mid])
