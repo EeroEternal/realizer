@@ -125,15 +125,27 @@ class Keyframe:
     quality: np.ndarray | None
 
 
+def depth_interior(depth):
+    """Keep complete 3x3 neighborhoods on a single measured depth layer."""
+    low = cv2.erode(depth, None)
+    high = cv2.dilate(depth, None)
+    return (low > 0) & (high - low <= 0.02 * depth)
+
+
+@dataclass
+class DetailHistory:
+    index: int
+    projection: np.ndarray
+    depth: np.ndarray
+    residual: np.ndarray
+
+
 def static_texture(image, depth, detail, select):
     """Measure local contrast and recover bounded luminance detail inside depth surfaces."""
     if depth is None or not (select or detail):
         return image, None
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    # No filter tap may touch a hole, protected pixel or unrelated depth layer.
-    low = cv2.erode(depth, None)
-    high = cv2.dilate(depth, None)
-    interior = (low > 0) & (high - low <= 0.02 * depth)
+    interior = depth_interior(depth)
     quality = None
     if select:
         dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=0.125)
@@ -151,8 +163,22 @@ def static_texture(image, depth, detail, select):
 
 class StaticLock:
     def __init__(
-        self, root, strength, static_strength=0, fallback_scale=0.5, *, select=False, detail=0
+        self,
+        root,
+        strength,
+        static_strength=0,
+        fallback_scale=0.5,
+        *,
+        select=False,
+        detail=0,
+        temporal=0,
     ):
+        if not 0 <= temporal <= 1 or (temporal and not static_strength):
+            raise ValueError(
+                "temporal detail requires positive static strength and weight in [0, 1]"
+            )
+        self.temporal = temporal
+        self.history = None
         if not 0 <= detail <= 1:
             raise ValueError("static detail must be in [0, 1]")
         self.select = select
@@ -225,11 +251,15 @@ class StaticLock:
 
     def apply(self, frame, index):
         if index == 0:
+            self.history = None
             if not self.keys:
                 self.add_key(frame, index)
             for n in range(len(self.facades)):
                 if not any((key.faces[n] >= 0).any() for key in self.keys):
                     raise ValueError("locked building must be visible in at least one keyframe")
+            if self.temporal:
+                key = self.keys[0]
+                self.stabilize(frame, index, key.projection, key.depth, key.depth > 0)
             return frame
         if not self.keys:
             raise ValueError("missing first frame")
@@ -237,6 +267,8 @@ class StaticLock:
         out = frame.copy()
         if depth is not None:
             y, x = np.nonzero(depth)
+            if self.temporal:
+                supported = np.zeros(depth.shape, bool)
             best = np.zeros(depth.shape, np.float32) if self.select else None
             for key in self.keys:
                 if not len(y):
@@ -256,13 +288,37 @@ class StaticLock:
                     best[rows, cols] = score[take]
                 if len(rows):
                     self.transfer(frame, out, key, rows, cols, u, v)
+                    if self.temporal:
+                        supported[rows, cols] = True
+            if self.temporal:
+                self.stabilize(out, index, projection, depth, supported)
         for n, facade in enumerate(self.facades):
             facade.apply(out, i, projection, self.keys, n, self.strength)
         return out
 
+    def stabilize(self, out, index, projection, depth, supported):
+        """Blend only the aligned high band, without feeding filtered pixels back."""
+        gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        residual = gray - cv2.GaussianBlur(gray, (3, 3), 0)
+        mask = supported & depth_interior(depth)
+        previous = self.history
+        self.history = DetailHistory(index, projection, np.where(mask, depth, 0), residual)
+        if previous is None or previous.index + 1 != index:
+            return
+        y, x = np.nonzero(mask)
+        valid, u, v, _ = self.project(projection, depth, previous, y, x)
+        y, x = y[valid], x[valid]
+        coords = np.zeros((*depth.shape, 2), np.float32)
+        coords[y, x, 0], coords[y, x, 1] = u, v
+        aligned = cv2.remap(previous.residual, coords, None, cv2.INTER_LINEAR)
+        delta = aligned[y, x] - residual[y, x]
+        correction = self.temporal * np.clip(delta, -8, 8)
+        out[y, x] = np.clip(np.rint(out[y, x] + correction[:, None]), 0, 255).astype(np.uint8)
+
     @staticmethod
     def project(projection, depth, key, y, x):
         # Invert the current camera at measured pixel centers, then project into the keyframe.
+        height, width = key.depth.shape
         matrix = key.projection[:, :3] @ np.linalg.inv(projection[:, :3])
         shift = key.projection[:, 3] - matrix @ projection[:, 3]
         rays = np.array([x + 0.5, y + 0.5, np.ones(len(x))])
@@ -271,13 +327,13 @@ class StaticLock:
             (z > 0)
             & (u >= 0.5 * z)
             & (v >= 0.5 * z)
-            & (u < (WIDTH - 0.5) * z)
-            & (v < (HEIGHT - 0.5) * z)
+            & (u < (width - 0.5) * z)
+            & (v < (height - 0.5) * z)
         )
         z = z[valid]
         u, v = u[valid] / z - 0.5, v[valid] / z - 0.5
-        p = np.minimum(u.astype(int), WIDTH - 2)
-        q = np.minimum(v.astype(int), HEIGHT - 2)
+        p = np.minimum(u.astype(int), width - 2)
+        q = np.minimum(v.astype(int), height - 2)
         # Reject holes, disocclusions and depth edges at all four interpolation taps.
         support = np.logical_and.reduce(
             [np.abs(key.depth[q + dy, p + dx] - z) <= 0.02 * z for dy in (0, 1) for dx in (0, 1)]

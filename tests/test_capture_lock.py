@@ -290,3 +290,99 @@ def test_quality_selection_compares_valid_views_before_blending(tmp_path):
         join(path, tmp_path / "out.mp4", static_detail=0.5)
     with pytest.raises(ValueError, match="additional lock keyframes"):
         join(path, tmp_path / "out.mp4", static_select=True, static_strength=1)
+
+
+def test_temporal_detail_aligns_motion_and_does_not_feed_back(tmp_path):
+    lock = StaticLock(tmp_path, 0, 1, temporal=0.5)
+    projection = np.diag([10.0, 10.0, 1.0]) @ np.eye(3, 4)
+    moved = projection.copy()
+    moved[0, 3] = 10  # one pixel at depth 10
+    depth = np.full((24, 32), 10, np.float32)
+    supported = depth > 0
+    first = np.full((24, 32, 3), 80, np.uint8)
+    first[10, 10] = 120
+    original = first.copy()
+    lock.stabilize(first, 123, projection, depth, supported)
+    assert np.array_equal(first, original)
+    second = np.full_like(first, 100)
+    lock.stabilize(second, 124, moved, depth, supported)
+    assert second[10, 11, 0] == 104  # bounded correction at the projected pixel
+    assert second[10, 10, 0] < 100
+    assert second[3, 3, 0] == 100  # brightness change retained
+    third = np.full_like(first, 100)
+    lock.stabilize(third, 125, moved, depth, supported)
+    assert (third == 100).all()  # no recursive accumulation
+    lock.stabilize(first, 130, projection, depth, supported)
+    assert np.array_equal(first, original)  # discontinuity drops history
+
+
+def test_temporal_detail_respects_source_and_current_masks(tmp_path):
+    depth = np.full((24, 32), 10, np.float32)
+    view = np.eye(3, 4)
+    first = np.full((24, 32, 3), 80, np.uint8)
+    first[10, 10] = 120
+    for reason in ("source", "target", "depth", "hole"):
+        lock = StaticLock(tmp_path, 0, 1, temporal=1)
+        source = depth > 0
+        current = depth > 0
+        z = depth.copy()
+        if reason == "source":
+            source[11, 11] = False
+        elif reason == "target":
+            current[10, 10] = False
+        elif reason == "depth":
+            z[:] = 8
+        else:
+            z[10, 11] = 0
+        lock.stabilize(first, 0, view, z, source)
+        out = np.full_like(first, 80)
+        lock.stabilize(out, 1, view, depth, current)
+        assert out[10, 10, 0] == 80
+    for weight in (-0.1, 1.1, float("nan")):
+        with pytest.raises(ValueError, match="temporal detail"):
+            StaticLock(tmp_path, 0, 1, temporal=weight)
+    with pytest.raises(ValueError, match="positive static strength"):
+        join(tmp_path / "sequence.json", tmp_path / "out.mp4", temporal_detail=0.5)
+
+
+def test_temporal_evaluator_compensates_translation(tmp_path, monkeypatch):
+    from examples import eval_capture_temporal as evaluation
+
+    monkeypatch.setattr(evaluation, "FRAMES", 2)
+    monkeypatch.setattr(evaluation, "HEIGHT", 24)
+    monkeypatch.setattr(evaluation, "WIDTH", 32)
+    seq = tmp_path / "sequence.json"
+    seq.write_text(json.dumps({"fps": 24, "frames": 2, "segments": [{}]}))
+    first = np.zeros((24, 32, 3), np.uint8)
+    first[10, 10] = 80
+
+    class Clip:
+        def __init__(self, path):
+            self.frames = iter([first, np.roll(first, 1, axis=1) if path == "aligned" else first])
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return 24
+
+        def read(self):
+            return True, next(self.frames)
+
+        def grab(self):
+            return False
+
+        def release(self):
+            pass
+
+    def locate(self, index):
+        projection = np.eye(3, 4)
+        projection[0, 3] = index
+        return index, projection, np.ones((24, 32), np.float32)
+
+    monkeypatch.setattr(evaluation.cv2, "VideoCapture", Clip)
+    monkeypatch.setattr(StaticLock, "locate", locate)
+    result = evaluation.evaluate(seq, ["aligned", "stationary"])
+    assert result["aligned"]["relative_error"] == 0
+    assert result["stationary"]["aligned_laplacian_mae"] > 0
+    assert result["aligned"]["samples"] == result["stationary"]["samples"] == 31 * 23
